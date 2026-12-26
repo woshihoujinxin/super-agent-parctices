@@ -10,9 +10,10 @@ pub const AGENT_USER_ID: &str = "u_agent";
 pub const AGENT_NAME: &str = "超级助手";
 pub const AGENT_MENTIONS: [&str; 3] = ["@超级助手", "@agent", "@super-agent"];
 
-/// Wire contract implemented by every worker runtime and every runtime
-/// adapter: `ExecuteRequest -> ExecuteResponse` over HTTP JSON.
-pub const WORKER_RUNTIME_SPI: &str = "worker-runtime/v1";
+/// Wire contract implemented by every Agent execution backend:
+/// `AgentJob -> AgentOutcome` exposed by `acp-gateway` (`acp` driver) and
+/// selected by the orchestrator's `AgentRegistry`.
+pub const AGENT_SPI: &str = "agent/v1";
 
 /// Short, human-readable identifier: `wi_ab12cd34ef56`.
 pub fn new_id(prefix: &str) -> String {
@@ -225,7 +226,7 @@ pub struct ActionResult {
 }
 
 // ---------------------------------------------------------------------------
-// Orchestrator <-> ACP gateway (planner + worker runtime channel)
+// Orchestrator <-> ACP gateway (AgentJob planner + worker channels)
 // ---------------------------------------------------------------------------
 
 /// A DAG node as proposed by a planner agent (before orchestrator normalization).
@@ -243,6 +244,68 @@ pub struct PlannedNodeSpec {
     pub deps: Vec<String>,
 }
 
+/// Role of an Agent in one job. Planner and worker are both Agents; the role
+/// only describes what the job asks the Agent to do.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRole {
+    Planner,
+    Worker,
+}
+
+impl AgentRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AgentRole::Planner => "planner",
+            AgentRole::Worker => "worker",
+        }
+    }
+}
+
+/// First-class Agent definition: a local ACP agent (opencode / dsh / codex
+/// adapter / mock) plus a role profile (instructions, model, shared context).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentDefinition {
+    /// Stable id, e.g. `planner:opencode` or `worker:opencode`.
+    pub id: String,
+    pub name: String,
+    pub role: AgentRole,
+    /// Execution binding (`acp:<agent>`), the abstraction-level runtime id.
+    pub runtime: String,
+    /// ACP adapter / agent id registered in acp-bridge, e.g. `opencode`.
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    /// Extra local instructions/persona appended to the role prompt.
+    #[serde(default)]
+    pub instructions: String,
+    /// Whether this Agent reads/writes the shared context board.
+    #[serde(default = "default_true")]
+    pub shared_context: bool,
+}
+
+/// One entry on the shared context board used by planner, workers and humans.
+/// Authoritative copy lives in the orchestrator (`contexts` + per-root
+/// snapshots); gateway injects it into agent prompts and `AGENT_CONTEXT.md`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextEntry {
+    pub at: String,
+    /// `human` | `planner:<agent>` | `worker:<node_key>` | `system`
+    pub author: String,
+    /// `request` | `plan` | `reply` | `confirm` | `node_result` |
+    /// `node_failed` | `rejection` | `acceptance` | `cancel`
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_key: Option<String>,
+    pub text: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// Conversation-facing request sent to the planner agent through acp-gateway.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PlannerRequest {
@@ -254,6 +317,18 @@ pub struct PlannerRequest {
     pub text: String,
     #[serde(default)]
     pub history: Vec<HistoryTurn>,
+    /// ACP agent id pinned by the planner `AgentDefinition` (optional).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// Optional model override for the planner agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Extra local agent instructions/persona from `AgentDefinition`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// Shared context entries (human requests, prior plans, worker results).
+    #[serde(default)]
+    pub shared_context: Vec<ContextEntry>,
 }
 
 /// Structured decision produced by a planner agent (or gateway error fallback).
@@ -453,10 +528,18 @@ pub struct ExecuteRequest {
     pub dependency_results: Vec<DependencyResult>,
     /// Feedback added after a human rejection, used to improve the next attempt.
     pub revision_note: Option<String>,
-    /// Optional worker runtime id hint (`acp:opencode`, `acp:codex`,
-    /// `acp:mock`). `None` uses the orchestrator's default ACP runtime chain.
+    /// Selection hint for the Agent execution binding (`acp:opencode`,
+    /// `acp:codex`, `acp:mock`). `None` uses the orchestrator's default Agent
+    /// and ordered fallback chain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<String>,
+    /// Extra worker-agent persona/instructions from `AgentDefinition`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// Shared context snapshot (request, plan, prior node results, human
+    /// rejection feedback) visible to this worker agent.
+    #[serde(default)]
+    pub shared_context: Vec<ContextEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

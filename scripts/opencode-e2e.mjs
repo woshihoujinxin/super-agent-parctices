@@ -70,12 +70,12 @@ function sleep(ms) {
 // ---------------------------------------------------------------------------
 
 console.log("== opencode E2E 0. preconditions ==");
-const [bridgeHealth, bridgeAgents, gatewayHealth, gatewayAgents, runtimes] = await Promise.all([
+const [bridgeHealth, bridgeAgents, gatewayHealth, gatewayAgents, agents] = await Promise.all([
   getJson(`${BRIDGE}/health`),
   getJson(`${BRIDGE}/api/agents`),
   getJson(`${GATEWAY}/health`),
   getJson(`${GATEWAY}/api/agents`),
-  getJson(`${ORCH}/api/runtimes`),
+  getJson(`${ORCH}/api/agents`),
 ]);
 check(bridgeHealth.status === "ok" && bridgeHealth.service === "acp-bridge", "acp-bridge healthy");
 const opencodeAgent = (bridgeAgents.agents || []).find((a) => a.id === "opencode");
@@ -87,16 +87,25 @@ check(
   "gateway role bindings: planner=opencode, worker=opencode",
 );
 check(
-  runtimes.spi === "worker-runtime/v1" && runtimes.default_runtime === "acp:opencode",
-  `orchestrator worker runtime SPI default is acp:opencode (spi=${runtimes.spi}, default=${runtimes.default_runtime})`,
+  agents.spi === "agent/v1" && agents.default_agent === "acp:opencode",
+  `orchestrator Agent SPI default is acp:opencode (spi=${agents.spi}, default=${agents.default_agent})`,
 );
 check(
-  (runtimes.runtimes || []).length === 1 &&
-    (runtimes.runtimes || []).some(
+  (agents.agents || []).length === 1 &&
+    (agents.agents || []).some(
       (r) => r.id === "acp:opencode" && r.kind === "acp" && r.agent === "opencode" && r.health?.ok === true,
     ) &&
-    (runtimes.fallbacks || []).length === 0,
-  "runtime registry exposes only acp:opencode (healthy ACP driver, no local fallback)",
+    (agents.fallbacks || []).length === 0,
+  "Agent pool exposes only acp:opencode (healthy ACP Agent, no fallback chain)",
+);
+check(
+  (agents.definitions || []).some(
+    (d) => d.role === "planner" && d.runtime === "acp:opencode" && d.agent === "opencode" && d.shared_context === true,
+  ) &&
+    (agents.definitions || []).some(
+      (d) => d.role === "worker" && d.runtime === "acp:opencode" && d.agent === "opencode" && d.shared_context === true,
+    ),
+  "first-class Agent definitions include planner + worker sharing context",
 );
 
 console.log("== opencode E2E 0b. real planner interaction modes: reply / confirm / group non-trigger ==");
@@ -199,8 +208,30 @@ check(
   `every node executed by ACP opencode worker (${[...new Set(root.nodes.map((n) => n.result?.output?.executor))].join(", ")})`,
 );
 check(
-  root.nodes.every((n) => !(n.result?.trace ?? []).some((t) => t.tool === "runtime.fallback")),
-  "no node fell back to another runtime (no failed runtime.fallback trace step)",
+  root.nodes.every((n) => !(n.result?.trace ?? []).some((t) => t.tool === "agent.fallback")),
+  "no node fell back to another Agent (no failed agent.fallback trace step)",
+);
+check(
+  Array.isArray(root.shared_context) &&
+    root.shared_context.some((e) => e.kind === "request") &&
+    root.shared_context.some((e) => e.kind === "plan") &&
+    root.shared_context.some((e) => e.kind === "node_result"),
+  "root carries shared context board entries (request + plan + node_result)",
+);
+const contextBoard = await getJson(`${ORCH}/api/contexts/c_agent`);
+check(
+  (contextBoard.entries || []).some((e) => e.kind === "request") &&
+    (contextBoard.entries || []).some((e) => e.kind === "plan") &&
+    (contextBoard.entries || []).some((e) => e.kind === "node_result") &&
+    (contextBoard.entries || []).some((e) => e.author === "planner:opencode"),
+  "conversation shared context API exposes planner + worker + human entries",
+);
+const workerBoard = path.resolve("projects/acp-gateway/artifacts/workspaces", root.id, "AGENT_CONTEXT.md");
+check(existsSync(workerBoard), "gateway materialized AGENT_CONTEXT.md in the per-root workspace");
+check(
+  readFileSync(workerBoard, "utf8").includes("Shared context") &&
+    readFileSync(workerBoard, "utf8").includes("plan:"),
+  "AGENT_CONTEXT.md contains the shared context board injected into workers",
 );
 const allTools = root.nodes.flatMap((n) => n.result?.trace ?? []);
 check(allTools.length > 0 && allTools.some((t) => t.ok), `ACP bridge captured ${allTools.length} real opencode tool calls`);
@@ -371,8 +402,8 @@ const planLine = eventsText
   .pop();
 check(Boolean(planLine), "orchestrator event log records plan.decided with source=acp:opencode");
 check(
-  !eventsText.split(/\r?\n/).some((line) => line.includes('"worker.runtime_fallback"') && line.includes(root.id)),
-  "no worker runtime fallback occurred for this root",
+  !eventsText.split(/\r?\n/).some((line) => line.includes('"agent.fallback"') && line.includes(root.id)),
+  "no Agent fallback occurred for this root",
 );
 check(existsSync("projects/acp-gateway/artifacts/data/gateway-runs.jsonl"), "gateway run log persisted");
 check(existsSync("projects/acp-bridge/artifacts/data/runs.jsonl"), "bridge run log persisted");

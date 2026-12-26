@@ -12,15 +12,12 @@
 //! - `plan`: ACP planner agent produced a request-specific DAG (1-8 nodes).
 
 use std::collections::HashMap;
-use std::time::Duration;
 
 use serde::Deserialize;
-use serde_json::Value;
-use super_agent_contracts::{PlannerRequest, PlannerResponse};
+use super_agent_agent::{AgentAttempt, AgentJob, AgentOutcome, AgentRegistry};
+use super_agent_contracts::{PlannerRequest, PlannerResponse, ToolTraceStep};
 
-use crate::domain::{
-    AcceptancePolicy, Plan, PlannedNode, parse_acceptance, validate_plan,
-};
+use crate::domain::{AcceptancePolicy, Plan, PlannedNode, parse_acceptance, validate_plan};
 
 pub const MAX_PLAN_NODES: usize = 8;
 
@@ -68,51 +65,55 @@ impl PlannerDecision {
 }
 
 // ---------------------------------------------------------------------------
-// ACP gateway planner
+// Planner job through the Agent abstraction
 // ---------------------------------------------------------------------------
 
-/// Ask the ACP gateway planner agent for a decision. Any transport/HTTP error
-/// or invalid agent output is returned as `Err` (no local planner fallback).
-pub async fn decide_with_gateway(
-    http: &reqwest::Client,
-    gateway_url: Option<&str>,
-    request: &PlannerRequest,
-) -> Result<PlannerDecision, String> {
-    let url = gateway_url
-        .map(str::trim)
-        .filter(|u| !u.is_empty())
-        .ok_or_else(|| "ACP planner gateway is not configured (set ACP_GATEWAY_URL)".to_string())?;
-    decide_via_gateway(http, url, request).await
+/// Result of invoking the planner Agent for one trigger.
+#[derive(Debug, Clone)]
+pub struct PlannerCall {
+    pub decision: PlannerDecision,
+    /// Agent execution binding that answered, e.g. `acp:opencode`.
+    pub runtime_id: String,
+    /// ACP adapter id that answered, e.g. `opencode`.
+    pub agent: String,
+    /// Every Agent attempt (failed fallbacks first, successful last).
+    pub attempts: Vec<AgentAttempt>,
+    pub acp_session_id: Option<String>,
+    pub trace: Vec<ToolTraceStep>,
 }
 
-async fn decide_via_gateway(
-    http: &reqwest::Client,
-    gateway_url: &str,
+/// Ask the planner Agent (`role=planner`) for a decision through the
+/// [`AgentRegistry`] abstraction. Any transport/protocol error or invalid
+/// agent output is returned as `Err` (no local planner fallback).
+pub async fn decide_with_agent(
+    registry: &AgentRegistry,
+    runtime_hint: &str,
     request: &PlannerRequest,
-) -> Result<PlannerDecision, String> {
-    let url = format!("{}/api/planner/decide", gateway_url.trim_end_matches('/'));
-    let response = http
-        .post(&url)
-        .json(request)
-        .timeout(Duration::from_secs(300))
-        .send()
+) -> Result<PlannerCall, String> {
+    let job = AgentJob::Planner(request.clone());
+    let execution = registry
+        .execute(Some(runtime_hint), &job)
         .await
-        .map_err(|e| format!("ACP planner gateway unreachable: {e}"))?;
-    let status = response.status();
-    let text = response
-        .text()
-        .await
-        .map_err(|e| format!("read ACP planner gateway response failed: {e}"))?;
-    if !status.is_success() {
-        let detail = serde_json::from_str::<Value>(&text)
-            .ok()
-            .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
-            .unwrap_or_else(|| truncate(&text, 250));
-        return Err(format!("ACP planner gateway HTTP {status}: {detail}"));
+        .map_err(|err| format!("planner agent failed: {err}"))?;
+    let runtime_id = execution.agent.id.clone();
+    let agent = execution.agent.agent.clone();
+    let attempts = execution.attempts.clone();
+    match execution.outcome {
+        AgentOutcome::Planner(response) => {
+            let acp_session_id = response.acp_session_id.clone();
+            let trace = response.trace.clone();
+            let decision = decision_from_gateway_response(response, &request.text)?;
+            Ok(PlannerCall {
+                decision,
+                runtime_id,
+                agent,
+                attempts,
+                acp_session_id,
+                trace,
+            })
+        }
+        AgentOutcome::Worker(_) => Err("agent returned a worker outcome for a planner job".into()),
     }
-    let resp: PlannerResponse =
-        serde_json::from_str(&text).map_err(|e| format!("invalid ACP planner response: {e}"))?;
-    decision_from_gateway_response(resp, &request.text)
 }
 
 /// Convert a gateway `PlannerResponse` into a domain decision, applying key
@@ -479,6 +480,11 @@ fn build_decision(raw: &RawPlannerOutput, user_text: &str) -> Result<PlannerDeci
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use acp_agent::{AcpAgent, AcpAgentSpec};
+    use super_agent_agent::AgentRegistry;
+
     use super::*;
     use axum::Json;
     use super_agent_contracts::PlannedNodeSpec;
@@ -543,10 +549,11 @@ mod tests {
     #[test]
     fn gateway_response_applies_human_override_and_rejects_cycles() {
         let auto = gateway_plan_response();
-        let human =
-            decision_from_gateway_response(auto, "人工验收：帮我写计算器").unwrap();
+        let human = decision_from_gateway_response(auto, "人工验收：帮我写计算器").unwrap();
         match human {
-            PlannerDecision::Plan { plan, .. } => assert_eq!(plan.acceptance, AcceptancePolicy::Human),
+            PlannerDecision::Plan { plan, .. } => {
+                assert_eq!(plan.acceptance, AcceptancePolicy::Human)
+            }
             other => panic!("expected plan, got {other:?}"),
         }
 
@@ -561,60 +568,108 @@ mod tests {
         assert!(decision_from_gateway_response(empty, "x").is_err());
     }
 
-    #[tokio::test]
-    async fn planner_requires_gateway_and_returns_gateway_errors() {
-        let http = reqwest::Client::new();
-        let req = PlannerRequest {
+    fn planner_request(text: &str) -> PlannerRequest {
+        PlannerRequest {
             conversation_id: "c_agent".into(),
             conversation_kind: super_agent_contracts::ConversationKind::Direct,
             trigger_id: "tg_1".into(),
             requester_id: "u_me".into(),
             requester_name: "你".into(),
-            text: "帮我调研 Rust Web 框架".into(),
+            text: text.into(),
             history: vec![],
-        };
-        let err = decide_with_gateway(&http, None, &req).await.unwrap_err();
-        assert!(err.contains("not configured"), "err={err}");
+            agent: Some("mock".into()),
+            model: Some("mock-model".into()),
+            instructions: Some("planner persona".into()),
+            shared_context: vec![
+                super_agent_contracts::ContextEntry {
+                    at: "2026-12-26T00:00:00Z".into(),
+                    author: "human".into(),
+                    kind: "request".into(),
+                    node_key: None,
+                    text: "上一轮请求".into(),
+                },
+                super_agent_contracts::ContextEntry {
+                    at: "2026-12-26T00:00:01Z".into(),
+                    author: "worker:build".into(),
+                    kind: "node_result".into(),
+                    node_key: Some("build".into()),
+                    text: "build done".into(),
+                },
+            ],
+        }
+    }
 
-        // Unreachable gateway -> Err (no local planner fallback).
-        let err = decide_with_gateway(&http, Some("http://127.0.0.1:1"), &req)
-            .await
-            .unwrap_err();
-        assert!(err.contains("ACP planner gateway"), "err={err}");
+    fn registry_with(agent: AcpAgent) -> AgentRegistry {
+        let mut registry = AgentRegistry::new();
+        registry.register(Arc::new(agent));
+        registry.set_default("acp:mock");
+        registry
     }
 
     #[tokio::test]
-    async fn planner_maps_real_gateway_http_response() {
+    async fn planner_job_requires_a_registered_agent_and_never_falls_back_locally() {
+        let req = planner_request("帮我调研 Rust Web 框架");
+        let empty = AgentRegistry::new();
+        let err = decide_with_agent(&empty, "acp:mock", &req)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("planner agent failed") && err.contains("not registered"),
+            "err={err}"
+        );
+
+        // Registered Agent whose ACP gateway is unreachable -> Err (no local planner).
+        let dead = AcpAgent::new(AcpAgentSpec::for_agent("mock"), "http://127.0.0.1:1").unwrap();
+        let registry = registry_with(dead);
+        let err = decide_with_agent(&registry, "acp:mock", &req)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("planner agent failed") && err.contains("unavailable"),
+            "err={err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn planner_job_flows_through_agent_registry_acp_agent_and_gateway() {
         async fn decide(Json(req): Json<PlannerRequest>) -> Json<PlannerResponse> {
             let mut resp = gateway_plan_response();
-            resp.title = Some(format!("计划：{}", req.text));
+            resp.source = format!("acp:{}", req.agent.clone().unwrap_or_default());
+            resp.title = Some(format!(
+                "计划：{} / ctx={} / inst={} / model={}",
+                req.text,
+                req.shared_context.len(),
+                req.instructions.clone().unwrap_or_default(),
+                req.model.clone().unwrap_or_default()
+            ));
             Json(resp)
         }
-        let app = axum::Router::new().route(
-            "/api/planner/decide",
-            axum::routing::post(decide),
-        );
+        let app = axum::Router::new().route("/api/planner/decide", axum::routing::post(decide));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        let http = reqwest::Client::new();
-        let req = PlannerRequest {
-            conversation_id: "c_agent".into(),
-            conversation_kind: super_agent_contracts::ConversationKind::Direct,
-            trigger_id: "tg_2".into(),
-            requester_id: "u_me".into(),
-            requester_name: "你".into(),
-            text: "帮我写计算器".into(),
-            history: vec![],
-        };
-        let decision = decide_with_gateway(&http, Some(&format!("http://{addr}")), &req)
+        let agent =
+            AcpAgent::new(AcpAgentSpec::for_agent("mock"), &format!("http://{addr}")).unwrap();
+        let registry = registry_with(agent);
+        let req = planner_request("帮我写计算器");
+        let call = decide_with_agent(&registry, "acp:mock", &req)
             .await
             .unwrap();
-        assert_eq!(decision.meta().source, "acp:opencode");
-        match decision {
-            PlannerDecision::Plan { plan, .. } => assert_eq!(plan.title, "计划：帮我写计算器"),
+        assert_eq!(call.runtime_id, "acp:mock");
+        assert_eq!(call.agent, "mock");
+        assert_eq!(call.attempts.len(), 1);
+        assert!(call.attempts[0].ok);
+        assert_eq!(call.decision.meta().source, "acp:mock");
+        assert!(call.trace.is_empty());
+        match call.decision {
+            PlannerDecision::Plan { plan, .. } => {
+                assert_eq!(
+                    plan.title,
+                    "计划：帮我写计算器 / ctx=2 / inst=planner persona / model=mock-model"
+                );
+            }
             other => panic!("expected plan, got {other:?}"),
         }
     }

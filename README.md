@@ -1,156 +1,167 @@
 # super-agent-parctices
 
-以 DeepSeek Super-Agent 理念为指导的工程实践。
+> 以 DeepSeek Super-Agent 为目标的可运行工程实践：**Super Agent IM + Agent 抽象 + ACP 实现 + 共享上下文**。
 
-## 核心命题
+## 产品目标
 
 **人的注意力是稀缺资源。**
 
-使用 Agent 的目标是：用更少的注意力产生更大的价值。
+使用 Agent 做工程的目标：用更少的注意力换更大的交付价值。
 
-- 人类只负责两件事：**输入需求**、**检查产出物是否符合预期**
-- 仅在需要决策时，才把选择交给人类
-- 其余的分析、规划、执行、验证、整理全部由 Agent 完成
-- 人类持续提需求 → 查看产出物 → 再提需求，形成闭环
+- 人只负责两件事：**表达意图**、**验收结果是否符合预期**；需求澄清由 Agent 交互完成
+- 需要决策时把选择交给人类
+- 规划、拆解、执行、验证交付全部由 Agent 完成
+- 人机共享上下文，而不是让人反复复述背景
 
-> 本项目的全部目的就是这件事。所有设计取舍都以此为准绳。
+> 本项目的全部子项目、接口与取舍都以此为准绳。
 
-## 当前成品
+## 当前架构（Agent 抽象，不是 Worker Runtime）
 
-一个可运行的 **Super Agent IM + ACP Agent 运行时**：打开网页直接对话 → **ACP Planner Agent 拆解任务** →
-**工单组件 + DAG** → **ACP Worker Agent 用真实工具干活** → 拿到可下载的产出物，必要时人工验收/驳回返工。
-
-**Worker Runtime 抽象只保留 ACP driver**：Worker 是角色契约（`ExecuteRequest → ExecuteResponse`），执行实现是 `acp-gateway` + `acp-bridge` + ACP 兼容 agent（默认 `acp:opencode`；`dsh`、codex ACP adapter、`kode-acp` 等通过配置注册为 `acp:<agent>`）。
-不再自研本地 LLM/确定性 worker 或 CLI driver：确定性测试使用 **mock ACP agent**（`acp:mock`），同样经过真实 gateway/bridge/ACP 协议链路。详见 [docs/WORKER-RUNTIME.md](docs/WORKER-RUNTIME.md)。
-
-共 6 个 Rust 微服务 + 共享契约 + 内嵌 Web 客户端：
+**Planner 和 Worker 没有本质区别**：它们都是 `AgentDefinition`，领到的 `AgentJob`（role）不同。中心抽象是 **Agent**（`projects/agent`），不是 Worker；**ACP 是 Agent 的一种实现**（`projects/acp-agent` → `acp-gateway` + `acp-bridge` + 本地 ACP agent 进程）。
 
 ```text
-浏览器 http://127.0.0.1:8081
-  └─ im-service :8081          IM 网关 / WebSocket / 托管 SPA（单聊·群聊·@超级助手触发，附带最近对话历史）
-       └─ agent-orchestrator :8082   任务编排：ACP Planner 调度 / DAG 调度 / 重试 / 验收与返工 / ACP Worker Runtime 注册表（acp:*）
-            ├─ workitem-service :8087  工单组件：root + 子工单（1:1 DAG 节点）+ parent/blocks 关系 → DAG/ready/审计
-            ├─ acp-gateway :8085   planner 角色通道 + ACP worker runtime driver（按 x-worker-agent/model 选适配器、工作区、产物、deploy.json 部署监管）
-            │    └─ acp-bridge :8086   自研 ACP v1 客户端桥 + 适配器注册表（PATH 解析 / Windows .cmd 包装）
-            │         └─ opencode acp（默认） / dsh acp / codex ACP adapter / kode-acp / mock ACP agent（测试）
-            └─ artifact-service :8084  交付物存储（SHA-256 + 下载）
+L4 应用/编排     agent-orchestrator :8082
+                 AgentCatalog（planner + worker 定义）/ AgentRegistry 执行
+                 SharedContext（contexts.json + root 快照）/ DAG / 工单 / 验收
+                     │ 依赖抽象                     │ 依赖抽象
+                     ▼                              ▼
+L3 抽象层        projects/agent                 projects/agent-context
+                 Agent / AgentJob / AgentOutcome ContextAdapter / ContextBridge
+                 AgentRegistry（default/hint/  读取 opencode/codex/dsh 原生会话
+                 fallback/attempts/health）    canonical ↔ 格式转换 ↔ 注入
+                     ▲ impl Agent
+L2 实现层        projects/acp-agent（AcpAgent）
+                     │ POST planner/worker job（x-acp-agent / x-acp-model）
+                     ▼
+L1 ACP driver    acp-gateway :8085（角色 prompt/上下文注入/工作区/产物/checks/deploy.json）
+                 acp-bridge :8086（ACP v1 客户端 + 适配器注册表）
+                     │ ACP stdio
+L0 ACP agents    opencode acp（默认）/ dsh acp / codex ACP adapter / kode-acp / mock ACP agent（测试）
 ```
 
-数据流总览（完整 Mermaid 架构图 + 落盘所有权 + 回退流见 [docs/ARCHITECTURE-DIAGRAM.md](docs/ARCHITECTURE-DIAGRAM.md)，任务编排时序见 [docs/SEQUENCE.md](docs/SEQUENCE.md)，Worker Runtime 抽象见 [docs/WORKER-RUNTIME.md](docs/WORKER-RUNTIME.md)）：
+- **Agent 只走 ACP 实现**：没有 `agent-runtime` / `worker-runtime` crate、没有本地 LLM/tool-loop 或确定性 worker 服务、没有 CLI driver。确定性测试只把 ACP agent 进程换成 `mock-acp-agent.mjs`，仍走真实 `AgentRegistry → AcpAgent → acp-gateway → acp-bridge → ACP stdio`。
+- **Planner 是一等 Agent**：`planner:<agent>` 定义带 `runtime/agent/model/instructions/shared_context`，经同一个 `AgentRegistry` 执行；失败无本地 planner 回退。
+- **共享上下文（含原生会话读取/转换/注入）**：orchestrator 维护 `ContextEntry` 上下文板（人类请求、planner 决策/计划、worker 结果/失败、人工驳回/验收/取消、系统自动验收），随 `PlannerRequest.shared_context` / `ExecuteRequest.shared_context` 下发；gateway 用 `agent-context` 读取可选原生会话、写工作区 `AGENT_CONTEXT.md` 并注入 prompt。`agent-context` 也支持 opencode/codex/dsh 原生会话的跨格式导入（`inject_session`）。
+- **6 个 Rust 微服务 + 契约 + 内嵌 Web 客户端**：
 
-```mermaid
-flowchart LR
-    U["用户 / 群聊"] -->|"消息 REST + WS"| IM["im-service :8081"]
-    IM -->|"AgentTrigger + history"| ORCH["agent-orchestrator :8082"]
-    ORCH -->|"PlannerRequest"| GW["acp-gateway :8085<br/>planner 通道 + ACP worker driver"]
-    GW -->|"AcpRunRequest(planner)"| BR["acp-bridge :8086<br/>ACP v1 客户端 + 适配器注册表"]
-    BR -->|"ACP stdio"| AG["opencode acp（默认）<br/>dsh / codex-acp / kode-acp / mock"]
-    AG -->|"决策 JSON / worker output + tool_call trace"| BR
-    BR -->|"AcpRunResponse"| GW
-    GW -->|"PlannerResponse"| ORCH
-    ORCH -->|"物化 plan / 同步执行态 + root 状态"| WI["workitem-service :8087<br/>工单 + blocks 关系 → DAG + ready"]
-    WI -->|"WorkItemGraph / 工单视图"| ORCH
-    ORCH -->|"ExecuteRequest{runtime?}（Worker Runtime SPI）"| REG["ACP RuntimeRegistry<br/>acp:opencode 默认；acp:dsh / acp:codex / acp:mock"]
-    REG -->|"x-worker-agent / x-worker-model"| GW
-    GW -->|"ExecuteResponse{artifacts,checks,trace}"| REG
-    GW -->|"deploy.json → spawn / 健康检查"| APP["被部署的 Web 服务 + SQLite（工作区）"]
-    ORCH -->|"上传节点产物"| AS["artifact-service :8084"]
-    ORCH -->|"AgentFeedback / Card"| IM
-    IM -->|"WS message.created / updated"| U
+```text
+IM Web http://127.0.0.1:8081
+  ├── im-service :8081          IM 消息 / WebSocket / 会话 SPA / @触发 / 卡片 / 历史
+  ├── agent-orchestrator :8082  应用层：Agent 定义/执行、共享上下文、DAG、验收、返工
+  ├── artifact-service :8084    产物存储：SHA-256 + 下载
+  ├── acp-gateway :8085         ACP driver：planner/worker job 通道、上下文注入、产物/checks/deploy
+  ├── acp-bridge :8086          ACP v1 客户端桥 + 适配器注册表
+  └── workitem-service :8087    工单组件：root/task 工单 + parent/blocks 关系 → DAG/ready
 ```
 
-- **Worker Runtime 抽象（仅 ACP）**：`projects/agent-orchestrator/code/src/runtimes.rs` 定义 `WorkerRuntime` trait 与 `RuntimeRegistry`；唯一实现 `AcpWorkerRuntime` POST 到 `acp-gateway /api/worker/execute`（带 `x-worker-agent` / `x-worker-model`）。
-  默认 `acp:<WORKER_AGENT>`（`acp:opencode`）；`WORKER_RUNTIME` / `WORKER_FALLBACK_RUNTIMES` / `WORKER_RUNTIMES_CONFIG` 在已注册 ACP agent 之间选择与回退；`GET /api/runtimes` 暴露注册表与健康。
-  运行时通道失败（不可达/超时/5xx/非法响应）才回退；worker 正常返回但检查失败属于工作质量失败，由节点重试/返工处理。没有本地 LLM/tool-loop/CLI driver。
-- **Planner Agent（面向人，仅 ACP）**：orchestrator 把用户消息 + 最近 10 条对话历史交给 `acp-gateway /api/planner/decide` → `acp-bridge` → ACP planner agent（默认 opencode）；
-  返回 `reply / confirm / plan` 决策；`plan` 时动态生成 1–8 节点的 DAG（key、依赖、每节点 `instruction`、验收策略、`rationale/assumptions`）。gateway 校验 JSON/DAG，非法时自动重试；无本地 planner 回退（失败返回错误并记录 `plan.failed`）。
-- **Worker Agent（面向任务，仅 ACP）**：每个 DAG 节点按 runtime 经 `acp-gateway /api/worker/execute` → `acp-bridge` → ACP agent 执行；
-  worker 在按 root 隔离的共享工作区中真实写文件、跑命令/测试；gateway 用运行前后的 SHA-256 快照收集产物、解析最终 `summary + checks`，
-  并强制检查「产物文件已落盘」；ACP `tool_call` 更新映射成 UI 的 worker 工具 trace；写 `deploy.json` 时自动部署并健康检查。
-- 单聊直接发需求；群聊 `@超级助手` 触发，普通消息不打扰 Agent；Work/Delivery/Confirm 卡片、工具 trace、planner 来源与 rationale、工作台实时更新，工单面板展示 `WO-xxxx` 工单与 blocks DAG。
-- 支持自动验收（默认，`auto`）与规则/人工验收（`rule` / `human`，消息含「规则验收 / 人工验收」）：接受、驳回返工（带 `revision_note` 重新执行）、取消。
-- **多 ACP agent 扩展**：`BRIDGE_AGENTS_CONFIG` 注册 ACP 适配器（opencode / dsh / codex ACP adapter / kode 等），`WORKER_RUNTIMES_CONFIG` 把适配器声明为 `acp:<agent>` runtime；`PLANNER_AGENT` / `WORKER_AGENT` 切换默认绑定。示例见 [scripts/examples/agents.json](scripts/examples/agents.json) 与 [scripts/examples/runtimes.json](scripts/examples/runtimes.json)。
-- **尚未实现 / 生产化边界**：见 [docs/SYSTEM-DESIGN.md](docs/SYSTEM-DESIGN.md) §5 与 [docs/WORKER-RUNTIME.md](docs/WORKER-RUNTIME.md) §8（无鉴权、单机 JSON 持久化、ACP 工具未做容器/沙箱、一次 run 一个 ACP 会话、无动态能力路由、非 ACP 工具不提供自研 driver、v11 的 lease/CAS/BFA/容量/升级链等）。
-- 文档：[WORKER-RUNTIME.md](docs/WORKER-RUNTIME.md)（Worker Runtime 抽象与 ACP 扩展）、[ACP-RUNTIME.md](docs/ACP-RUNTIME.md)（ACP 运行时）、[SYSTEM-DESIGN.md](docs/SYSTEM-DESIGN.md)（系统设计）、[IM-CLIENT-OPTIONS.md](docs/IM-CLIENT-OPTIONS.md)（IM 选型）。
+## 子项目构成
 
-### 快速开始
+| 子项目 | 角色 |
+|---|---|
+| [projects/agent](projects/agent/docs/README.md) | **Agent 抽象**：`trait Agent`、`AgentJob`/`AgentOutcome`、`AgentRegistry`、错误语义 |
+| [projects/agent-context](projects/agent-context/docs/README.md) | **上下文抽象层**：opencode/codex/dsh/mock 原生会话适配器、canonical transcript、读取/转换/注入、`AGENT_CONTEXT.md` 渲染 |
+| [projects/acp-agent](projects/acp-agent/docs/README.md) | **Agent 的 ACP 实现**：`impl Agent for AcpAgent`，调用 gateway planner/worker 端点 |
+| [projects/contracts](projects/contracts/docs/README.md) | 共享 DTO：`AgentDefinition`、`ContextEntry`、Planner/Worker job、卡片、工单、`AGENT_SPI="agent/v1"` |
+| [projects/agent-orchestrator](projects/agent-orchestrator/docs/README.md) | 应用/编排层：AgentCatalog/Registry、SharedContext、Planner/Worker job、DAG、工单同步、验收 |
+| [projects/acp-gateway](projects/acp-gateway/docs/README.md) | ACP driver 服务端：角色 prompt、上下文板与注入、工作区产物/checks/trace、部署监管 |
+| [projects/acp-bridge](projects/acp-bridge/docs/README.md) | ACP v1 客户端 + 适配器注册表（opencode/dsh/codex/kode/mock）+ PATH/Windows 规范化 |
+| [projects/im-service](projects/im-service/docs/README.md) | IM API/WS/Web 客户端静态资源 |
+| [projects/workitem-service](projects/workitem-service/docs/README.md) | 工单组件：root/task 工单与 blocks 关系、ready 集合 |
+| [projects/artifact-service](projects/artifact-service/docs/README.md) | 产物存储与下载 |
+| [projects/web-client](projects/web-client/docs/README.md) | IM Web 客户端源码 |
+| [projects/super-agent](projects/super-agent/docs/README.md) | 愿景入口占位 |
 
-环境要求：Rust 1.92+（Edition 2024）、PowerShell 7；默认模式需要 `opencode` CLI 已安装并完成认证（`opencode auth list` 有可用 provider）；浏览器回归脚本另需本机 Chrome + 全局 Playwright。
+分层、语义、依赖方向与设计取舍见 **[docs/AGENT-ARCHITECTURE.md](docs/AGENT-ARCHITECTURE.md)**；上下文层见 **[docs/CONTEXT-LAYER.md](docs/CONTEXT-LAYER.md)**；系统闭环见 **[docs/SYSTEM-DESIGN.md](docs/SYSTEM-DESIGN.md)**。
+
+## 架构图与时序
+
+见 [docs/ARCHITECTURE-DIAGRAM.md](docs/ARCHITECTURE-DIAGRAM.md)（分层/组件/数据流/回退）与 [docs/SEQUENCE.md](docs/SEQUENCE.md)（Planner、Worker、驳回返工、上下文注入/导入、ACP 后端）。ACP 后端细节见 [docs/ACP-RUNTIME.md](docs/ACP-RUNTIME.md)。
+
+## 快速开始
 
 ```powershell
-# 一键构建并启动 6 个服务（默认：真实 ACP planner/worker = opencode）
+# 1) 真实 opencode（需要本机 opencode 已登录）
 pwsh scripts/start-all.ps1 -Fresh
-# 打开 http://127.0.0.1:8081
-# 查看 ACP runtime 注册表：Invoke-RestMethod http://127.0.0.1:8082/api/runtimes
 
-# 停止全部服务
-pwsh scripts/stop-all.ps1
+# 查看 Agent 定义、执行池与共享上下文
+Invoke-RestMethod http://127.0.0.1:8082/api/agents
+Invoke-RestMethod http://127.0.0.1:8082/api/contexts/c_agent
 ```
-
-不依赖模型调用的确定性模式：把 **mock ACP agent** 注册进 bridge，仍走真实 gateway/bridge/ACP 协议链路（`acp:mock`）：
 
 ```powershell
-pwsh scripts/start-all.ps1 -Fresh -Deterministic
+# 2) 确定性回归（mock ACP agent，仍走真实 ACP driver，无 LLM key）
+pwsh scripts/start-all.ps1 -Fresh -Deterministic -StepDelayMs 60
+pwsh scripts/e2e-smoke.ps1
+node scripts/ui-check.mjs
+node scripts/ws-check.mjs
+pwsh scripts/verify-interactions.ps1 -NoBuild
+
+# 3) 真实 opencode 端到端回归（自动起停栈）
+pwsh scripts/verify-opencode.ps1 -NoBuild
+
+# 4) 群聊 TodoList 全栈验收（真实 opencode，21 分钟左右，自动部署+SQLite CRUD）
+pwsh scripts/verify-todolist.ps1 -NoBuild
 ```
 
-可选配置：
-- **ACP agent / runtime**：`BRIDGE_AGENTS_CONFIG`（注册适配器，示例 [scripts/examples/agents.json](scripts/examples/agents.json)）、`WORKER_RUNTIMES_CONFIG`（声明 `acp:<agent>`，示例 [scripts/examples/runtimes.json](scripts/examples/runtimes.json)）、`WORKER_RUNTIME`（默认 runtime id）、`WORKER_FALLBACK_RUNTIMES`（有序回退）、`WORKER_AGENT` / `PLANNER_AGENT`（默认绑定）、`ACP_PLANNER_MODEL` / `ACP_WORKER_MODEL`（模型覆盖）。
-- **例如切到 DSH**：`$env:BRIDGE_AGENTS_CONFIG="scripts/examples/agents.json"; $env:WORKER_RUNTIMES_CONFIG="scripts/examples/runtimes.json"; $env:WORKER_RUNTIME="acp:dsh"; pwsh scripts/start-all.ps1 -Fresh`（需要本机 dsh provider 凭证就绪）。
-
-### 验证
+### 扩展/切换 ACP agent
 
 ```powershell
-cargo test --workspace                  # 52 个单测（ACP bridge/gateway、orchestrator 14 含 runtime/planner、workitem、IM 等）
-cargo clippy --workspace --all-targets  # 0 warnings
-pwsh scripts/verify-opencode.ps1 -NoBuild      # 真实 opencode ACP planner + worker 全链路（约 1 分钟）
-pwsh scripts/verify-interactions.ps1 -NoBuild  # 确定性 mock ACP 栈：交互矩阵（三模式/三场景/三验收/三状态/三动作），51 项
-pwsh scripts/verify-todolist.ps1 -NoBuild      # 群聊 TodoList 全栈 + SQLite + Web 部署闭环（真实 opencode，数分钟）
-
-# 确定性 ACP 栈回归（mock ACP agent，先 start-all -Fresh -Deterministic）：
-pwsh scripts/e2e-smoke.ps1              # API 全链路 68 项断言
-node scripts/ws-check.mjs               # WebSocket 实时事件
-node scripts/ui-check.mjs               # 真实浏览器 UI 回归 28 项 + 截图
+# bridge 侧注册真实适配器，orchestrator 侧声明追加 Agent 绑定
+$env:BRIDGE_AGENTS_CONFIG = "scripts/examples/agents.json"
+$env:ACP_AGENTS_CONFIG = "scripts/examples/orchestrator-agents.json"
+$env:PLANNER_AGENT = "opencode"          # planner 用 opencode
+$env:WORKER_AGENT = "dsh"                # 默认 worker 可换 dsh
+$env:AGENT_DEFAULT = "acp:dsh"           # 默认 Agent 绑定（省略则 acp:<WORKER_AGENT>）
+$env:AGENT_FALLBACKS = "acp:opencode"    # 可选有序回退
+pwsh scripts/start-all.ps1 -Fresh
 ```
 
-最近一次真实 opencode 运行证据（`verify-opencode.ps1`，opencode v2.6.7）：`/api/runtimes` 仅注册 `acp:opencode`（无本地回退）→ planner 生成动态 DAG → 所有节点由 `acp-worker:opencode` 执行（无 `runtime.fallback`）→ 工具调用与 checks 通过 → 交付物下载与工作区文件一致。详细数字见 [docs/SYSTEM-DESIGN.md](docs/SYSTEM-DESIGN.md) §4。
+主要环境变量：
 
-群聊 TodoList 全栈验收（`verify-todolist.ps1`，真实 opencode）：**69 项检查 PASS** —— 7 节点动态 DAG、108 次工具调用、13 个交付物、自动部署 `http://127.0.0.1:18420`、REST CRUD + SQLite 持久化（`data/todos.db`）与工单/关系/卡片全链路通过（详见 SYSTEM-DESIGN §4.1）。
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `PLANNER_AGENT` / `WORKER_AGENT` | `opencode` | planner / worker Agent 使用的 ACP 适配器 id |
+| `ACP_PLANNER_MODEL` / `ACP_WORKER_MODEL` | 未设 | 角色模型覆盖 |
+| `PLANNER_INSTRUCTIONS` / `WORKER_INSTRUCTIONS` | 未设 | 追加角色 prompt 的 Agent 指令/persona |
+| `AGENT_DEFAULT` | 派生 `acp:<WORKER_AGENT>` | 默认 Agent 执行绑定 |
+| `AGENT_FALLBACKS` | 未设 | Agent 回退链（`off/none/-` 关闭） |
+| `ACP_AGENTS_CONFIG` | 未设 | 追加 ACP Agent 绑定 JSON（[scripts/examples/orchestrator-agents.json](scripts/examples/orchestrator-agents.json)） |
+| `BRIDGE_AGENTS_CONFIG` | 未设 | bridge ACP 适配器命令 JSON（[scripts/examples/agents.json](scripts/examples/agents.json)） |
+| `MOCK_AGENT_DELAY_MS` / `MOCK_CONTEXT_DIR` | 未设 / 临时目录 | 确定性 mock ACP agent 与 mock 上下文适配器 |
+| `OPENCODE_STORAGE_DIR` / `CODEX_SESSIONS_DIR` / `DSH_SESSIONS_DIR` | 各 agent 默认目录 | `agent-context` 原生会话根覆盖 |
 
-![Super Agent IM 交付卡](docs/assets/ui-02-delivery.png)
+## 验证结果（最近一次实际运行）
 
-## 目录结构
+| 验证 | 内容 | 结果 |
+|---|---|---|
+| `cargo test --workspace` | 契约、Agent 抽象/Registry、agent-context 原生格式/转换、AcpAgent、orchestrator、gateway、bridge、IM/工单/产物 | **63 passed** |
+| `cargo clippy --workspace --all-targets` | 全 workspace 静态检查 | **0 warnings** |
+| `pwsh scripts/verify-opencode.ps1 -NoBuild` | **真实 opencode ACP** planner（10.9s）+ worker（root 43.4s，2 节点、7 次工具调用、7 checks、2 产物）；`/api/agents` `agent/v1`、planner+worker 定义、共享上下文与 `AGENT_CONTEXT.md`、无 Agent fallback、工单/卡片/审计 | **62 checks PASS** |
+| `e2e-smoke.ps1`（确定性 mock ACP） | `/api/agents`（`acp:mock` + planner/worker 定义）、共享上下文板、`AGENT_CONTEXT.md`、reply/confirm/plan、DAG/工单、驳回返工/验收、群聊、审计 | **76 checks PASS** |
+| `verify-interactions.ps1 -NoBuild` | reply/confirm/plan、普通群/无 Agent 群、auto/rule/human 验收、reject→rework→accept、cancel、上下文板（request/plan/node_result/rejection/acceptance/cancel） | **56 checks PASS** |
+| `node scripts/ui-check.mjs` | 浏览器 UI 流程与 6 张截图（`docs/assets/ui-*.png`） | **28 checks PASS** |
+| `node scripts/ws-check.mjs` | WebSocket 用户消息 + Agent 回复实时事件 | **PASS** |
+| TodoList 全栈基线（提交 `4156be4` 的 ACP-only 基线；本轮 Agent/上下文重构前） | 群聊 `@超级助手` SQLite+REST+Web TodoList、7 节点 DAG、108 工具调用、13 产物、部署 `127.0.0.1:18420`、SQLite `data/todos.db` CRUD | **69 checks PASS**（脚本已加入新 Agent/共享上下文断言；重构后未重跑 21 分钟全链路，详见 SYSTEM-DESIGN §10.4） |
+
+## 文档索引
+
+- [docs/AGENT-ARCHITECTURE.md](docs/AGENT-ARCHITECTURE.md) — **Agent 抽象、分层、项目构成、配置与设计取舍**
+- [docs/CONTEXT-LAYER.md](docs/CONTEXT-LAYER.md) — **共享上下文 + 原生会话读取/格式转换/注入**
+- [docs/ACP-RUNTIME.md](docs/ACP-RUNTIME.md) — ACP 作为 Agent 实现的后端契约
+- [docs/SYSTEM-DESIGN.md](docs/SYSTEM-DESIGN.md) — 系统设计、状态机、API、持久化与验证
+- [docs/ARCHITECTURE-DIAGRAM.md](docs/ARCHITECTURE-DIAGRAM.md) — Mermaid 架构/数据流/回退图
+- [docs/SEQUENCE.md](docs/SEQUENCE.md) — Mermaid 时序与验证矩阵
+- [docs/WORKER-DESIGN.md](docs/WORKER-DESIGN.md) — Planner/Worker job 角色契约与 DAG/验收设计
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 愿景与总体架构
+- [projects/README.md](projects/README.md) — 子项目与端口/数据目录
+- 历史/参考：[docs/VISION.md](docs/VISION.md)、[docs/IM-CLIENT-OPTIONS.md](docs/IM-CLIENT-OPTIONS.md)、[docs/SUPERAGENT-COMPARE.md](docs/SUPERAGENT-COMPARE.md)、[docs/CONVENTIONS.md](docs/CONVENTIONS.md)
+
+## 仓库结构
 
 ```text
-super-agent-parctices/
-├── Cargo.toml                 # Rust workspace（projects/*/code 自动纳入）
-├── docs/                      # 仓库级文档：理念、架构、系统设计、选型、工程约定
-├── references/                # 参考资料：Worker 设计系列、官方 dsh-superagent 快照
-├── scripts/                   # 启动/测试脚本（start-all / stop-all / verify-* / e2e-smoke / ws-check / ui-check / mock-acp-agent）+ examples/（ACP agents / runtimes / mock-agents）
-├── templates/subproject/      # 子项目模板
-└── projects/                  # 所有子项目（契约、IM、编排、acp-gateway/bridge、workitem、产物、Web 客户端）
+projects/            # 子项目（agent / agent-context / acp-agent / contracts / 6 服务 / web-client / super-agent）
+docs/                # 架构、上下文、ACP 后端、系统设计、Mermaid 图与截图
+scripts/             # 启动/停止、E2E 与验证脚本、mock ACP agent、示例配置
+templates/           # 新子项目模板
+references/          # 历史参考资料（不参与运行）
 ```
-
-每个子项目固定由四部分组成：**文档 / 参考 / 代码 / 构建产物**，清单见 [projects/README.md](projects/README.md)。
-
-## 新增子项目
-
-```powershell
-pwsh scripts/new-subproject.ps1 -Name my-subproject
-```
-
-脚本会从 `templates/subproject` 创建 `projects/<name>/` 及其四个标准目录，
-并自动纳入根 Cargo workspace。新增后即可运行 `cargo run -p <name>`。
-
-## 文档导航
-
-- [docs/VISION.md](docs/VISION.md) — 愿景与设计原则
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 概念架构与核心模型
-- [docs/ARCHITECTURE-DIAGRAM.md](docs/ARCHITECTURE-DIAGRAM.md) — **Mermaid 架构图与组件数据流**：组件拓扑、ACP 运行时层、数据落盘所有权、失败回退
-- [docs/SEQUENCE.md](docs/SEQUENCE.md) — **任务编排时序**：对话 → ACP Planner 拆解 → 工单组件 + DAG → ACP Worker 执行 → 验收
-- [docs/WORKER-RUNTIME.md](docs/WORKER-RUNTIME.md) — **Worker Runtime 抽象（仅 ACP driver）**：角色契约、RuntimeRegistry、多 ACP agent 扩展
-- [docs/ACP-RUNTIME.md](docs/ACP-RUNTIME.md) — **ACP 运行时**：planner/worker agent、acp-gateway/bridge、opencode 接入与多 agent 适配器
-- [docs/SYSTEM-DESIGN.md](docs/SYSTEM-DESIGN.md) — **系统设计**：服务拆分、领域模型、接口、运行与验证、当前边界
-- [docs/IM-CLIENT-OPTIONS.md](docs/IM-CLIENT-OPTIONS.md) — 开源 IM 客户端/后端调研与选型结论
-- [docs/WORKER-DESIGN.md](docs/WORKER-DESIGN.md) — Worker 工作体系设计沉淀（基于 v11 参考方案）
-- [docs/SUPERAGENT-COMPARE.md](docs/SUPERAGENT-COMPARE.md) — 官方 dsh-superagent 原型 vs Worker 工作体系 v11 对比
-- [docs/CONVENTIONS.md](docs/CONVENTIONS.md) — Monorepo 与工程约定

@@ -38,17 +38,20 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use super_agent_contracts::{
-    ExecuteRequest, ExecuteResponse, PlannerRequest, PlannerResponse, Usage, WORKER_RUNTIME_SPI,
-    new_id, now_iso,
+    AGENT_SPI, ExecuteRequest, ExecuteResponse, PlannerRequest, PlannerResponse, Usage, new_id,
+    now_iso,
 };
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tower_http::cors::{Any, CorsLayer};
 
-use crate::planner::{build_planner_prompt, build_retry_prompt, parse_planner_output};
+use crate::planner::{build_planner_prompt_with, build_retry_prompt, parse_planner_output};
 use crate::worker::{
-    build_worker_prompt, collect_changed_artifacts, finalize_worker_checks, planner_workspace_dir,
-    snapshot_workspace, trace_for_agent, workspace_dir,
+    build_worker_prompt_with, collect_changed_artifacts, finalize_worker_checks,
+    planner_workspace_dir, snapshot_workspace, trace_for_agent, workspace_dir,
 };
+
+pub const ACP_AGENT_HEADER: &str = "x-acp-agent";
+pub const ACP_MODEL_HEADER: &str = "x-acp-model";
 
 // ---------------------------------------------------------------------------
 // Config / state
@@ -279,7 +282,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "status": "ok",
         "service": "acp-gateway",
-        "implements": WORKER_RUNTIME_SPI,
+        "implements": AGENT_SPI,
         "driver": "acp",
         "bridge_url": state.config.bridge_url,
         "bridge_ok": bridge_ok,
@@ -385,10 +388,34 @@ async fn call_bridge(state: &AppState, req: &AcpRunRequest) -> Result<AcpRunResp
 
 async fn planner_decide(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<PlannerRequest>,
 ) -> Result<Json<PlannerResponse>, ApiError> {
     let started = Instant::now();
     let run_id = new_id("gw_plan");
+    // Agent selection: PlannerRequest (from AgentDefinition) -> x-acp-agent
+    // header -> gateway role binding.
+    let agent = req
+        .agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| header_override(&headers, ACP_AGENT_HEADER))
+        .unwrap_or_else(|| state.config.planner_agent.clone());
+    let model = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| state.config.planner_model.clone());
+    let instructions = req
+        .instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let cwd = planner_workspace_dir(&state.config.workspace_root, &req.conversation_id);
     if let Err(err) = tokio::fs::create_dir_all(&cwd).await {
         return Err(api_error(
@@ -398,24 +425,40 @@ async fn planner_decide(
     }
     // ACP agents require an absolute cwd.
     let cwd = std::path::absolute(&cwd).unwrap_or(cwd);
-    let base_prompt = build_planner_prompt(&req);
+    // Context abstraction: read the latest native session for this workspace
+    // (if one exists) and materialize the shared context board file.
+    let native_context = agent_context::ContextBridge::with_native_adapters()
+        .read_latest_for_workspace(&agent, &cwd)
+        .ok()
+        .flatten();
+    let board = agent_context::render_context_markdown(
+        &agent,
+        &req.shared_context,
+        native_context.as_ref(),
+    );
+    let board_path = cwd.join(agent_context::WORKSPACE_CONTEXT_FILE);
+    if let Err(err) = tokio::fs::write(&board_path, board).await {
+        eprintln!("[acp-gateway] write planner context board failed: {err}");
+    }
+    let base_prompt =
+        build_planner_prompt_with(&req, native_context.as_ref(), instructions.as_deref());
     let mut prompt = base_prompt.clone();
     let max_attempts = state.config.planner_max_attempts.max(1);
     let mut attempts = 0u32;
     let mut last_err = String::new();
     let mut total_tool_calls = 0usize;
     let mut last_session: Option<String> = None;
-    let mut last_agent = state.config.planner_agent.clone();
+    let mut last_agent = agent.clone();
     let mut last_output_chars = 0usize;
 
     for attempt in 1..=max_attempts {
         attempts = attempt;
         let run_req = AcpRunRequest {
-            agent: Some(state.config.planner_agent.clone()),
+            agent: Some(agent.clone()),
             role: "planner".into(),
             cwd: cwd.to_string_lossy().into_owned(),
             prompt: prompt.clone(),
-            model: state.config.planner_model.clone(),
+            model: model.clone(),
             timeout_ms: Some(state.config.planner_timeout_ms),
             auto_approve_permissions: Some(false),
         };
@@ -436,7 +479,7 @@ async fn planner_decide(
                                 id: run_id,
                                 kind: "planner".into(),
                                 agent: acp.agent,
-                                model: state.config.planner_model.clone(),
+                                model: model.clone(),
                                 request_ref: req.trigger_id.clone(),
                                 status: "done".into(),
                                 acp_session_id: acp.acp_session_id,
@@ -468,7 +511,7 @@ async fn planner_decide(
             id: run_id,
             kind: "planner".into(),
             agent: last_agent,
-            model: state.config.planner_model.clone(),
+            model: model.clone(),
             request_ref: req.trigger_id.clone(),
             status: "error".into(),
             acp_session_id: last_session,
@@ -490,9 +533,8 @@ async fn planner_decide(
 // Worker endpoint
 // ---------------------------------------------------------------------------
 
-/// Per-request runtime selector headers set by the orchestrator's
-/// `HttpWorkerRuntime` adapter when a runtime entry pins an ACP agent/model
-/// (e.g. runtime `acp:codex` -> `x-worker-agent: codex`).
+/// Per-job adapter/model headers set by the orchestrator's `AcpAgent`
+/// (e.g. worker binding `acp:codex` -> `x-acp-agent: codex`).
 fn header_override(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get(name)
@@ -509,12 +551,12 @@ async fn worker_execute(
 ) -> Result<Json<ExecuteResponse>, ApiError> {
     let started = Instant::now();
     let run_id = new_id("gw_worker");
-    // Default = role binding (`WORKER_AGENT`); an explicit runtime can pin a
-    // different ACP agent/model registered in acp-bridge.
-    let agent = header_override(&headers, "x-worker-agent")
+    // Default = role binding (`WORKER_AGENT`); an explicit Agent binding can
+    // pin a different ACP adapter/model registered in acp-bridge.
+    let agent = header_override(&headers, ACP_AGENT_HEADER)
         .unwrap_or_else(|| state.config.worker_agent.clone());
-    let model = header_override(&headers, "x-worker-model")
-        .or_else(|| state.config.worker_model.clone());
+    let model =
+        header_override(&headers, ACP_MODEL_HEADER).or_else(|| state.config.worker_model.clone());
 
     let permit = state
         .worker_gate
@@ -532,9 +574,27 @@ async fn worker_execute(
     }
     // ACP agents require an absolute cwd.
     let workspace = std::path::absolute(&workspace).unwrap_or(workspace);
+
+    // Context abstraction: read native session context for this agent (if any),
+    // then materialize the shared board into the workspace BEFORE the snapshot
+    // so AGENT_CONTEXT.md is shared context, never collected as a deliverable.
+    let native_context = agent_context::ContextBridge::with_native_adapters()
+        .read_latest_for_workspace(&agent, &workspace)
+        .ok()
+        .flatten();
+    let board = agent_context::render_context_markdown(
+        &agent,
+        &req.shared_context,
+        native_context.as_ref(),
+    );
+    let board_path = workspace.join(agent_context::WORKSPACE_CONTEXT_FILE);
+    if let Err(err) = tokio::fs::write(&board_path, board).await {
+        eprintln!("[acp-gateway] write worker context board failed: {err}");
+    }
+
     let before = snapshot_workspace(&workspace).unwrap_or_default();
     let existing: Vec<String> = before.keys().cloned().collect();
-    let prompt = build_worker_prompt(&req, &workspace, &existing);
+    let prompt = build_worker_prompt_with(&req, &workspace, &existing, native_context.as_ref());
     let run_req = AcpRunRequest {
         agent: Some(agent.clone()),
         role: "worker".into(),
@@ -918,6 +978,25 @@ mod tests {
                 speaker: "你".into(),
                 text: "之前聊过 Node 脚本".into(),
             }],
+            agent: Some("mock".into()),
+            model: None,
+            instructions: Some("planner persona".into()),
+            shared_context: vec![
+                super_agent_contracts::ContextEntry {
+                    at: "2026-12-26T00:00:00Z".into(),
+                    author: "human".into(),
+                    kind: "request".into(),
+                    node_key: None,
+                    text: "上一轮请求：写一个 Node 脚本".into(),
+                },
+                super_agent_contracts::ContextEntry {
+                    at: "2026-12-26T00:00:05Z".into(),
+                    author: "worker:write_impl".into(),
+                    kind: "node_result".into(),
+                    node_key: Some("write_impl".into()),
+                    text: "上一轮 worker 结果：calculator.js 已写入".into(),
+                },
+            ],
         }
     }
 
@@ -936,15 +1015,33 @@ mod tests {
             dependency_results: vec![],
             revision_note: None,
             runtime: None,
+            instructions: Some("worker persona".into()),
+            shared_context: vec![
+                super_agent_contracts::ContextEntry {
+                    at: "2026-12-26T00:00:00Z".into(),
+                    author: "human".into(),
+                    kind: "request".into(),
+                    node_key: None,
+                    text: "帮我用 Node 写一个 CLI 计算器".into(),
+                },
+                super_agent_contracts::ContextEntry {
+                    at: "2026-12-26T00:00:03Z".into(),
+                    author: "planner:mock".into(),
+                    kind: "plan".into(),
+                    node_key: None,
+                    text: "plan: Node CLI calculator | nodes: [write_impl, write_readme]".into(),
+                },
+            ],
         }
     }
 
     #[tokio::test]
     async fn planner_endpoint_returns_agent_plan_with_provenance() {
         let mock = spawn_mock_bridge(false).await;
+        let workspace_root = temp_dir("ws");
         let state = AppState::new(Config::for_tests(
             mock.url.clone(),
-            temp_dir("ws"),
+            workspace_root.clone(),
             temp_dir("data"),
         ));
         let app = app(state);
@@ -976,6 +1073,21 @@ mod tests {
             "history must reach planner agent"
         );
         assert!(prompt.contains("帮我用 Node 写一个 CLI 计算器"));
+        assert!(
+            prompt.contains("上一轮 worker 结果：calculator.js 已写入"),
+            "shared context board must be injected into planner prompt"
+        );
+        assert!(
+            prompt.contains("planner persona"),
+            "AgentDefinition instructions must reach planner prompt"
+        );
+        let board = workspace_root
+            .join("planner")
+            .join("c_agent")
+            .join(agent_context::WORKSPACE_CONTEXT_FILE);
+        let board_text = std::fs::read_to_string(&board).unwrap();
+        assert!(board_text.contains("上一轮请求：写一个 Node 脚本"));
+        assert!(board_text.contains("worker:write_impl"));
 
         let runs = app
             .oneshot(Request::get("/api/runs").body(Body::empty()).unwrap())
@@ -1074,12 +1186,28 @@ mod tests {
         let ws = workspace_root.join("wi_gateway_test");
         assert!(ws.join("calculator.js").is_file());
         assert!(ws.join("README.md").is_file());
+        let board =
+            std::fs::read_to_string(ws.join(agent_context::WORKSPACE_CONTEXT_FILE)).unwrap();
+        assert!(
+            board.contains("plan: Node CLI calculator")
+                && board.contains("帮我用 Node 写一个 CLI 计算器"),
+            "gateway must materialize the shared context board before worker runs"
+        );
+        assert!(!names.contains(&agent_context::WORKSPACE_CONTEXT_FILE));
         let prompt = mock.last_worker_prompt.lock().unwrap().clone();
         assert!(
             prompt.contains("写 calculator.js 与 test.js"),
             "planner instruction must reach worker"
         );
         assert!(prompt.contains("```json"));
+        assert!(
+            prompt.contains("共享上下文") && prompt.contains("plan: Node CLI calculator"),
+            "shared context must reach worker prompt"
+        );
+        assert!(
+            prompt.contains("worker persona"),
+            "worker AgentDefinition instructions must reach prompt"
+        );
 
         assert!(data_dir.join("gateway-runs.jsonl").is_file());
         let runs = app
@@ -1109,8 +1237,8 @@ mod tests {
             .oneshot(
                 Request::post("/api/worker/execute")
                     .header("content-type", "application/json")
-                    .header("x-worker-agent", "codex-acp")
-                    .header("x-worker-model", "codex-mini")
+                    .header("x-acp-agent", "codex-acp")
+                    .header("x-acp-model", "codex-mini")
                     .body(Body::from(
                         serde_json::to_vec(&execute_req("wi_runtime_override")).unwrap(),
                     ))

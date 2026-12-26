@@ -1177,7 +1177,8 @@ mod tests {
         let dir = temp_dir("shim");
         let shim = dir.join("fake-agent.cmd");
         std::fs::write(&shim, "@echo off\r\n").unwrap();
-        let (cmd, args) = resolve_launch(&shim.to_string_lossy(), vec!["acp".into(), "--flag".into()]);
+        let (cmd, args) =
+            resolve_launch(&shim.to_string_lossy(), vec!["acp".into(), "--flag".into()]);
         #[cfg(windows)]
         {
             assert!(

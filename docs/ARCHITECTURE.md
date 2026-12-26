@@ -1,76 +1,106 @@
-# 概念架构
+# 整体架构
 
-> 本文是概念模型（为什么做、人的接口面）。**可运行实现**（服务拆分、接口、
-> 混合领域模型、运行与验证）见 [SYSTEM-DESIGN.md](SYSTEM-DESIGN.md)；
-> **Mermaid 架构图与组件数据流**见 [ARCHITECTURE-DIAGRAM.md](ARCHITECTURE-DIAGRAM.md)；
-> **工单 + DAG 任务编排时序**见 [SEQUENCE.md](SEQUENCE.md)。
->
-> Worker / planner / DAG 编排层的参考设计沉淀见 [WORKER-DESIGN.md](WORKER-DESIGN.md)
-> （基于 `references/` 中的 Worker 工作体系 v11 方案）。
-> 官方 `dsh-superagent-prototype` 与 v11 的对比见 [SUPERAGENT-COMPARE.md](SUPERAGENT-COMPARE.md)。
-> IM 客户端/后端的开源调研与选型见 [IM-CLIENT-OPTIONS.md](IM-CLIENT-OPTIONS.md)。
+> 本文回答：为什么这样分层、系统由哪些部分组成、各子项目边界是什么。
+> 语义/流程/配置/证据见 [AGENT-ARCHITECTURE.md](AGENT-ARCHITECTURE.md)、[CONTEXT-LAYER.md](CONTEXT-LAYER.md)、[SYSTEM-DESIGN.md](SYSTEM-DESIGN.md)；Mermaid 图见 [ARCHITECTURE-DIAGRAM.md](ARCHITECTURE-DIAGRAM.md) 与 [SEQUENCE.md](SEQUENCE.md)。
 
-## 核心循环
+## 人机闭环
 
 ```text
-人类输入需求
+人类提出意图
      │
      ▼
-┌─────────────────────────────────────────────┐
-│                 Agent Loop                  │
-│  理解意图 → 规划 → 执行 → 验证 → 修正/重试   │
-│                     │                       │
-│                     ▼                       │
-│              Decision Gate                  │
-│        （仅在必要时升级给人类决策）          │
-└─────────────────────────────────────────────┘
+─────────────────────────────────────────────────────────
+                 Agent Loop
+  读对话/共享上下文 → 规划（Planner Agent）→ 执行（Worker Agents）
+       → 验证（checks）→ 交付（artifacts / delivery）
+                     │
+                     ▼
+              Decision Gate
+        需要人在场时：Confirm / 人工验收
+─────────────────────────────────────────────────────────
      │
      ▼
-产出物（Deliverables / Artifacts）
+交付物（Artifacts / Deliverables）
      │
      ▼
-人类检查产出物是否符合预期
-     │
-     ├── 符合 → 完成
-     └── 不符合 → 提出新需求 / 修改意见 → 进入下一轮
+验收是否符合预期
+  ├─ 是 → 接受 → 关闭
+  └─ 否 → 驳回并给意见 → 写入共享上下文 → Worker 返工 → 重新交付
 ```
 
-## 核心概念
+## 核心理念
 
 | 概念 | 说明 |
-|------|------|
-| 需求（Intent） | 人类输入的目标或修改意见，是唯一需要人类主动提供的输入 |
-| Agent Loop | Agent 自主推进工作的闭环：理解、规划、执行、验证、修正 |
-| 决策门（Decision Gate） | 判断当前是否需要人类决策；默认放行给 Agent，仅必要时升级 |
-| 决策请求（Decision Request） | 升级给人类时提供的最小信息：背景、选项、建议、影响 |
-| 产出物（Artifact） | 任务的交付结果，人类验收的唯一对象，落盘于子项目 `artifacts/` |
-| 验收（Review） | 人类检查产出物是否符合预期，并给出继续或修改的反馈 |
+|---|---|
+| 意图（Intent） | 用户用自然语言表达目标，可以带范围/约束/验收要求 |
+| Agent Loop | Planner 与 Worker 都是 Agent；中心抽象是 Agent，不是 Worker |
+| 决策门（Decision Gate） | 信息不足时 Confirm；需要人工验收时 Delivery pending；其余自动流转 |
+| 决策请求 | Confirm 卡：一个关键问题 + 2–4 个可点击建议 |
+| 交付物（Artifact） | 工作区真实文件上传到 artifact-service，SHA-256 可下载 |
+| 验收（Review） | 规则验收 / 自动验收 / 人工接受或驳回返工 |
 
-## 人类接口面
+## 当前分层（ACP-only 实现）
 
-本项目希望人类接口面保持极小：
+ACP 只是 **Agent 抽象的一种实现**；不再有 `agent-runtime`、`worker-runtime`、本地 LLM/工具循环、CLI driver 或本地 planner 回退。
 
-- **输入**：提出需求 / 修改意见
-- **决策**：仅当 Decision Gate 升级时回答一个明确的问题
-- **产出**：查看并验收产出物
+```text
+L4 应用/编排层   projects/agent-orchestrator
+   - AgentCatalog：planner + worker AgentDefinition（GET /api/agents）
+   - AgentRegistry.execute(AgentJob)   ← 只依赖 L3 抽象
+   - SharedContext board（contexts.json + root 快照）
+   - Planner 流程 / DAG / 工单 / 验收 / 返工 / 事件
+        │ 依赖抽象
+        ▼
+L3 抽象层
+   projects/agent           trait Agent、AgentJob::{Planner,Worker}、AgentOutcome、
+                            AgentError、AgentDescriptor/AgentHealth、AgentRegistry
+   projects/agent-context   ContextAdapter（locate/read/encode）+ ContextBridge
+                            （read_session / inject_session / render / AGENT_CONTEXT.md）
+        ▲ impl Agent                         ▲ 被 gateway 调用来写上下文/读原生会话
+        │
+L2 实现层        projects/acp-agent
+   - AcpAgent: impl Agent（Planner job → /api/planner/decide；Worker job → /api/worker/execute）
+   - headers x-acp-agent / x-acp-model；错误分类
+        │ ACP driver HTTP
+        ▼
+L1 ACP driver    projects/acp-gateway（:8085）+ projects/acp-bridge（:8086）
+   - gateway：角色 prompt/输出契约、上下文注入（AGENT_CONTEXT.md + prompt）、
+     工作区快照、产物/checks/trace、deploy.json 自动部署、运行审计
+   - bridge：ACP v1 客户端、适配器注册、PATH/PATHEXT/Windows .cmd、权限/tool_call 事件
+        │ ACP v1 stdio
+        ▼
+L0 ACP agents    opencode acp（默认）/ dsh acp / codex ACP adapter / kode-acp / mock（测试）
+```
 
-除此之外的过程细节都由 Agent 自行处理。
+支撑服务：`im-service`（:8081，IM + Web 客户端）、`workitem-service`（:8087，工单/DAG）、`artifact-service`（:8084，产物）。
 
-## 当前子项目
+## 子项目
 
-按「变化原因」拆分为 6 个可独立部署的服务 + 内嵌契约库 + Web 客户端；Worker 只保留 **ACP driver**：默认 runtime 是 `acp:opencode`，其它 ACP 兼容 agent（dsh / codex ACP adapter / kode 等）通过配置注册为 `acp:<agent>`；确定性测试用 `acp:mock`（mock ACP agent，仍走真实 ACP 协议）：
+| 子项目 | 定位 | 状态 |
+|---|---|---|
+| [projects/agent](../projects/agent/docs/README.md) | Agent 抽象层（trait Agent / AgentJob / AgentRegistry） | 新增 |
+| [projects/agent-context](../projects/agent-context/docs/README.md) | 上下文抽象层（原生会话读取/转换/注入 + 共享上下文渲染） | 新增 |
+| [projects/acp-agent](../projects/acp-agent/docs/README.md) | Agent 的 ACP 实现（impl Agent for AcpAgent） | 新增 |
+| [projects/contracts](../projects/contracts/docs/README.md) | 共享 DTO / `AGENT_SPI="agent/v1"` / AgentDefinition / ContextEntry | 更新 |
+| [projects/agent-orchestrator](../projects/agent-orchestrator/docs/README.md) | 应用编排：Agent 定义/池、共享上下文、DAG、工单、验收 | 重构 |
+| [projects/acp-gateway](../projects/acp-gateway/docs/README.md) | ACP driver：planner/worker 通道、上下文注入、工作区产物/checks/deploy | 更新 |
+| [projects/acp-bridge](../projects/acp-bridge/docs/README.md) | ACP v1 客户端桥 + 适配器注册表 | 保持 |
+| [projects/im-service](../projects/im-service/docs/README.md) | IM API/WebSocket/会话 SPA/@触发/卡片 | 保持 |
+| [projects/workitem-service](../projects/workitem-service/docs/README.md) | 工单组件（root/task + parent/blocks + ready） | 保持 |
+| [projects/artifact-service](../projects/artifact-service/docs/README.md) | 产物存储与下载 | 保持 |
+| [projects/web-client](../projects/web-client/docs/README.md) | Web 前端源码（嵌入 im-service） | 保持 |
+| [projects/super-agent](../projects/super-agent/docs/README.md) | 愿景入口占位 | 保持 |
 
-| 子项目 | 对应概念 | 说明 |
-|--------|---------|------|
-| [contracts](../projects/contracts/docs/README.md) | 统一语言 | 共享 DTO / 卡片 / 触发 / 反馈 / 动作 / Planner DTO / 历史 / `ExecuteRequest.runtime` hint / `WORKER_RUNTIME_SPI` |
-| [im-service](../projects/im-service/docs/README.md) | 人类接口面 | 单聊/群聊、触发规则 + 对话历史、WebSocket、托管 SPA |
-| [agent-orchestrator](../projects/agent-orchestrator/docs/README.md) | Agent Loop + Decision Gate | gateway planner（仅 ACP）、**ACP RuntimeRegistry**（`acp:*`）、DAG 调度、重试、验收/返工、工单同步 |
-| [acp-gateway](../projects/acp-gateway/docs/README.md) | planner 通道 + ACP worker runtime driver | planner（面向人）；worker（面向任务）按 `x-worker-agent/model` 选适配器、prompt/契约/工作区/检查/deploy.json；角色默认绑定 |
-| [acp-bridge](../projects/acp-bridge/docs/README.md) | ACP 协议桥 | 自研 ACP v1 客户端 + 适配器注册表：启动并驱动 opencode / dsh / codex ACP 适配器 / kode / mock 等子进程、权限、tool trace、超时；PATH/PATHEXT/`.cmd` 启动规范化 |
-| [workitem-service](../projects/workitem-service/docs/README.md) | 工单组件 | root/子工单 1:1 DAG 节点、parent/blocks 关系、ready 集合、执行态与审计 |
-| [artifact-service](../projects/artifact-service/docs/README.md) | 产出物 | SHA-256 存储与下载 |
-| [web-client](../projects/web-client/docs/README.md) | 人类接口面 | 会话 + 任务卡片 + 工具 trace + planner 溯源 + 工单面板 + 交付物工作台 |
+## 关键取舍
 
-- `super-agent`：早期理念入口骨架（保留）。
-- Worker Runtime 抽象（仅 ACP driver）见 [WORKER-RUNTIME.md](WORKER-RUNTIME.md)；ACP 运行时细节见 [ACP-RUNTIME.md](ACP-RUNTIME.md)；系统整体见 [SYSTEM-DESIGN.md](SYSTEM-DESIGN.md)。
-- 后续可演进：鉴权/多用户、生产存储与事件总线、更多 ACP agent（dsh/codex 等）真实 E2E 与动态选型、opencode/worker 沙箱隔离、IM 开源前端适配（见选型文档）。
+1. **中心抽象是 Agent**：Worker 不是抽象层；`AgentJob` 的 role（Planner/Worker）描述“这次让它干什么”，两类 Agent 共用同一个 `AgentRegistry` 与 `AcpAgent` 后端。避免 Planner 另开一条通道、Worker 抽象无法支持 Planner 的割裂。
+2. **ACP 是 Agent 的一种实现**：`projects/acp-agent` 直接 `impl Agent for AcpAgent`，让“ACP 只是实现”在 crate 依赖与代码上可见；抽象层不出现 ACP/HTTP。
+3. **不手写 agent runtime**：用成熟 ACP agent（opencode 等）承载 LLM/工具循环；平台只负责角色契约、工作区、产物/校验、上下文、调度与部署。
+4. **上下文是独立抽象层**：共享上下文板有权威存储（orchestrator）；原生会话读取/格式转换/注入由 `agent-context` 适配器完成，gateway 只调用 SPI。
+5. **确定性测试不引入第二套运行时**：`mock` ACP agent 是真实 ACP stdio 进程，仍走 `AcpAgent → gateway → bridge` 全链路。
+6. **不做旧契约兼容**：`agent/v1`、`x-acp-agent`、`AGENT_DEFAULT`、`ACP_AGENTS_CONFIG` 等按新语义命名，旧 `/api/runtimes` 等直接移除。
+
+## 参考
+
+- [SYSTEM-DESIGN.md](SYSTEM-DESIGN.md) · [AGENT-ARCHITECTURE.md](AGENT-ARCHITECTURE.md) · [CONTEXT-LAYER.md](CONTEXT-LAYER.md) · [ACP-RUNTIME.md](ACP-RUNTIME.md) · [WORKER-DESIGN.md](WORKER-DESIGN.md)
+- 历史资料：[SUPERAGENT-COMPARE.md](SUPERAGENT-COMPARE.md)、[IM-CLIENT-OPTIONS.md](IM-CLIENT-OPTIONS.md)；参考原文在 `references/`。

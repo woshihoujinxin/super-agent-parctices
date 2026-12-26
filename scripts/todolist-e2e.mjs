@@ -170,13 +170,13 @@ function sqliteFilesIn(root) {
 // ---------------------------------------------------------------------------
 
 console.log("== TodoList E2E 0. preconditions ==");
-const [bridgeAgents, gatewayHealth, gatewayAgents, workitemHealth, orchestratorHealth, runtimes] = await Promise.all([
+const [bridgeAgents, gatewayHealth, gatewayAgents, workitemHealth, orchestratorHealth, agentPool] = await Promise.all([
   getJson(`${BRIDGE}/api/agents`),
   getJson(`${GATEWAY}/health`),
   getJson(`${GATEWAY}/api/agents`),
   getJson(`${WORKITEM}/health`),
   getJson(`${ORCH}/health`),
-  getJson(`${ORCH}/api/runtimes`),
+  getJson(`${ORCH}/api/agents`),
 ]);
 const opencode = (bridgeAgents.agents || []).find((a) => a.id === "opencode");
 check(Boolean(opencode?.available), `opencode ACP adapter available (${opencode?.command})`);
@@ -189,9 +189,15 @@ check(
 check(workitemHealth.status === "ok" && workitemHealth.service === "workitem-service", "workitem-service (工单组件) healthy");
 check(orchestratorHealth.status === "ok", "orchestrator healthy");
 check(
-  runtimes.spi === "worker-runtime/v1" && runtimes.default_runtime === "acp:opencode" &&
-    (runtimes.runtimes || []).some((r) => r.id === "acp:opencode" && r.kind === "acp" && r.agent === "opencode" && r.health?.ok === true),
-  "worker runtime registry selects acp:opencode via worker-runtime/v1 SPI",
+  agentPool.spi === "agent/v1" && agentPool.default_agent === "acp:opencode" &&
+    (agentPool.agents || []).some((r) => r.id === "acp:opencode" && r.kind === "acp" && r.agent === "opencode" && r.health?.ok === true) &&
+    (agentPool.fallbacks || []).length === 0,
+  "Agent pool selects acp:opencode via agent/v1 SPI (no fallback)",
+);
+check(
+  (agentPool.definitions || []).some((d) => d.role === "planner" && d.runtime === "acp:opencode" && d.shared_context === true) &&
+    (agentPool.definitions || []).some((d) => d.role === "worker" && d.runtime === "acp:opencode" && d.shared_context === true),
+  "planner + worker are first-class Agent definitions sharing context",
 );
 
 const rootIdsBefore = new Set((await getJson(`${ORCH}/api/roots`)).roots.map((r) => r.id));
@@ -268,8 +274,28 @@ check(
   "every node executed by real opencode ACP worker (no local fallback)",
 );
 check(
-  root.nodes.every((n) => !(n.result?.trace ?? []).some((t) => t.tool === "runtime.fallback")),
-  "no worker runtime fallback occurred",
+  root.nodes.every((n) => !(n.result?.trace ?? []).some((t) => t.tool === "agent.fallback")),
+  "no Agent fallback occurred",
+);
+check(
+  Array.isArray(root.shared_context) &&
+    root.shared_context.some((e) => e.kind === "request") &&
+    root.shared_context.some((e) => e.kind === "plan") &&
+    root.shared_context.some((e) => e.kind === "node_result"),
+  "root shared_context snapshot carries request + plan + worker results",
+);
+const groupCtx = await getJson(`${ORCH}/api/contexts/${CONV}`);
+check(
+  (groupCtx.entries || []).some((e) => e.author.startsWith("planner:opencode")) &&
+    (groupCtx.entries || []).some((e) => e.author.startsWith("worker:")),
+  "group conversation context board records planner + worker entries",
+);
+const sharedBoardPath = path.join(workspace, "AGENT_CONTEXT.md");
+check(existsSync(sharedBoardPath), "gateway materialized AGENT_CONTEXT.md in the TodoList workspace");
+check(
+  readFileSync(sharedBoardPath, "utf8").includes("Shared context") &&
+    readFileSync(sharedBoardPath, "utf8").includes("plan:"),
+  "AGENT_CONTEXT.md carries the shared context board",
 );
 const allTools = root.nodes.flatMap((n) => n.result?.trace ?? []);
 check(allTools.length > 0, `ACP bridge captured ${allTools.length} real opencode tool calls`);
@@ -500,8 +526,8 @@ check(
   "orchestrator event log records ACP plan.decided",
 );
 check(
-  !eventsText.split(/\r?\n/).some((line) => line.includes('"worker.runtime_fallback"') && line.includes(root.id)),
-  "no worker runtime fallback for TodoList run",
+  !eventsText.split(/\r?\n/).some((line) => line.includes('"agent.fallback"') && line.includes(root.id)),
+  "no Agent fallback occurred for TodoList run",
 );
 const wiEvents = readFileSync("projects/workitem-service/artifacts/data/events.jsonl", "utf8");
 check(

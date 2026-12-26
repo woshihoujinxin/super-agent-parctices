@@ -13,6 +13,7 @@ reqwest.workspace = true
 sha2.workspace = true
 hex.workspace = true
 super-agent-contracts = { path = "../../contracts/code" }
+agent-context = { path = "../../agent-context/code" }
 acp-bridge = { path = "../../acp-bridge/code" }
 
 [dev-dependencies]

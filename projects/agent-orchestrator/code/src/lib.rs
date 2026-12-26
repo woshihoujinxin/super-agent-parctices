@@ -1,19 +1,24 @@
 //! Agent orchestrator microservice.
 //!
-//! Hybrid design: the official dsh-superagent concepts (Source/Trigger intake,
-//! Ticket-like root work, Assignment attempts, Attention for human acceptance,
-//! single writer + append-only events) plus the v11 Worker system concepts
-//! (WorkItem DAG, fixed plan, ready set, maxParallel, acceptance policy,
-//! waker sweep, delivery bundle, unified Feedback).
+//! Application layer over the Agent abstraction: planner and worker are both
+//! first-class agents (`AgentDefinition`) executed through `AgentRegistry` /
+//! `AgentJob`; the only execution backend wired here is `acp-agent` (ACP
+//! driver `acp-gateway` + `acp-bridge` + local ACP agent process).
+//!
+//! Besides DAG scheduling and human acceptance, the orchestrator owns the
+//! shared context board (`contexts.json` + per-root snapshots) written by
+//! humans, the planner agent and worker agents. The gateway injects that board
+//! into agent prompts and `AGENT_CONTEXT.md`.
 
+pub mod agents;
+pub mod context_board;
 pub mod domain;
 pub mod engine;
 pub mod planner;
-pub mod runtimes;
 pub mod workitems;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -27,36 +32,43 @@ use axum::{
     routing::{get, post},
 };
 use serde_json::{Value, json};
-use super_agent_contracts::{ActionResult, AgentAction, AgentTrigger, TriggerResponse, now_iso};
+use super_agent_agent::AgentRegistry;
+use super_agent_contracts::{
+    ActionResult, AgentAction, AgentTrigger, ContextEntry, TriggerResponse, now_iso,
+};
 use tokio::{
     io::AsyncWriteExt,
     sync::{Mutex, RwLock},
 };
 use tower_http::cors::{Any, CorsLayer};
 
+use crate::agents::AgentCatalog;
 use crate::domain::{NodeStatus, RootState, RootWork};
 
 #[derive(Debug, Clone)]
 pub struct Config {
     pub im_url: String,
     pub artifact_url: String,
-    /// ACP gateway: the single worker driver (planner + ACP worker runtime)
-    /// and the base URL for `acp:<agent>` runtimes. `off`/`none`/`0`/empty
-    /// disables ACP (the service then has no planner and no worker runtime).
+    /// ACP driver gateway base URL. `off`/`none`/`0`/empty disables ACP (the
+    /// service then has no executable Agent at all).
     pub acp_gateway_url: Option<String>,
     /// Work item (工单) component. Empty env value disables ticket sync.
     pub workitem_url: Option<String>,
-    /// ACP agent bound to the built-in `acp:<agent>` worker runtime.
+    /// Planner Agent ACP adapter id (`PLANNER_AGENT`, default `opencode`).
+    pub planner_agent: String,
+    pub planner_model: Option<String>,
+    pub planner_instructions: Option<String>,
+    /// Worker Agent ACP adapter id (`WORKER_AGENT`, default `opencode`).
     pub worker_agent: String,
-    /// Explicit default worker runtime id (`WORKER_RUNTIME`); `None` derives
-    /// `acp:<WORKER_AGENT>` when the gateway is configured.
-    pub worker_runtime: Option<String>,
-    /// Explicit fallback chain (`WORKER_FALLBACK_RUNTIMES`) among registered
-    /// ACP runtimes; `None` uses the config file's list or none.
-    pub worker_fallbacks: Option<Vec<String>>,
-    /// Optional JSON file registering additional ACP agent runtimes
-    /// (`WORKER_RUNTIMES_CONFIG`).
-    pub worker_runtimes_config: Option<PathBuf>,
+    pub worker_model: Option<String>,
+    pub worker_instructions: Option<String>,
+    /// Explicit default Agent execution binding (`AGENT_DEFAULT`, e.g.
+    /// `acp:opencode`); `None` derives `acp:<WORKER_AGENT>`.
+    pub default_agent: Option<String>,
+    /// Explicit fallback chain (`AGENT_FALLBACKS`) among registered agents.
+    pub agent_fallbacks: Option<Vec<String>>,
+    /// Optional JSON file registering additional ACP agents (`ACP_AGENTS_CONFIG`).
+    pub agent_config: Option<PathBuf>,
     pub max_attempts: u32,
     pub retry_delay_ms: u64,
     pub sweep_interval_ms: u64,
@@ -70,10 +82,14 @@ impl Config {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(default)
         };
-        let acp_gateway_url =
-            std::env::var("ACP_GATEWAY_URL").unwrap_or_else(|_| "http://127.0.0.1:8085".into());
-        let acp_gateway_url = {
-            let trimmed = acp_gateway_url.trim();
+        let nonempty = |key: &str| {
+            std::env::var(key)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let enabled = |raw: String| {
+            let trimmed = raw.trim();
             if trimmed.is_empty()
                 || trimmed.eq_ignore_ascii_case("off")
                 || trimmed.eq_ignore_ascii_case("none")
@@ -84,47 +100,33 @@ impl Config {
                 Some(trimmed.to_string())
             }
         };
-        let workitem_url =
-            std::env::var("WORKITEM_URL").unwrap_or_else(|_| "http://127.0.0.1:8087".into());
-        let workitem_url = {
-            let trimmed = workitem_url.trim();
-            if trimmed.is_empty()
-                || trimmed.eq_ignore_ascii_case("off")
-                || trimmed.eq_ignore_ascii_case("none")
-                || trimmed == "0"
-            {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        };
-        let worker_agent = std::env::var("WORKER_AGENT")
+        let acp_gateway_url = enabled(
+            std::env::var("ACP_GATEWAY_URL").unwrap_or_else(|_| "http://127.0.0.1:8085".into()),
+        );
+        let workitem_url = enabled(
+            std::env::var("WORKITEM_URL").unwrap_or_else(|_| "http://127.0.0.1:8087".into()),
+        );
+        let agent_fallbacks = std::env::var("AGENT_FALLBACKS")
             .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| runtimes::DEFAULT_WORKER_AGENT.into());
-        let worker_runtime = std::env::var("WORKER_RUNTIME")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
-        let worker_fallbacks = std::env::var("WORKER_FALLBACK_RUNTIMES")
-            .ok()
-            .map(|raw| runtimes::parse_runtime_list(&raw));
-        let worker_runtimes_config = std::env::var("WORKER_RUNTIMES_CONFIG")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
+            .map(|raw| agents::parse_agent_list(&raw));
+        let agent_config = nonempty("ACP_AGENTS_CONFIG").map(PathBuf::from);
         Self {
             im_url: std::env::var("IM_URL").unwrap_or_else(|_| "http://127.0.0.1:8081".into()),
             artifact_url: std::env::var("ARTIFACT_URL")
                 .unwrap_or_else(|_| "http://127.0.0.1:8084".into()),
             acp_gateway_url,
             workitem_url,
-            worker_agent,
-            worker_runtime,
-            worker_fallbacks,
-            worker_runtimes_config,
+            planner_agent: nonempty("PLANNER_AGENT")
+                .unwrap_or_else(|| agents::DEFAULT_ACP_AGENT.into()),
+            planner_model: nonempty("ACP_PLANNER_MODEL"),
+            planner_instructions: nonempty("PLANNER_INSTRUCTIONS"),
+            worker_agent: nonempty("WORKER_AGENT")
+                .unwrap_or_else(|| agents::DEFAULT_ACP_AGENT.into()),
+            worker_model: nonempty("ACP_WORKER_MODEL"),
+            worker_instructions: nonempty("WORKER_INSTRUCTIONS"),
+            default_agent: nonempty("AGENT_DEFAULT"),
+            agent_fallbacks,
+            agent_config,
             max_attempts: parse("ORCH_MAX_ATTEMPTS", 3).max(1) as u32,
             retry_delay_ms: parse("ORCH_RETRY_DELAY_MS", 400),
             sweep_interval_ms: parse("ORCH_SWEEP_MS", 1000).max(200),
@@ -137,10 +139,15 @@ impl Config {
             artifact_url,
             acp_gateway_url: None,
             workitem_url: None,
-            worker_agent: runtimes::DEFAULT_WORKER_AGENT.into(),
-            worker_runtime: None,
-            worker_fallbacks: None,
-            worker_runtimes_config: None,
+            planner_agent: agents::DEFAULT_ACP_AGENT.into(),
+            planner_model: None,
+            planner_instructions: None,
+            worker_agent: agents::DEFAULT_ACP_AGENT.into(),
+            worker_model: None,
+            worker_instructions: None,
+            default_agent: None,
+            agent_fallbacks: None,
+            agent_config: None,
             max_attempts: 3,
             retry_delay_ms: 100,
             sweep_interval_ms: 200,
@@ -157,9 +164,13 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub config: Config,
     pub http: reqwest::Client,
-    /// ACP worker runtime registry (SPI) built from `Config`: built-in
-    /// `acp:<WORKER_AGENT>` + `WORKER_RUNTIMES_CONFIG`, default + fallback chain.
-    pub runtimes: Arc<runtimes::RuntimeRegistry>,
+    /// Agent execution pool (abstraction `super_agent_agent::AgentRegistry`,
+    /// ACP backend `acp_agent::AcpAgent`).
+    pub agents: Arc<AgentRegistry>,
+    /// First-class Agent definitions exposed by `/api/agents` (planner + workers).
+    pub catalog: Arc<AgentCatalog>,
+    /// Shared context board per conversation (planner / worker / human).
+    pub contexts: Arc<RwLock<HashMap<String, Vec<ContextEntry>>>>,
 }
 
 impl AppState {
@@ -185,12 +196,19 @@ impl AppState {
                 roots.insert(root.id.clone(), root);
             }
         }
+        let contexts_path = data_dir.join("contexts.json");
+        let mut contexts = HashMap::new();
+        if let Ok(text) = tokio::fs::read_to_string(&contexts_path).await
+            && let Ok(map) = serde_json::from_str::<HashMap<String, Vec<ContextEntry>>>(&text)
+        {
+            contexts = map;
+        }
         let http = reqwest::Client::builder()
             // Workers are real agents doing file edits and commands; allow long turns.
             .timeout(Duration::from_secs(900))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        let runtimes = runtimes::build(&config);
+        let (agent_pool, catalog) = agents::build(&config);
         Self {
             roots: Arc::new(RwLock::new(roots)),
             triggers: Arc::new(Mutex::new(HashMap::new())),
@@ -199,7 +217,9 @@ impl AppState {
             data_dir,
             config,
             http,
-            runtimes: Arc::new(runtimes),
+            agents: Arc::new(agent_pool),
+            catalog: Arc::new(catalog),
+            contexts: Arc::new(RwLock::new(contexts)),
         }
     }
 
@@ -211,6 +231,70 @@ impl AppState {
         if let Err(err) = tokio::fs::write(&path, json).await {
             eprintln!("[orchestrator] persist roots failed: {err}");
         }
+    }
+
+    pub async fn persist_contexts(&self) {
+        let map: BTreeMap<String, Vec<ContextEntry>> = {
+            let contexts = self.contexts.read().await;
+            contexts
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        };
+        let json = serde_json::to_string_pretty(&map).unwrap_or_else(|_| "{}".into());
+        let path = self.data_dir.join("contexts.json");
+        if let Err(err) = tokio::fs::write(&path, json).await {
+            eprintln!("[orchestrator] persist contexts failed: {err}");
+        }
+    }
+
+    pub async fn conversation_context(&self, conversation_id: &str) -> Vec<ContextEntry> {
+        self.contexts
+            .read()
+            .await
+            .get(conversation_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Append an entry to a conversation's shared context board.
+    pub async fn append_conversation_context(
+        &self,
+        conversation_id: &str,
+        entry: ContextEntry,
+    ) -> ContextEntry {
+        {
+            let mut contexts = self.contexts.write().await;
+            let list = contexts.entry(conversation_id.to_string()).or_default();
+            context_board::push_limited(list, entry.clone());
+        }
+        self.persist_contexts().await;
+        entry
+    }
+
+    /// Append an entry to a root's shared context snapshot and to the
+    /// conversation board it belongs to.
+    pub async fn append_root_context(&self, root_id: &str, entry: ContextEntry) -> bool {
+        let conversation_id = {
+            let mut roots = self.roots.write().await;
+            let Some(root) = roots.get_mut(root_id) else {
+                return false;
+            };
+            context_board::push_limited(&mut root.shared_context, entry.clone());
+            root.updated_at = now_iso();
+            Some(root.conversation_id.clone())
+        };
+        let Some(conversation_id) = conversation_id else {
+            return false;
+        };
+        {
+            let mut contexts = self.contexts.write().await;
+            let list = contexts.entry(conversation_id).or_default();
+            context_board::push_limited(list, entry);
+        }
+        self.persist_roots().await;
+        self.persist_contexts().await;
+        true
     }
 
     pub async fn append_event(&self, event: Value) {
@@ -258,31 +342,48 @@ pub fn app(state: AppState) -> Router {
         .route("/api/roots", get(list_roots))
         .route("/api/roots/{id}", get(get_root))
         .route("/api/roots/{id}/tickets", get(root_tickets))
-        .route("/api/runtimes", get(list_runtimes))
+        .route("/api/agents", get(list_agents))
+        .route("/api/contexts/{conversation_id}", get(get_context))
         .layer(cors)
         .with_state(state)
 }
 
 async fn health(State(state): State<AppState>) -> Json<Value> {
     let root_count = state.roots.read().await.len();
+    let context_count = state.contexts.read().await.len();
     Json(json!({
         "status": "ok",
         "service": "agent-orchestrator",
         "roots": root_count,
         "active": state.active_roots.lock().await.len(),
-        "worker_runtime": runtimes::summary(&state.runtimes),
+        "agent_pool": agents::summary(&state.agents),
+        "agent_definitions": state.catalog.definitions.len(),
+        "contexts": context_count,
     }))
 }
 
-/// Discovery for the Worker Runtime SPI: configured default + fallback chain
-/// and every registered runtime with descriptor/capabilities + live health.
-async fn list_runtimes(State(state): State<AppState>) -> Json<Value> {
-    let statuses = state.runtimes.statuses().await;
+/// Discovery of first-class Agent definitions (planner + workers) and the
+/// registered Agent execution pool with live health.
+async fn list_agents(State(state): State<AppState>) -> Json<Value> {
+    let statuses = state.agents.statuses().await;
     Json(json!({
-        "spi": super_agent_contracts::WORKER_RUNTIME_SPI,
-        "default_runtime": state.runtimes.default_runtime(),
-        "fallbacks": state.runtimes.fallbacks(),
-        "runtimes": statuses,
+        "spi": super_agent_contracts::AGENT_SPI,
+        "driver": agents::ACP_DRIVER,
+        "default_agent": state.agents.default_agent(),
+        "fallbacks": state.agents.fallbacks(),
+        "agents": statuses,
+        "definitions": state.catalog.definitions,
+    }))
+}
+
+async fn get_context(
+    State(state): State<AppState>,
+    Path(conversation_id): Path<String>,
+) -> Json<Value> {
+    let entries = state.conversation_context(&conversation_id).await;
+    Json(json!({
+        "conversation_id": conversation_id,
+        "entries": entries,
     }))
 }
 

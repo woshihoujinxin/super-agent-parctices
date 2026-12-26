@@ -108,19 +108,24 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---------------------------------------------------------------------------
 console.log("== Interactions 0. preconditions ==");
-const [imHealth, orchHealth, wiHealth, runtimes] = await Promise.all([
+const [imHealth, orchHealth, wiHealth, agents] = await Promise.all([
   getJson(`${IM}/health`),
   getJson(`${ORCH}/health`),
   getJson("http://127.0.0.1:8087/health"),
-  getJson(`${ORCH}/api/runtimes`),
+  getJson(`${ORCH}/api/agents`),
 ]);
 check(imHealth.status === "ok" && orchHealth.status === "ok", "IM + orchestrator healthy");
 check(wiHealth.status === "ok" && wiHealth.service === "workitem-service", "workitem component healthy");
 check(
-  runtimes.spi === "worker-runtime/v1" && runtimes.default_runtime === "acp:mock" &&
-    (runtimes.runtimes || []).some((r) => r.id === "acp:mock" && r.kind === "acp" && r.agent === "mock" && r.health?.ok === true) &&
-    (runtimes.fallbacks || []).length === 0,
-  "worker runtime SPI active: ACP-only acp:mock (healthy, no local fallback)",
+  agents.spi === "agent/v1" && agents.default_agent === "acp:mock" &&
+    (agents.agents || []).some((r) => r.id === "acp:mock" && r.kind === "acp" && r.agent === "mock" && r.health?.ok === true) &&
+    (agents.fallbacks || []).length === 0,
+  "Agent SPI active: ACP-only acp:mock Agent (healthy, no fallback chain)",
+);
+check(
+  (agents.definitions || []).some((d) => d.role === "planner" && d.runtime === "acp:mock" && d.shared_context === true) &&
+    (agents.definitions || []).some((d) => d.role === "worker" && d.runtime === "acp:mock" && d.shared_context === true),
+  "first-class Agent definitions include planner + worker sharing context",
 );
 
 // ---------------------------------------------------------------------------
@@ -398,6 +403,33 @@ check(
 
 // ---------------------------------------------------------------------------
 console.log("== Interactions F. 审计事件覆盖三种状态/模式 ==");
+const ctxData = await getJson(`${ORCH}/api/contexts/c_agent`);
+const ctxEntries = ctxData.entries || [];
+const ctxKinds = new Set(ctxEntries.map((e) => e.kind));
+check(
+  ["request", "plan", "node_result", "rejection", "acceptance", "cancel"].every((k) => ctxKinds.has(k)),
+  `conversation shared context board records ${[...ctxKinds].join(", ")}`,
+);
+check(
+  ctxEntries.some((e) => e.author === "planner:mock") &&
+    ctxEntries.some((e) => e.author.startsWith("worker:")) &&
+    ctxEntries.some((e) => e.author.startsWith("human:")),
+  "shared context entries attribute planner, worker and human authors",
+);
+const sharedHumanRoot = await getJson(`${ORCH}/api/roots/${humanRootId}`);
+const rootCtxKinds = new Set((sharedHumanRoot.shared_context || []).map((e) => e.kind));
+check(
+  ["request", "plan", "node_result", "rejection", "acceptance"].every((k) => rootCtxKinds.has(k)),
+  `root snapshot carries shared context ${[...rootCtxKinds].join(", ")}`,
+);
+const humanBoard = readFileSync(
+  `projects/acp-gateway/artifacts/workspaces/${humanRootId}/AGENT_CONTEXT.md`,
+  "utf8",
+);
+check(
+  humanBoard.includes("# AGENT_CONTEXT") && humanBoard.includes("worker:") && humanBoard.includes("rejection"),
+  "gateway materialized AGENT_CONTEXT.md with shared planner/worker/human entries",
+);
 const events = readFileSync("projects/agent-orchestrator/artifacts/data/events.jsonl", "utf8");
 check(
   events.includes('"kind":"acceptance.rejected"') &&

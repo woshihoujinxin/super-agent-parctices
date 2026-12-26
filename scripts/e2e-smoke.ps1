@@ -7,7 +7,7 @@ acp-gateway -> acp-bridge -> ACP stdio path; no model calls):
 The real opencode ACP planner + worker path is verified by scripts/verify-opencode.ps1.
 
 Covers:
-  1. health of all 6 services + web client assets + /api/runtimes (acp:mock only)
+  1. health of all 6 services + web client assets + /api/agents (acp:mock only, agent/v1)
   2. bootstrap seed data
   3. reply intent (small talk answered directly, no task)
   4. confirm intent (vague request asks one clarifying question)
@@ -82,10 +82,12 @@ foreach ($svc in @(
   }
   Check ($h.status -eq "ok" -and $h.service -eq $svc.name) "health $($svc.name)"
 }
-$runtimes = Get-Json "$ORCH/api/runtimes"
-Check ($runtimes.spi -eq "worker-runtime/v1" -and $runtimes.default_runtime -eq "acp:mock") "ACP-only worker runtime SPI defaults to acp:mock in deterministic mode"
-Check (@($runtimes.runtimes).Count -eq 1 -and $runtimes.runtimes[0].id -eq "acp:mock" -and $runtimes.runtimes[0].kind -eq "acp" -and $runtimes.runtimes[0].agent -eq "mock") "only acp:mock ACP runtime registered (no local driver)"
-Check (@($runtimes.fallbacks).Count -eq 0 -and $runtimes.runtimes[0].health.ok -eq $true) "acp:mock runtime healthy, no fallback chain"
+$agents = Get-Json "$ORCH/api/agents"
+Check ($agents.spi -eq "agent/v1" -and $agents.default_agent -eq "acp:mock") "Agent SPI (agent/v1) defaults to acp:mock in deterministic mode"
+Check (@($agents.agents).Count -eq 1 -and $agents.agents[0].id -eq "acp:mock" -and $agents.agents[0].kind -eq "acp" -and $agents.agents[0].agent -eq "mock") "only acp:mock ACP Agent registered (no local driver)"
+Check (@($agents.fallbacks).Count -eq 0 -and $agents.agents[0].health.ok -eq $true) "acp:mock Agent healthy, no fallback chain"
+Check (@($agents.definitions | Where-Object { $_.role -eq "planner" -and $_.runtime -eq "acp:mock" -and $_.agent -eq "mock" -and $_.shared_context -eq $true }).Count -eq 1) "planner is a first-class Agent definition with shared context"
+Check (@($agents.definitions | Where-Object { $_.role -eq "worker" -and $_.runtime -eq "acp:mock" -and $_.agent -eq "mock" -and $_.shared_context -eq $true }).Count -eq 1) "worker is a first-class Agent definition over the same Agent pool"
 $bridgeAgents = Get-Json "$BRIDGE/api/agents"
 Check (@($bridgeAgents.agents | Where-Object { $_.id -eq "mock" -and $_.available -eq $true }).Count -eq 1) "acp-bridge exposes available mock ACP adapter"
 
@@ -269,7 +271,21 @@ Check ($newGroup.kind -eq "group" -and ($newGroup.member_ids -contains "u_me") -
 $dedupe = Post-Json "$IM/api/conversations" @{ kind = "direct"; title = ""; member_ids = @("u_agent") }
 Check ($dedupe.id -eq "c_agent") "direct conversation deduplicated"
 
-Write-Host "== 9. event log =="
+Write-Host "== 9. shared context board =="
+$ctx = Get-Json "$ORCH/api/contexts/c_agent"
+$ctxKinds = @($ctx.entries | ForEach-Object { $_.kind })
+Check ($ctxKinds -contains "request" -and $ctxKinds -contains "plan" -and $ctxKinds -contains "node_result") "conversation context board records request + plan + node_result"
+Check (@($ctx.entries | Where-Object { $_.author -like "planner:*" }).Count -ge 1 -and @($ctx.entries | Where-Object { $_.author -like "worker:*" }).Count -ge 1) "conversation context board records planner and worker authors"
+Check ($ctxKinds -contains "rejection" -and $ctxKinds -contains "acceptance") "conversation context board records human rejection and acceptance"
+$rootWithContext = Get-Json "$ORCH/api/roots/$humanRoot"
+$rootKinds = @($rootWithContext.shared_context | ForEach-Object { $_.kind })
+Check ($rootKinds -contains "plan" -and $rootKinds -contains "node_result" -and $rootKinds -contains "rejection" -and $rootKinds -contains "acceptance") "root shared_context snapshot records plan, worker results, rejection and acceptance"
+$agentBoardPath = "projects/acp-gateway/artifacts/workspaces/$humanRoot/AGENT_CONTEXT.md"
+Check (Test-Path $agentBoardPath) "gateway materialized AGENT_CONTEXT.md in the shared workspace"
+$agentBoardText = Get-Content $agentBoardPath -Raw -Encoding UTF8
+Check ($agentBoardText -match "# AGENT_CONTEXT" -and $agentBoardText -match "Shared context" -and $agentBoardText -match "worker:") "AGENT_CONTEXT.md carries shared context entries injected for agents"
+
+Write-Host "== 10. event log =="
 $eventsPath = "projects/agent-orchestrator/artifacts/data/events.jsonl"
 Check (Test-Path $eventsPath) "orchestrator append-only events log exists"
 $eventText = Get-Content $eventsPath -Raw

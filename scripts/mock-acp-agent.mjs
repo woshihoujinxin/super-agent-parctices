@@ -372,7 +372,7 @@ rl.on("line", (line) => {
       const promptId = msg.id;
       (async () => {
         try {
-          if (prompt.includes("worker 智能体") || prompt.includes("# WorkItem")) {
+          if (prompt.includes("# WorkItem") || prompt.includes("role=worker")) {
             await handleWorker(sessionId, session.cwd, prompt);
           } else {
             const message =

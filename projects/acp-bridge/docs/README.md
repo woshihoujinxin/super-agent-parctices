@@ -4,7 +4,7 @@
 
 **自研 ACP（Agent Client Protocol）客户端桥 + 适配器注册表**（`:8086`）：把任意 ACP 兼容 agent 子进程（默认 `opencode acp`；可注册 `dsh acp`、codex ACP 适配器、kode-acp、hermes-acp、Claude 等）
 封装成稳定的 HTTP API。负责协议握手/会话/提示词回合、权限请求决策、流式文本与 tool_call 收集、超时终止与运行审计。
-不解析业务 JSON、不决定 planner/worker 角色语义（这些在 `acp-gateway`）；它本身只是 Worker Runtime 抽象下 `acp` driver 的协议执行层（见 [docs/WORKER-RUNTIME.md](../../../docs/WORKER-RUNTIME.md)）。
+不解析业务 JSON、不决定 planner/worker 角色语义（这些在 `acp-gateway`）；它是 Agent 抽象下 ACP 实现（[`projects/acp-agent`](../../acp-agent/docs/README.md)）使用的协议执行层（见 [docs/ACP-RUNTIME.md](../../../docs/ACP-RUNTIME.md) 与 [docs/AGENT-ARCHITECTURE.md](../../../docs/AGENT-ARCHITECTURE.md)）。
 
 底层使用官方 Rust SDK `agent-client-protocol 5.10`（ACP v1：`Client.v1()` + `AcpAgent` + `SessionNotification` / `RequestPermissionRequest` / `PromptRequest` / `SetSessionConfigOptionRequest`）。
 
@@ -52,10 +52,10 @@
 
 - 内置 `opencode`：`resolve_opencode_launch()` 优先 `ACP_OPENCODE_COMMAND` + `ACP_OPENCODE_ARGS`（默认 `acp`）；
   否则扫描 `PATH`：`opencode.exe` → `opencode.cmd`（Windows 下若同目录存在 `node_modules/@opencode/cli/bin/opencode.exe` 则自动改用该 exe，避免 shell wrapper 进程清理问题；否则 `cmd.exe /C <cmd> acp`）→ Unix `opencode`。
-- 其他 agent：`BRIDGE_AGENTS_CONFIG=/abs/agents.json`，格式 `{"agents":[{"id","name","command","args","env","description"}]}`（也接受裸数组）；随后 gateway 用 `PLANNER_AGENT` / `WORKER_AGENT` 做默认绑定，或 orchestrator 通过 `x-worker-agent` 按 runtime 选择。
+- 其他 agent：`BRIDGE_AGENTS_CONFIG=/abs/agents.json`，格式 `{"agents":[{"id","name","command","args","env","description"}]}`（也接受裸数组）；随后 gateway 用 `PLANNER_AGENT` / `WORKER_AGENT` 做默认绑定，或 orchestrator 的 `AcpAgent` 通过 `x-acp-agent` / `x-acp-model` 按 AgentDefinition 选择适配器与模型。
   - 加载时对每个适配器执行 `resolve_launch`：裸命令名按 `PATH` 解析（如 `dsh` → `dsh.cmd`、`kode-acp` → `kode-acp.cmd`）；Windows 下裸命令名只匹配 `PATHEXT` 候选（`.com/.exe/.bat/.cmd`），跳过 npm/pnpm 生成的 extensionless Unix shell 脚本（避免 CreateProcess `os error 193`），`.cmd` / `.bat` 自动包装为 `cmd.exe /C <shim> ...`；Linux/macOS 保持解析后的路径。
   - 示例（`scripts/examples/agents.json`）：`opencode`（`opencode acp`）、`dsh`（`dsh acp`，DSH provider 凭证需就绪）、`codex`（`codex-acp` 等 ACP 适配器，按本机安装替换 command）、`kode`（`kode-acp`）。`GET /api/agents` 可看每个适配器的 `available`。
-  - 剩余未就绪的适配器不影响其他 runtime；执行时返回错误，由 orchestrator 的 runtime 回退链处理。
+  - 剩余未就绪的适配器不影响其他 Agent；执行时返回错误，由 orchestrator 的 `AgentRegistry` 回退链处理。
 
 ## 环境变量
 

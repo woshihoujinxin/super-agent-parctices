@@ -1,29 +1,48 @@
-# projects
+# super-agent-parctices 子项目构成
 
-所有子项目统一放在本目录下，每个子项目固定包含：
+> 当前架构：**Agent 抽象（Planner/Worker 只是 job role）+ ACP 实现 + 上下文抽象层**。不再有 `agent-runtime`、`worker-runtime`、本地 LLM loop、确定性 worker 服务或 CLI driver。
+>
+> 详细设计与取舍：[docs/AGENT-ARCHITECTURE.md](../docs/AGENT-ARCHITECTURE.md) · [docs/CONTEXT-LAYER.md](../docs/CONTEXT-LAYER.md) · [docs/SYSTEM-DESIGN.md](../docs/SYSTEM-DESIGN.md)
 
-```text
-<subproject>/
-├── docs/         # 文档
-├── references/   # 参考资料
-├── code/         # Rust 代码（自动纳入根 Cargo workspace）
-└── artifacts/    # 构建产物与运行产出（内容不入库）
-```
+## 分层与项目
 
-## 当前子项目
+| 层级 | 子项目 | 职责 | 状态 |
+|---|---|---|---|
+| 抽象 | [agent](agent/docs/README.md) | **Agent 抽象层**：`trait Agent`、`AgentJob::{Planner,Worker}`、`AgentOutcome`、`AgentRegistry`（default/hint/fallback/attempts/health），不依赖 ACP/HTTP | 新增 |
+| 抽象 | [agent-context](agent-context/docs/README.md) | **上下文抽象层**：`ContextAdapter`/`ContextBridge`，读取 opencode/codex/dsh/mock 原生会话 → canonical → 格式转换注入；渲染 `AGENT_CONTEXT.md` | 新增 |
+| 实现 | [acp-agent](acp-agent/docs/README.md) | **`impl Agent for AcpAgent`**：把 Planner/Worker job 通过 ACP driver 执行，`x-acp-agent`/`x-acp-model` 选定适配器/模型 | 新增 |
+| 契约 | [contracts](contracts/docs/README.md) | 跨服务 DTO：IM、卡片、Planner/Worker job 输入输出、`AgentRole`/`AgentDefinition`/`ContextEntry`、`AGENT_SPI="agent/v1"` | 更新 |
+| 应用/编排 | [agent-orchestrator](agent-orchestrator/docs/README.md) | 应用层：`AgentCatalog` 定义（planner+workers）、`AgentRegistry` 执行、共享上下文板（`contexts.json` + root 快照）、DAG/工单/验收/事件（`:8082`） | 重构 |
+| 实现/驱动 | [acp-gateway](acp-gateway/docs/README.md) | ACP driver 服务：planner/worker 角色通道、上下文注入（`AGENT_CONTEXT.md` + prompt）、工作区快照/产物/checks/trace、`deploy.json` 自动部署（`:8085`） | 更新 |
+| 实现/驱动 | [acp-bridge](acp-bridge/docs/README.md) | ACP v1 客户端桥 + 适配器注册表（opencode/dsh/codex/kode/mock）、PATH/PATHEXT/Windows `.cmd` 启动规范化、进程与权限/tool_call 事件（`:8086`） | 保持 |
+| 产品界面 | [im-service](im-service/docs/README.md) | IM 消息/会话/群聊/@触发/Agent 卡片/WebSocket + 内嵌 Web 客户端静态资源（`:8081`） | 保持 |
+| 领域组件 | [workitem-service](workitem-service/docs/README.md) | 工单组件：root/task 工单（`WO-xxxx`）、parent/blocks 关系、DAG/ready 集合、执行状态同步（`:8087`） | 保持 |
+| 基础服务 | [artifact-service](artifact-service/docs/README.md) | 产物存储：SHA-256、下载 URL（`:8084`） | 保持 |
+| 前端源码 | [web-client](web-client/docs/README.md) | IM Web 客户端源码（构建产物嵌入 im-service） | 保持 |
+| 入口 | [super-agent](super-agent/docs/README.md) | 愿景/入口占位 | 保持 |
 
-| 子项目 | 说明 | 状态 |
-|--------|------|------|
-| [contracts](contracts/) | 跨微服务共享契约（卡片/触发/动作/反馈、Planner DTO、history、trace、产物元数据、`ExecuteRequest.runtime` hint、`WORKER_RUNTIME_SPI`） | 已落地 |
-| [im-service](im-service/) | IM 网关：会话/消息/触发规则、最近对话历史、WebSocket、托管 Web 客户端（`:8081`） | 已落地 |
-| [agent-orchestrator](agent-orchestrator/) | DAG 调度 + 混合领域内核：ACP gateway planner（无本地回退）、**ACP Worker Runtime 注册表（`acp:<agent>`、default/hint/fallbacks、`/api/runtimes`）**、重试、验收/返工、工单同步、事件日志（`:8082`） | 已落地 |
-| [workitem-service](workitem-service/) | **工单组件**：root/子工单 1:1 DAG 节点、parent/blocks 关系推导 DAG、ready 集合、执行态/root 状态同步、审计事件（`:8087`） | 已落地 |
-| [acp-gateway](acp-gateway/) | planner 角色通道 + **ACP worker runtime driver**：planner（面向人，历史+动态 DAG JSON）、worker（面向任务，按 `x-worker-agent/model` 选适配器，工作区/产物/检查/deploy.json 部署监管）（`:8085`） | 已落地 |
-| [acp-bridge](acp-bridge/) | 自研 ACP v1 客户端桥 + 适配器注册表：驱动 opencode / dsh / codex ACP 适配器 / kode / mock 等 ACP agent 子进程、权限策略、流式 tool trace、超时审计；PATH/PATHEXT + Windows `.cmd` 包装（`:8086`） | 已落地 |
-| [artifact-service](artifact-service/) | 交付物存储：SHA-256、索引、下载（`:8084`） | 已落地 |
-| [web-client](web-client/) | 内嵌 Web SPA（会话 + 卡片 + 工作台 + planner 溯源 + 工具 trace + 工单面板） | 已落地 |
-| [super-agent](super-agent/) | 早期理念入口骨架（保留） | 初始化骨架 |
+## 端口与进程（`scripts/start-all.ps1`）
 
-系统整体设计见 [docs/SYSTEM-DESIGN.md](../docs/SYSTEM-DESIGN.md)，Worker Runtime 抽象（仅 ACP driver）见 [docs/WORKER-RUNTIME.md](../docs/WORKER-RUNTIME.md)，ACP 运行时见 [docs/ACP-RUNTIME.md](../docs/ACP-RUNTIME.md)。
+| 服务 | 端口 | 说明 |
+|---|---|---|
+| im-service | 8081 | Web 客户端 + IM API/WS |
+| agent-orchestrator | 8082 | Agent 定义/池、共享上下文、DAG 调度、验收 |
+| artifact-service | 8084 | 产物存储 |
+| acp-gateway | 8085 | ACP driver：planner/worker job 通道 + 上下文注入 + 部署监管 |
+| acp-bridge | 8086 | ACP v1 客户端与适配器注册 |
+| workitem-service | 8087 | 工单组件 |
 
-新增子项目：`pwsh scripts/new-subproject.ps1 -Name <subproject>`
+## 数据目录（均在各自 `artifacts/data`，不入库）
+
+- orchestrator：`roots.json`、`contexts.json`、`events.jsonl`
+- acp-gateway：`gateway-runs.jsonl`、`deployments.json`、`workspaces/<root_id>/`（共享工作区 + `AGENT_CONTEXT.md`）
+- acp-bridge：`runs.jsonl`
+- workitem-service：`events.jsonl`、工单状态数据
+
+## 主文档
+
+- [../docs/AGENT-ARCHITECTURE.md](../docs/AGENT-ARCHITECTURE.md)：Agent 抽象、分层、项目构成、配置与设计取舍
+- [../docs/CONTEXT-LAYER.md](../docs/CONTEXT-LAYER.md)：共享上下文板 + 原生会话读取/转换/注入
+- [../docs/ACP-RUNTIME.md](../docs/ACP-RUNTIME.md)：ACP 作为 Agent 实现的后端契约
+- [../docs/SYSTEM-DESIGN.md](../docs/SYSTEM-DESIGN.md)：完整系统闭环、API、验收与验证证据
+- [../docs/ARCHITECTURE-DIAGRAM.md](../docs/ARCHITECTURE-DIAGRAM.md) / [../docs/SEQUENCE.md](../docs/SEQUENCE.md)：Mermaid 图与时序

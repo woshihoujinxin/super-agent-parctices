@@ -11,6 +11,8 @@ serde_json.workspace = true
 tower-http.workspace = true
 reqwest.workspace = true
 futures-util.workspace = true
+super-agent-agent = { path = "../../agent/code" }
+acp-agent = { path = "../../acp-agent/code" }
 super-agent-contracts = { path = "../../contracts/code" }
 
 [dev-dependencies]

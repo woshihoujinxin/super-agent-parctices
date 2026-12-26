@@ -3,6 +3,22 @@
 version = 4
 
 [[package]]
+name = "acp-agent"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "http-body-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "super-agent-agent",
+ "super-agent-contracts",
+ "tokio",
+ "tower",
+]
+
+[[package]]
 name = "acp-bridge"
 version = "0.1.0"
 dependencies = [
@@ -22,6 +38,7 @@ name = "acp-gateway"
 version = "0.1.0"
 dependencies = [
  "acp-bridge",
+ "agent-context",
  "axum",
  "hex",
  "http-body-util",
@@ -84,15 +101,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-context"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "ruzstd",
+ "serde",
+ "serde_json",
+ "super-agent-contracts",
+]
+
+[[package]]
 name = "agent-orchestrator"
 version = "0.1.0"
 dependencies = [
+ "acp-agent",
  "axum",
  "futures-util",
  "http-body-util",
  "reqwest",
  "serde",
  "serde_json",
+ "super-agent-agent",
  "super-agent-contracts",
  "tokio",
  "tower",
@@ -1622,7 +1652,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1665,6 +1695,15 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
+dependencies = [
+ "twox-hash",
+]
 
 [[package]]
 name = "ryu"
@@ -1912,6 +1951,17 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "super-agent"
 version = "0.1.0"
+
+[[package]]
+name = "super-agent-agent"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "serde",
+ "serde_json",
+ "super-agent-contracts",
+ "tokio",
+]
 
 [[package]]
 name = "super-agent-contracts"
@@ -2176,6 +2226,12 @@ dependencies = [
  "sha1",
  "thiserror",
 ]
+
+[[package]]
+name = "twox-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "typenum"

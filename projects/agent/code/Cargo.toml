@@ -1,0 +1,13 @@
+[package]
+name = "super-agent-agent"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+super-agent-contracts = { path = "../../contracts/code" }
+
+[dev-dependencies]
+tokio.workspace = true

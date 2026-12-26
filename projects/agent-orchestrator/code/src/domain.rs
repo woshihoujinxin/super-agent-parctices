@@ -268,6 +268,10 @@ pub struct RootWork {
     pub bundle: Option<DeliveryBundle>,
     pub revision_note: Option<String>,
     pub rejection_reason: Option<String>,
+    /// Shared context snapshot visible to workers of this root (request,
+    /// plan, prior node results/failures, human rejection feedback).
+    #[serde(default)]
+    pub shared_context: Vec<super_agent_contracts::ContextEntry>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -538,6 +542,7 @@ mod tests {
             bundle: None,
             revision_note: None,
             rejection_reason: None,
+            shared_context: vec![],
             created_at: now.clone(),
             updated_at: now,
         };

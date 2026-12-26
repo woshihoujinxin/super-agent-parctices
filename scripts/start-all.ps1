@@ -1,15 +1,18 @@
 #requires -Version 7.4
 <#
-Starts the full Super Agent IM stack locally (ACP driver only):
+Starts the full Super Agent IM stack locally (ACP backend only):
   artifact-service :8084, workitem-service :8087 (工单组件),
   acp-bridge :8086 (ACP v1 client bridge + adapter registry),
-  acp-gateway :8085 (planner role channel + ACP worker runtime driver),
-  agent-orchestrator :8082 (DAG orchestrator + ACP worker runtime registry), im-service :8081 (web client).
+  acp-gateway :8085 (ACP driver: planner + worker role channels, context injection),
+  agent-orchestrator :8082 (Agent abstraction + planner/worker definitions + shared context,
+                            DAG scheduler, ACP agents via acp-agent),
+  im-service :8081 (web client).
 
-Worker execution is ACP-only: the planner and worker are ACP agents driven via
-acp-gateway -> acp-bridge (`acp:<agent>`, default `acp:opencode`). Additional
-ACP agents (dsh / codex adapters / kode ...) are registered through
-BRIDGE_AGENTS_CONFIG + WORKER_RUNTIMES_CONFIG.
+Planner and worker are both Agent jobs executed through the Agent abstraction
+(`projects/agent`); the concrete backend is ACP (`projects/acp-agent` ->
+acp-gateway -> acp-bridge -> local ACP agent process, default `opencode`).
+Additional ACP agents (dsh / codex adapter / kode ...) are registered through
+BRIDGE_AGENTS_CONFIG + ACP_AGENTS_CONFIG.
 
   pwsh scripts/start-all.ps1                 # default: real ACP agents (opencode planner/worker)
   pwsh scripts/start-all.ps1 -Fresh
@@ -64,30 +67,41 @@ $agentEnv = @{}
 foreach ($key in @(
     "ACP_OPENCODE_COMMAND", "ACP_OPENCODE_ARGS", "BRIDGE_AGENTS_CONFIG", "BRIDGE_DEFAULT_AGENT",
     "PLANNER_AGENT", "WORKER_AGENT", "ACP_PLANNER_MODEL", "ACP_WORKER_MODEL",
+    "PLANNER_INSTRUCTIONS", "WORKER_INSTRUCTIONS",
     "GATEWAY_PLANNER_TIMEOUT_MS", "GATEWAY_WORKER_TIMEOUT_MS", "GATEWAY_PLANNER_MAX_ATTEMPTS",
     "GATEWAY_MAX_WORKER_RUNS", "GATEWAY_DEPLOY_HEALTH_TIMEOUT_MS"
   )) {
   $value = [Environment]::GetEnvironmentVariable($key)
   if ($value) { $agentEnv[$key] = $value }
 }
-# Worker runtime registry inputs read by the orchestrator (acp:<agent> entries).
-$runtimeEnv = @{}
-foreach ($key in @("WORKER_AGENT", "WORKER_RUNTIME", "WORKER_FALLBACK_RUNTIMES", "WORKER_RUNTIMES_CONFIG")) {
+# Agent pool / first-class Agent definition inputs read by the orchestrator.
+$orchestratorAgentEnv = @{}
+foreach ($key in @(
+    "PLANNER_AGENT", "WORKER_AGENT", "ACP_PLANNER_MODEL", "ACP_WORKER_MODEL",
+    "PLANNER_INSTRUCTIONS", "WORKER_INSTRUCTIONS",
+    "AGENT_DEFAULT", "AGENT_FALLBACKS", "ACP_AGENTS_CONFIG"
+  )) {
   $value = [Environment]::GetEnvironmentVariable($key)
-  if ($value) { $runtimeEnv[$key] = $value }
+  if ($value) { $orchestratorAgentEnv[$key] = $value }
 }
 if ($Deterministic) {
-  # Deterministic mode still uses the real ACP gateway/bridge path; only the
-  # agent process is a deterministic mock ACP agent (no model calls).
+  # Deterministic mode still uses the real ACP driver path
+  # (orchestrator AgentRegistry -> AcpAgent -> acp-gateway -> acp-bridge ->
+  # mock ACP agent stdio); only the agent process is deterministic.
   $agentEnv["BRIDGE_AGENTS_CONFIG"] = "scripts/examples/mock-agents.json"
   $agentEnv["BRIDGE_DEFAULT_AGENT"] = "mock"
+  $agentEnv["MOCK_AGENT_DELAY_MS"] = "$StepDelayMs"
   $agentEnv["PLANNER_AGENT"] = "mock"
   $agentEnv["WORKER_AGENT"] = "mock"
-  $agentEnv["MOCK_AGENT_DELAY_MS"] = "$StepDelayMs"
-  $runtimeEnv["WORKER_AGENT"] = "mock"
-  $runtimeEnv["WORKER_RUNTIME"] = "acp:mock"
-  $runtimeEnv["WORKER_FALLBACK_RUNTIMES"] = "off"
-  $runtimeEnv.Remove("WORKER_RUNTIMES_CONFIG")
+  $agentEnv.Remove("ACP_PLANNER_MODEL")
+  $agentEnv.Remove("ACP_WORKER_MODEL")
+  $orchestratorAgentEnv["PLANNER_AGENT"] = "mock"
+  $orchestratorAgentEnv["WORKER_AGENT"] = "mock"
+  $orchestratorAgentEnv["AGENT_DEFAULT"] = "acp:mock"
+  $orchestratorAgentEnv["AGENT_FALLBACKS"] = "off"
+  $orchestratorAgentEnv.Remove("ACP_PLANNER_MODEL")
+  $orchestratorAgentEnv.Remove("ACP_WORKER_MODEL")
+  $orchestratorAgentEnv.Remove("ACP_AGENTS_CONFIG")
 }
 
 $services = @(
@@ -134,7 +148,7 @@ $services = @(
       IM_URL = "http://127.0.0.1:8081"
       WORKITEM_URL = "http://127.0.0.1:8087"
       ACP_GATEWAY_URL = "http://127.0.0.1:8085"
-    } + $runtimeEnv
+    } + $orchestratorAgentEnv
   },
   @{
     Name = "im-service"
@@ -181,13 +195,18 @@ foreach ($svc in $started) {
   Write-Host "[start-all] $($svc.name) healthy - $($svc.health) (pid $($svc.pid))"
 }
 
-$runtimeInfo = if ($Deterministic) { "acp:mock (deterministic mock ACP agent)" } else { "acp:opencode" }
-$runtimeIds = ""
+# Ensure agent config files are absolute paths (orchestrator/gateway/bridge
+# inherit the repo root as working directory, so relative paths also work).
+$agentInfo = if ($Deterministic) { "acp:mock (deterministic mock ACP agent)" } else { "acp:opencode" }
+$agentIds = ""
+$definitionIds = ""
 try {
-  $r = Invoke-RestMethod -Uri "http://127.0.0.1:8082/api/runtimes" -TimeoutSec 3
-  $runtimeInfo = "$($r.default_runtime)" + $(if (@($r.fallbacks).Count -gt 0) { " (fallbacks: " + (@($r.fallbacks) -join " -> ") + ")" } else { "" })
-  $runtimeIds = (@($r.runtimes) | ForEach-Object { $_.id }) -join ", "
+  $r = Invoke-RestMethod -Uri "http://127.0.0.1:8082/api/agents" -TimeoutSec 3
+  $agentInfo = "$($r.default_agent)" + $(if (@($r.fallbacks).Count -gt 0) { " (fallbacks: " + (@($r.fallbacks) -join " -> ") + ")" } else { "" })
+  $agentIds = (@($r.agents) | ForEach-Object { $_.id }) -join ", "
+  $definitionIds = (@($r.definitions) | ForEach-Object { "$($_.id)[$($_.role)]" }) -join ", "
 } catch { }
-Write-Host "[start-all] worker runtime default: $runtimeInfo"
-if ($runtimeIds) { Write-Host "[start-all] registered ACP runtimes: $runtimeIds" }
+Write-Host "[start-all] Agent pool default: $agentInfo"
+if ($agentIds) { Write-Host "[start-all] registered ACP agents: $agentIds" }
+if ($definitionIds) { Write-Host "[start-all] Agent definitions: $definitionIds" }
 Write-Host "[start-all] web client: http://127.0.0.1:8081"
