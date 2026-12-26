@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Super Agent IM</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">SA</div>
+        <div>
+          <div class="brand-name">Super Agent</div>
+          <div class="brand-sub">human × agent workspace</div>
+        </div>
+      </div>
+
+      <div class="sidebar-actions">
+        <button id="btn-new-group" class="ghost-btn" type="button">＋ 发起群聊</button>
+        <button id="btn-new-direct" class="ghost-btn" type="button">✉ 发起单聊</button>
+      </div>
+
+      <div class="conv-section-label">会话</div>
+      <div id="conv-list" class="conv-list"></div>
+
+      <div class="me-card">
+        <div class="avatar me-avatar">我</div>
+        <div class="me-info">
+          <div class="me-name">你</div>
+          <div class="me-role">需求人 · 只提需求与验收</div>
+        </div>
+        <div class="online-dot" title="在线"></div>
+      </div>
+    </aside>
+
+    <main class="chat">
+      <header class="chat-header">
+        <div class="chat-avatar" id="chat-avatar">A</div>
+        <div class="chat-title-wrap">
+          <div class="chat-title" id="chat-title">加载中…</div>
+          <div class="chat-subtitle" id="chat-subtitle"></div>
+        </div>
+        <div class="header-badge" id="header-badge">IM · Agent</div>
+      </header>
+
+      <div id="messages" class="messages"></div>
+
+      <div class="composer-wrap">
+        <div id="quick-prompts" class="quick-prompts"></div>
+        <div class="composer">
+          <textarea id="composer-input" rows="2" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
+          <button id="send-btn" type="button">发送</button>
+        </div>
+        <div class="composer-hint" id="composer-hint"></div>
+      </div>
+    </main>
+
+    <aside class="inspector">
+      <div class="inspector-header">
+        <span>工作台</span>
+        <span class="inspector-sub" id="inspector-sub">任务 DAG · 交付物</span>
+      </div>
+      <div id="inspector-body" class="inspector-body"></div>
+    </aside>
+  </div>
+
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <div class="modal-title" id="modal-title">发起群聊</div>
+        <button id="modal-close" class="icon-btn" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="field-label" for="modal-name">会话名称</label>
+        <input id="modal-name" class="text-input" placeholder="例如：产品评审小组" />
+        <div class="field-label">选择成员</div>
+        <div id="modal-members" class="member-options"></div>
+        <div class="modal-note" id="modal-note"></div>
+      </div>
+      <div class="modal-foot">
+        <button id="modal-cancel" class="ghost-btn" type="button">取消</button>
+        <button id="modal-submit" class="primary-btn" type="button">创建</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,53 @@
+# im-service
+
+## 定位
+
+**IM 网关 + Web 客户端托管 + 实时广播**（见 [IM 选型](../../../docs/IM-CLIENT-OPTIONS.md)）：
+维护用户/会话/消息，识别哪些消息该唤起 Agent，把 Agent 的进度/交付卡片实时推到前端。
+它是「可替换的 IM 适配器参考实现」，Agent 能力在 orchestrator/runtime，不在这里。
+
+## 接口（默认 `http://127.0.0.1:8081`）
+
+| 方法与路径 | 说明 |
+|------------|------|
+| `GET /`、`/styles.css`、`/app.js` | 内嵌 Web SPA（来自 `web-client` crate） |
+| `GET /health` | 健康检查（用户/会话/消息数、WS 订阅数） |
+| `GET /api/bootstrap` | 种子数据：`me`、`agent_id`、`users`、`conversations`、各会话最近 80 条 `recent_messages` |
+| `GET /api/users` | 用户列表 |
+| `POST /api/conversations` | `{kind:"direct"|"group", title, member_ids}`；自动补 `u_me`；单聊按成员集合去重 |
+| `GET /api/conversations/{id}/messages` | 会话消息 |
+| `POST /api/conversations/{id}/messages` | `{sender_id, content}` → 落库、广播 `message.created`、按规则异步触发 Agent |
+| `POST /api/agent/actions` | 代理到 orchestrator `POST /api/actions`，透传状态码与响应体 |
+| `POST /internal/agent/events` | 接收 `AgentFeedback`：新建 Agent 消息或原地更新消息（`message_id` 存在时）并广播 |
+| `GET /ws` | WebSocket：`hello`、`message.created`、`message.updated`、`conversation.created` |
+
+## Agent 触发规则
+
+- 与 Agent 的**单聊**：每条人类消息都触发；先剥离 `@超级助手/@agent/@super-agent`。
+- 含 Agent 的**群聊**：仅当消息文本包含上述提及之一才触发。
+- 其他会话（普通单聊/普通群聊）或 Agent 自己发的消息：不触发。
+- 群聊普通消息正常落库广播，不打扰 Agent。
+
+## 种子数据
+
+- 用户：`u_me` 你（需求人）、`u_lin` 林晓（产品经理）、`u_chen` 陈默（后端工程师）、`u_agent` 超级助手。
+- 会话：`c_agent` 与超级助手单聊、`c_group` 研发协作群（含 Agent）、`c_lin` 与林晓单聊。
+
+## 环境变量
+
+| 变量 | 默认 | 说明 |
+|------|------|------|
+| `IM_BIND` | `127.0.0.1:8081` | 监听地址 |
+| `IM_DATA_DIR` | `projects/im-service/artifacts/data` | `state.json` 持久化目录 |
+| `ORCHESTRATOR_URL` | `http://127.0.0.1:8082` | 触发与动作转发目标 |
+| `IM_TRIGGER_TIMEOUT_MS` | `15000` | 触发请求超时；失败时向会话补一条 Agent 错误消息 |
+
+## 运行与测试
+
+```powershell
+cargo run -p im-service
+cargo test -p im-service
+```
+
+单测覆盖：bootstrap 种子数据 + `/` 返回 SPA；触发规则（单聊/群聊提及/普通会话/Agent 自身）；
+Feedback 新建与原地更新；单聊去重。
