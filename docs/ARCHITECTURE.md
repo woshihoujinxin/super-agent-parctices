@@ -1,10 +1,12 @@
 # 概念架构
 
-> 当前处于工程初始化阶段，以下为概念模型，具体实现随子项目逐步落地。
+> 本文是概念模型（为什么做、人的接口面）。**可运行的 MVP 实现**（服务拆分、接口、
+> 混合领域模型、运行与验证）见 [SYSTEM-DESIGN.md](SYSTEM-DESIGN.md)。
 >
 > Worker / planner / DAG 编排层的参考设计沉淀见 [WORKER-DESIGN.md](WORKER-DESIGN.md)
 > （基于 `references/` 中的 Worker 工作体系 v11 方案）。
 > 官方 `dsh-superagent-prototype` 与 v11 的对比见 [SUPERAGENT-COMPARE.md](SUPERAGENT-COMPARE.md)。
+> IM 客户端/后端的开源调研与选型见 [IM-CLIENT-OPTIONS.md](IM-CLIENT-OPTIONS.md)。
 
 ## 核心循环
 
@@ -52,9 +54,18 @@
 
 除此之外的过程细节都由 Agent 自行处理。
 
-## 规划中的子项目方向
+## 已落地的 MVP 子项目
 
-以下为可能演进的子项目，按需创建，不预先过度设计：
+按「变化原因」拆分为 4 个可独立部署的服务 + 共享契约 + 内嵌 Web 客户端：
 
-- `super-agent`：入口与核心运行时（当前已创建最小骨架）
-- 后续可拆分：决策门、产出物管理、验收辅助、任务编排等
+| 子项目 | 对应概念 | 说明 |
+|--------|---------|------|
+| [contracts](../projects/contracts/docs/README.md) | 统一语言 | 共享 DTO / 卡片 / 触发 / 反馈 / 动作 |
+| [im-service](../projects/im-service/docs/README.md) | 人类接口面 | 单聊/群聊、触发规则、WebSocket、托管 SPA |
+| [agent-orchestrator](../projects/agent-orchestrator/docs/README.md) | Agent Loop + Decision Gate | 意图识别、规划 DAG、调度、重试、验收/返工 |
+| [agent-runtime](../projects/agent-runtime/docs/README.md) | 执行 | 无状态 worker，生成摘要与交付物 |
+| [artifact-service](../projects/artifact-service/docs/README.md) | 产出物 | SHA-256 存储与下载 |
+| [web-client](../projects/web-client/docs/README.md) | 人类接口面 | 会话 + 任务卡片 + 交付物工作台 |
+
+- `super-agent`：早期理念入口骨架（保留）。
+- 后续可演进：鉴权/多用户、生产存储与事件总线、真实工具调用 worker、IM 开源前端适配（见选型文档）。
