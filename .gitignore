@@ -1,1 +1,6 @@
 /target
+
+# 子项目构建产物与运行产出：仅保留说明文件，其余不入库
+projects/*/artifacts/*
+!projects/*/artifacts/README.md
+!projects/*/artifacts/.gitkeep
