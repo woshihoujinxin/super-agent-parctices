@@ -59,4 +59,6 @@ pwsh scripts/new-subproject.ps1 -Name my-subproject
 
 - [docs/VISION.md](docs/VISION.md) — 愿景与设计原则
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 概念架构与核心模型
+- [docs/WORKER-DESIGN.md](docs/WORKER-DESIGN.md) — Worker 工作体系设计沉淀（基于 v11 参考方案）
+- [docs/SUPERAGENT-COMPARE.md](docs/SUPERAGENT-COMPARE.md) — 官方 dsh-superagent 原型 vs Worker 工作体系 v11 对比
 - [docs/CONVENTIONS.md](docs/CONVENTIONS.md) — Monorepo 与工程约定

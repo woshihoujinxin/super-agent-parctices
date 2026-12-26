@@ -1,6 +1,10 @@
 # 概念架构
 
 > 当前处于工程初始化阶段，以下为概念模型，具体实现随子项目逐步落地。
+>
+> Worker / planner / DAG 编排层的参考设计沉淀见 [WORKER-DESIGN.md](WORKER-DESIGN.md)
+> （基于 `references/` 中的 Worker 工作体系 v11 方案）。
+> 官方 `dsh-superagent-prototype` 与 v11 的对比见 [SUPERAGENT-COMPARE.md](SUPERAGENT-COMPARE.md)。
 
 ## 核心循环
 
