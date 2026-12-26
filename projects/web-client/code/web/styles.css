@@ -381,7 +381,80 @@ textarea, input { font-family: inherit; }
 .node-title { font-size: 12.5px; font-weight: 600; }
 .node-desc { font-size: 11.5px; color: var(--ink-faint); margin-top: 1px; }
 .node-summary { font-size: 11.5px; color: var(--teal); margin-top: 2px; }
-.node-meta { font-size: 11px; color: var(--ink-faint); white-space: nowrap; }
+.node-meta { font-size: 11px; color: var(--ink-faint); white-space: nowrap; text-align: right; }
+.node-trace { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.trace-step {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: 10.5px;
+  color: #5c574f;
+  background: #f1ede6;
+  border: 1px solid #e7e1d8;
+  border-radius: 5px;
+  padding: 1px 6px;
+}
+.trace-step.fail { color: var(--red); background: var(--red-soft); border-color: #fecaca; }
+.trace-more { font-size: 10.5px; color: var(--ink-faint); align-self: center; }
+.ticket-tag {
+  display: inline-block;
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: 10px;
+  font-weight: 700;
+  color: #7c2d12;
+  background: #ffedd5;
+  border: 1px solid #fed7aa;
+  border-radius: 4px;
+  padding: 0 5px;
+  margin-right: 6px;
+  vertical-align: 1px;
+  white-space: nowrap;
+}
+.ticket-tag.root { background: #fef3c7; border-color: #fcd34d; }
+.ticket-list { display: flex; flex-direction: column; gap: 6px; }
+.ticket-item {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #fff;
+  padding: 7px 8px;
+}
+.ticket-item.root { border-color: #fde68a; background: #fffdf7; }
+.ticket-head { display: flex; align-items: center; gap: 6px; margin-bottom: 2px; }
+.ticket-head .pill { margin-left: auto; }
+.ticket-code {
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #7c2d12;
+  background: #ffedd5;
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+.ticket-kind { font-size: 10.5px; color: var(--ink-faint); }
+.ticket-title { font-size: 12px; font-weight: 600; color: var(--ink); }
+.ticket-meta { font-size: 10.5px; color: var(--ink-faint); margin-top: 2px; line-height: 1.4; }
+.ticket-edges {
+  font-size: 10.5px;
+  color: var(--ink-soft);
+  background: #f7f4ef;
+  border: 1px dashed var(--line-strong);
+  border-radius: 8px;
+  padding: 6px 8px;
+  line-height: 1.5;
+}
+.insp-plan-note {
+  font-size: 11.5px;
+  color: var(--ink-soft);
+  background: #f7f4ef;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 7px 9px;
+  margin-top: 8px;
+  line-height: 1.45;
+}
 
 .card-actions { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 11px; }
 .small-btn {

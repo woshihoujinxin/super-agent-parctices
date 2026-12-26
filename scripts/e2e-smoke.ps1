@@ -1,13 +1,17 @@
 #requires -Version 7
 <#
-End-to-end API smoke test against a running stack (pwsh scripts/start-all.ps1 -Fresh).
+End-to-end API smoke test for orchestration / deterministic ACP path.
+Run against a deterministic stack (mock ACP agent through the real
+acp-gateway -> acp-bridge -> ACP stdio path; no model calls):
+  pwsh scripts/start-all.ps1 -Fresh -Deterministic
+The real opencode ACP planner + worker path is verified by scripts/verify-opencode.ps1.
 
 Covers:
-  1. health of all 4 services + web client assets
+  1. health of all 6 services + web client assets + /api/runtimes (acp:mock only)
   2. bootstrap seed data
   3. reply intent (small talk answered directly, no task)
   4. confirm intent (vague request asks one clarifying question)
-  5. plan intent: research request -> DAG work card -> worker execution ->
+  5. plan intent: research request -> DAG work card -> ACP worker execution ->
      delivery card with downloadable artifacts (auto acceptance)
   6. human acceptance: pending -> reject -> rework artifact (new digest) -> accept
   7. group chat: plain message does not trigger; @mention triggers a task
@@ -20,7 +24,8 @@ Set-Location $root
 
 $IM = "http://127.0.0.1:8081"
 $ORCH = "http://127.0.0.1:8082"
-$RT = "http://127.0.0.1:8083"
+$GATEWAY = "http://127.0.0.1:8085"
+$BRIDGE = "http://127.0.0.1:8086"
 $ART = "http://127.0.0.1:8084"
 
 function Get-Json([string]$url) {
@@ -65,8 +70,10 @@ Write-Host "== 1. health =="
 foreach ($svc in @(
     @{ name = "im-service"; url = "$IM/health" },
     @{ name = "agent-orchestrator"; url = "$ORCH/health" },
-    @{ name = "agent-runtime"; url = "$RT/health" },
-    @{ name = "artifact-service"; url = "$ART/health" }
+    @{ name = "acp-gateway"; url = "$GATEWAY/health" },
+    @{ name = "acp-bridge"; url = "$BRIDGE/health" },
+    @{ name = "artifact-service"; url = "$ART/health" },
+    @{ name = "workitem-service"; url = "http://127.0.0.1:8087/health" }
   )) {
   try {
     $h = Get-Json $svc.url
@@ -75,6 +82,12 @@ foreach ($svc in @(
   }
   Check ($h.status -eq "ok" -and $h.service -eq $svc.name) "health $($svc.name)"
 }
+$runtimes = Get-Json "$ORCH/api/runtimes"
+Check ($runtimes.spi -eq "worker-runtime/v1" -and $runtimes.default_runtime -eq "acp:mock") "ACP-only worker runtime SPI defaults to acp:mock in deterministic mode"
+Check (@($runtimes.runtimes).Count -eq 1 -and $runtimes.runtimes[0].id -eq "acp:mock" -and $runtimes.runtimes[0].kind -eq "acp" -and $runtimes.runtimes[0].agent -eq "mock") "only acp:mock ACP runtime registered (no local driver)"
+Check (@($runtimes.fallbacks).Count -eq 0 -and $runtimes.runtimes[0].health.ok -eq $true) "acp:mock runtime healthy, no fallback chain"
+$bridgeAgents = Get-Json "$BRIDGE/api/agents"
+Check (@($bridgeAgents.agents | Where-Object { $_.id -eq "mock" -and $_.available -eq $true }).Count -eq 1) "acp-bridge exposes available mock ACP adapter"
 
 Write-Host "== 2. bootstrap + web client =="
 $boot = Get-Json "$IM/api/bootstrap"
@@ -134,11 +147,38 @@ Check ($manifest.Content -match '"root_id"') "manifest artifact downloadable and
 $root = Get-Json "$ORCH/api/roots/$rootId"
 Check ($root.state -eq "closed" -and $root.acceptance_state -eq "accepted") "root closed with auto acceptance"
 Check (@($root.nodes | Where-Object { $_.status -eq "done" }).Count -eq 4) "all 4 nodes done"
+Check ($root.plan_source -eq "acp:mock" -and $root.plan_rationale -match "mock ACP planner") "planner provenance + rationale recorded on root"
+$draftNode = @($root.nodes | Where-Object { $_.key -eq "draft" })[0]
+Check ($draftNode.instruction -match "delivery-report.md") "planner wrote concrete worker instruction for draft node"
+Check ($draftNode.result.trace.Count -ge 2 -and $draftNode.result.trace[0].tool -eq "write_file") "worker executed tool steps and recorded trace"
 $finalWork = Wait-For "final work card state" {
   $new = Skip $before (Get-Messages "c_agent")
   $new | Where-Object { $_.card -and $_.card.type -eq "work" -and $_.card.root_id -eq $rootId -and $_.card.state -eq "closed" }
 }
 Check (@($finalWork.card.nodes | Where-Object { $_.status -eq "done" }).Count -eq 4) "work card updated to closed with all nodes done"
+Check ($finalWork.card.plan_source -eq "acp:mock") "work card carries planner source"
+$draftCard = @($finalWork.card.nodes | Where-Object { $_.key -eq "draft" })[0]
+Check ($draftCard.tool_steps -ge 2 -and $draftCard.trace[0].tool -eq "write_file") "work card exposes worker tool_steps and trace"
+
+Write-Host "== 5b. workitem component (工单 + blocks DAG) =="
+$tickets = Get-Json "$IM/api/roots/$rootId/tickets"
+Check ($tickets.root.kind -eq "root" -and $tickets.root.code -match '^WO-\d{4}$') "workitem root ticket created with code"
+Check ($tickets.root.root_state -eq "closed" -and $tickets.root.acceptance_state -eq "accepted") "root ticket reflects closed/accepted workflow state"
+Check (@($tickets.items).Count -eq 4 -and @($tickets.items | Where-Object { $_.kind -eq "task" -and $_.status -eq "done" }).Count -eq 4) "4 task tickets created 1:1 with DAG nodes and all done"
+Check (@($tickets.items | Where-Object { $_.code -notmatch '^WO-\d{4}$' }).Count -eq 0) "every task ticket has a WO code"
+$parentCount = @($tickets.relations | Where-Object { $_.kind -eq "parent" }).Count
+$blockCount = @($tickets.relations | Where-Object { $_.kind -eq "blocks" }).Count
+Check ($parentCount -eq 4 -and $blockCount -eq 3) "relations: 4 parent edges + 3 blocks edges derive the DAG"
+$collTicket = @($tickets.items | Where-Object { $_.node_key -eq "collect" })[0]
+$compTicket = @($tickets.items | Where-Object { $_.node_key -eq "compare" })[0]
+$draftTicket = @($tickets.items | Where-Object { $_.node_key -eq "draft" })[0]
+$verifyTicket = @($tickets.items | Where-Object { $_.node_key -eq "verify" })[0]
+$blockEdges = @($tickets.relations | Where-Object { $_.kind -eq "blocks" } | ForEach-Object { "$($_.from_id)->$($_.to_id)" })
+Check (($blockEdges -contains "$($collTicket.id)->$($draftTicket.id)") -and ($blockEdges -contains "$($compTicket.id)->$($draftTicket.id)") -and ($blockEdges -contains "$($draftTicket.id)->$($verifyTicket.id)")) "blocks edges match collect/compare -> draft -> verify"
+Check ((@($draftTicket.blocks) -contains $collTicket.id) -and (@($draftTicket.blocks) -contains $compTicket.id) -and (@($verifyTicket.blocks) -contains $draftTicket.id)) "tickets carry blocks predecessors"
+Check (@($tickets.ready_ids).Count -eq 0) "no ready task tickets remain after completion"
+Check ($finalWork.card.ticket_code -eq $tickets.root.code -and $draftCard.ticket_code -eq $draftTicket.code) "work card carries root and per-node ticket codes"
+Check ($tickets.root.result_summary -eq $null -and $draftTicket.result_summary -ne $null) "task tickets store worker result summaries"
 
 Write-Host "== 6. human acceptance: reject -> rework -> accept =="
 $before = (Get-Messages "c_agent").Count
@@ -193,6 +233,11 @@ Check ($acceptedMsg.card.acceptance.by -match "user:") "acceptance recorded with
 $rootAfter = Get-Json "$ORCH/api/roots/$humanRoot"
 Check ($rootAfter.state -eq "closed" -and $rootAfter.acceptance_state -eq "accepted") "human-accepted delivery is closed"
 Check ($rootAfter.revision_note -match "风险说明") "revision note recorded on root"
+$humanTickets = Get-Json "$ORCH/api/roots/$humanRoot/tickets"
+Check ($humanTickets.root.root_state -eq "closed" -and $humanTickets.root.acceptance_state -eq "accepted") "root ticket reflects human acceptance"
+Check (@($humanTickets.items | Where-Object { $_.status -eq "done" }).Count -eq @($humanTickets.items).Count) "all task tickets done after human acceptance"
+Check ($humanTickets.root.revision_note -match "风险说明") "root ticket keeps the rejection revision note"
+Check (@($humanTickets.items | Where-Object { $_.last_error -ne $null }).Count -eq 0) "no task ticket is left in a failed/error state"
 
 Write-Host "== 7. group chat: plain message vs @mention =="
 $rootsBefore = @((Get-Json "$ORCH/api/roots").roots).Count
@@ -229,6 +274,11 @@ $eventsPath = "projects/agent-orchestrator/artifacts/data/events.jsonl"
 Check (Test-Path $eventsPath) "orchestrator append-only events log exists"
 $eventText = Get-Content $eventsPath -Raw
 Check ($eventText -match "root\.created" -and $eventText -match "acceptance\.rejected" -and $eventText -match "acceptance\.accepted") "event log records lifecycle transitions"
+Check ($eventText -match '"kind":"plan\.decided"' -and $eventText -match '"source":"acp:mock"') "event log records ACP planner decisions"
+$wiEventsPath = "projects/workitem-service/artifacts/data/events.jsonl"
+Check (Test-Path $wiEventsPath) "workitem component audit log exists"
+$wiEvents = Get-Content $wiEventsPath -Raw -Encoding UTF8
+Check ($wiEvents -match "workitem\.created" -and $wiEvents -match "relation\.created" -and $wiEvents -match "execution\.updated" -and $wiEvents -match "root\.state_changed") "workitem events cover creation, relations, execution and root state"
 
 Write-Host ""
 Write-Host "E2E API smoke passed. Roots: $($rootId), $humanRoot, $($groupDelivery.card.root_id)"

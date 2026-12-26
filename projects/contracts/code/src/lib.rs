@@ -10,6 +10,10 @@ pub const AGENT_USER_ID: &str = "u_agent";
 pub const AGENT_NAME: &str = "超级助手";
 pub const AGENT_MENTIONS: [&str; 3] = ["@超级助手", "@agent", "@super-agent"];
 
+/// Wire contract implemented by every worker runtime and every runtime
+/// adapter: `ExecuteRequest -> ExecuteResponse` over HTTP JSON.
+pub const WORKER_RUNTIME_SPI: &str = "worker-runtime/v1";
+
 /// Short, human-readable identifier: `wi_ab12cd34ef56`.
 pub fn new_id(prefix: &str) -> String {
     let raw = uuid::Uuid::new_v4().simple().to_string();
@@ -65,6 +69,15 @@ pub enum SenderKind {
     System,
 }
 
+/// One real tool step performed by a worker while executing a work item.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolTraceStep {
+    pub tool: String,
+    pub summary: String,
+    pub ok: bool,
+    pub duration_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NodeCard {
     pub id: String,
@@ -75,6 +88,18 @@ pub struct NodeCard {
     pub depends_on: Vec<String>,
     pub attempt: u32,
     pub summary: Option<String>,
+    /// Work item (工单) id backing this DAG node (1:1 with the node).
+    #[serde(default)]
+    pub ticket_id: Option<String>,
+    /// Human-readable work item code (e.g. `WO-0002`).
+    #[serde(default)]
+    pub ticket_code: Option<String>,
+    /// Number of tool steps the worker executed for this node.
+    #[serde(default)]
+    pub tool_steps: u32,
+    /// Short trace of the latest execution attempt (tool name, summary, ok, ms).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trace: Vec<ToolTraceStep>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -86,6 +111,15 @@ pub struct WorkCard {
     pub max_parallel: u32,
     pub nodes: Vec<NodeCard>,
     pub note: Option<String>,
+    /// Root work item code (e.g. `WO-0001`).
+    #[serde(default)]
+    pub ticket_code: Option<String>,
+    /// Who produced the plan: `acp:opencode`, `llm` or `heuristic`.
+    #[serde(default)]
+    pub plan_source: String,
+    /// Planner's one-line rationale for this decomposition.
+    #[serde(default)]
+    pub plan_rationale: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -140,6 +174,16 @@ pub struct ChatMessage {
 // IM -> Orchestrator
 // ---------------------------------------------------------------------------
 
+/// One recent turn of the conversation, forwarded to the planner agent so it
+/// can resolve references and keep continuity across messages.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoryTurn {
+    /// `human` | `agent` | `system`
+    pub role: String,
+    pub speaker: String,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentTrigger {
     pub trigger_id: String,
@@ -151,6 +195,9 @@ pub struct AgentTrigger {
     pub requester_name: String,
     pub text: String,
     pub created_at: String,
+    /// Recent messages before this one (oldest first), for planner context.
+    #[serde(default)]
+    pub history: Vec<HistoryTurn>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -178,6 +225,74 @@ pub struct ActionResult {
 }
 
 // ---------------------------------------------------------------------------
+// Orchestrator <-> ACP gateway (planner + worker runtime channel)
+// ---------------------------------------------------------------------------
+
+/// A DAG node as proposed by a planner agent (before orchestrator normalization).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlannedNodeSpec {
+    pub key: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub instruction: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub deps: Vec<String>,
+}
+
+/// Conversation-facing request sent to the planner agent through acp-gateway.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlannerRequest {
+    pub conversation_id: String,
+    pub conversation_kind: ConversationKind,
+    pub trigger_id: String,
+    pub requester_id: String,
+    pub requester_name: String,
+    pub text: String,
+    #[serde(default)]
+    pub history: Vec<HistoryTurn>,
+}
+
+/// Structured decision produced by a planner agent (or gateway error fallback).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlannerResponse {
+    /// `reply` | `confirm` | `plan`
+    pub decision: String,
+    #[serde(default)]
+    pub reply: Option<String>,
+    #[serde(default)]
+    pub question: Option<String>,
+    #[serde(default)]
+    pub hints: Vec<String>,
+    #[serde(default)]
+    pub rationale: Option<String>,
+    #[serde(default)]
+    pub assumptions: Vec<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub acceptance: Option<String>,
+    #[serde(default)]
+    pub max_parallel: Option<u32>,
+    #[serde(default)]
+    pub nodes: Vec<PlannedNodeSpec>,
+    /// Provenance, e.g. `acp:opencode`.
+    #[serde(default)]
+    pub source: String,
+    /// Agent adapter id, e.g. `opencode`.
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub acp_session_id: Option<String>,
+    /// Agent tool calls observed by the ACP bridge.
+    #[serde(default)]
+    pub trace: Vec<ToolTraceStep>,
+}
+
+// ---------------------------------------------------------------------------
 // Orchestrator -> IM
 // ---------------------------------------------------------------------------
 
@@ -197,6 +312,85 @@ pub struct AgentFeedback {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FeedbackAck {
     pub message_id: String,
+}
+
+// ---------------------------------------------------------------------------
+// WorkItem / Ticket component (工单组件)
+// ---------------------------------------------------------------------------
+
+/// A ticket/work item (工单). The DAG is derived from work items + relations:
+/// each DAG node is one task work item; the root work item is the acceptance
+/// container; `blocks` relations (predecessor -> successor) are the edges.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkItem {
+    pub id: String,
+    pub root_id: String,
+    /// Human-readable ticket code, e.g. `WO-0001`.
+    pub code: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    /// DAG node key (`collect`, `build`, ...); None for the root ticket.
+    #[serde(default)]
+    pub node_key: Option<String>,
+    /// `root` (验收容器) or `task` (DAG 节点工单).
+    pub kind: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub instruction: String,
+    /// Predecessor work item ids (from `blocks` relations: predecessor -> this).
+    #[serde(default)]
+    pub blocks: Vec<String>,
+    /// Execution status: `idle` | `running` | `done` | `failed` | `cancelled`.
+    pub status: String,
+    #[serde(default)]
+    pub attempt: u32,
+    #[serde(default)]
+    pub result_summary: Option<String>,
+    #[serde(default)]
+    pub artifacts: Vec<ArtifactMeta>,
+    #[serde(default)]
+    pub checks: Vec<CheckResult>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    /// Root workflow fields (only meaningful on `kind = root`).
+    #[serde(default)]
+    pub root_state: Option<String>,
+    #[serde(default)]
+    pub acceptance_policy: Option<String>,
+    #[serde(default)]
+    pub acceptance_state: Option<String>,
+    #[serde(default)]
+    pub acceptance_by: Option<String>,
+    #[serde(default)]
+    pub revision_note: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Relation between work items: `parent` (root -> child) or `blocks`
+/// (predecessor -> successor). The DAG edges are the `blocks` relations.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkItemRelation {
+    pub id: String,
+    pub root_id: String,
+    pub from_id: String,
+    pub to_id: String,
+    /// `parent` | `blocks`
+    pub kind: String,
+    pub created_at: String,
+}
+
+/// Work item component view of a root task: root ticket, all tickets,
+/// relations, and the currently ready task ticket ids (all blocks done).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkItemGraph {
+    pub root: WorkItem,
+    pub items: Vec<WorkItem>,
+    pub relations: Vec<WorkItemRelation>,
+    #[serde(default)]
+    pub ready_ids: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -251,11 +445,18 @@ pub struct ExecuteRequest {
     pub title: String,
     pub kind: String,
     pub description: String,
+    /// Concrete, self-contained instruction produced by the planner for this node.
+    #[serde(default)]
+    pub instruction: String,
     pub request_text: String,
     pub conversation_kind: ConversationKind,
     pub dependency_results: Vec<DependencyResult>,
     /// Feedback added after a human rejection, used to improve the next attempt.
     pub revision_note: Option<String>,
+    /// Optional worker runtime id hint (`acp:opencode`, `acp:codex`,
+    /// `acp:mock`). `None` uses the orchestrator's default ACP runtime chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -281,6 +482,9 @@ pub struct ExecuteResponse {
     pub checks: Vec<CheckResult>,
     pub usage: Usage,
     pub error: Option<String>,
+    /// Tool steps executed during this attempt (empty for pure text fallbacks).
+    #[serde(default)]
+    pub trace: Vec<ToolTraceStep>,
 }
 
 #[cfg(test)]
@@ -297,6 +501,9 @@ mod tests {
             max_parallel: 2,
             nodes: vec![],
             note: None,
+            ticket_code: Some("WO-0001".into()),
+            plan_source: "heuristic".into(),
+            plan_rationale: Some("test".into()),
         });
         let json = serde_json::to_value(&card).unwrap();
         assert_eq!(json["type"], "work");

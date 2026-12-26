@@ -1,5 +1,5 @@
 [package]
-name = "agent-runtime"
+name = "acp-bridge"
 version.workspace = true
 edition.workspace = true
 
@@ -9,5 +9,9 @@ tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tower-http.workspace = true
-reqwest.workspace = true
+agent-client-protocol.workspace = true
 super-agent-contracts = { path = "../../contracts/code" }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

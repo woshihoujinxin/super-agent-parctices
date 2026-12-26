@@ -1,6 +1,7 @@
 //! Async orchestration engine: intake, scheduler loop, worker dispatch, human
 //! acceptance and delivery. External systems are reached over HTTP ports:
-//! runtime, artifact service and IM service.
+//! ACP gateway (planner + ACP worker runtime driver), artifact service and IM
+//! service.
 
 use std::time::Duration;
 
@@ -8,15 +9,16 @@ use futures_util::future::join_all;
 use serde_json::{Value, json};
 use super_agent_contracts::{
     AcceptanceInfo, ActionResult, AgentAction, AgentFeedback, AgentTrigger, ArtifactMeta,
-    ArtifactUpload, Card, CheckResult, DependencyResult, ExecuteRequest, ExecuteResponse,
-    TriggerResponse, new_id, now_iso,
+    ArtifactUpload, Card, CheckResult, DependencyResult, ExecuteRequest,
+    PlannerRequest, ToolTraceStep, TriggerResponse, new_id, now_iso,
 };
 
 use crate::AppState;
 use crate::domain::{
-    AcceptancePolicy, AcceptanceState, DeliveryBundle, IntentDecision, NodeResult, NodeStatus,
-    NodeSummary, RootState, RootWork, WorkNode, build_plan, classify_intent, validate_plan,
+    AcceptancePolicy, AcceptanceState, DeliveryBundle, NodeResult, NodeStatus, NodeSummary,
+    RootState, RootWork, WorkNode, validate_plan,
 };
+use crate::planner::{self, PlannerDecision};
 use crate::record_event;
 
 // ---------------------------------------------------------------------------
@@ -34,9 +36,48 @@ pub async fn on_trigger(
         }
     }
     let text = trigger.text.trim().to_string();
-    let decision = classify_intent(&text);
+    let planner_request = PlannerRequest {
+        conversation_id: trigger.conversation_id.clone(),
+        conversation_kind: trigger.conversation_kind.clone(),
+        trigger_id: trigger.trigger_id.clone(),
+        requester_id: trigger.requester_id.clone(),
+        requester_name: trigger.requester_name.clone(),
+        text: text.clone(),
+        history: trigger.history.clone(),
+    };
+    let decision = match planner::decide_with_gateway(
+        &state.http,
+        state.config.acp_gateway_url.as_deref(),
+        &planner_request,
+    )
+    .await
+    {
+        Ok(decision) => decision,
+        Err(err) => {
+            record_event(
+                state,
+                "plan.failed",
+                None,
+                json!({"trigger_id": trigger.trigger_id, "error": err}),
+            )
+            .await;
+            return Err(format!("planner agent failed: {err}"));
+        }
+    };
     let response = match decision {
-        IntentDecision::Reply(reply) => {
+        PlannerDecision::Reply { text: reply, meta } => {
+            record_event(
+                state,
+                "plan.decided",
+                None,
+                json!({
+                    "decision": "reply",
+                    "source": meta.source,
+                    "rationale": meta.rationale,
+                    "assumptions": meta.assumptions,
+                }),
+            )
+            .await;
             send_new_feedback(state, &trigger.conversation_id, None, "reply", &reply, None).await?;
             record_event(state, "trigger.reply", None, json!({"text": text})).await;
             TriggerResponse {
@@ -45,7 +86,23 @@ pub async fn on_trigger(
                 root_work_item_id: None,
             }
         }
-        IntentDecision::Confirm { question, hints } => {
+        PlannerDecision::Confirm {
+            question,
+            hints,
+            meta,
+        } => {
+            record_event(
+                state,
+                "plan.decided",
+                None,
+                json!({
+                    "decision": "confirm",
+                    "source": meta.source,
+                    "rationale": meta.rationale,
+                    "question": question,
+                }),
+            )
+            .await;
             let card = Card::Confirm(super_agent_contracts::ConfirmCard {
                 question: question.clone(),
                 hints: hints.clone(),
@@ -72,9 +129,47 @@ pub async fn on_trigger(
                 root_work_item_id: None,
             }
         }
-        IntentDecision::Plan => {
-            let plan = build_plan(&text);
+        PlannerDecision::Plan { plan, meta } => {
             validate_plan(&plan).map_err(|e| format!("invalid plan: {e}"))?;
+            let plan_source = if plan.source.trim().is_empty() {
+                meta.source.clone()
+            } else {
+                plan.source.clone()
+            };
+            let plan_rationale = if plan.rationale.trim().is_empty() {
+                meta.rationale.clone()
+            } else {
+                plan.rationale.clone()
+            };
+            let plan_assumptions = if plan.assumptions.is_empty() {
+                meta.assumptions.clone()
+            } else {
+                plan.assumptions.clone()
+            };
+
+            record_event(
+                state,
+                "plan.decided",
+                None,
+                json!({
+                    "decision": "plan",
+                    "source": plan_source,
+                    "rationale": plan_rationale,
+                    "assumptions": plan_assumptions,
+                    "title": plan.title,
+                    "acceptance": plan.acceptance.as_str(),
+                    "max_parallel": plan.max_parallel,
+                    "nodes": plan.nodes.iter().map(|n| json!({
+                        "key": n.key,
+                        "title": n.title,
+                        "kind": n.kind,
+                        "deps": n.deps,
+                        "instruction_chars": n.instruction.chars().count(),
+                    })).collect::<Vec<_>>(),
+                }),
+            )
+            .await;
+
             let root_id = new_id("wi");
             let now = now_iso();
             let nodes: Vec<WorkNode> = plan
@@ -85,15 +180,18 @@ pub async fn on_trigger(
                     key: n.key.clone(),
                     title: n.title.clone(),
                     description: n.description.clone(),
+                    instruction: n.instruction.clone(),
                     kind: n.kind.clone(),
                     deps: n.deps.clone(),
+                    ticket_code: None,
                     status: NodeStatus::Pending,
                     attempt: 0,
                     result: None,
                     last_error: None,
                 })
                 .collect();
-            let root = RootWork {
+            let node_count = nodes.len();
+            let mut root = RootWork {
                 id: root_id.clone(),
                 title: plan.title.clone(),
                 request_text: text.clone(),
@@ -112,6 +210,10 @@ pub async fn on_trigger(
                 acceptance_by: None,
                 max_parallel: plan.max_parallel.max(1),
                 nodes,
+                plan_source: plan_source.clone(),
+                plan_rationale: Some(plan_rationale.clone()),
+                plan_assumptions: plan_assumptions.clone(),
+                ticket_code: None,
                 card_message_id: None,
                 delivery_message_id: None,
                 bundle: None,
@@ -120,7 +222,11 @@ pub async fn on_trigger(
                 created_at: now.clone(),
                 updated_at: now,
             };
-            let node_count = root.nodes.len();
+            // Materialize the DAG into the 工单 component (root ticket + child
+            // task tickets + parent/blocks relations). Mandatory: untracked DAGs
+            // are not scheduled.
+            crate::workitems::materialize_plan(state, &mut root).await?;
+            let root_ticket_code = root.ticket_code.clone();
             let work_card = root.work_card();
             {
                 let mut roots = state.roots.write().await;
@@ -135,15 +241,24 @@ pub async fn on_trigger(
                     "title": plan.title,
                     "acceptance": plan.acceptance.as_str(),
                     "nodes": node_count,
+                    "plan_source": plan_source,
+                    "ticket_code": root_ticket_code,
                 }),
             )
             .await;
 
+            let planner_label = plan_source.strip_prefix("acp:").unwrap_or(&plan_source);
             let initial_text = format!(
-                "收到需求，已拆解为 {node_count} 个步骤并开始调度 worker 执行（验收策略：{}，并行上限：{}）。",
+                "收到需求，已由 Agent planner（{planner_label}）动态拆解为 {node_count} 个步骤并开始调度 ACP worker agent 执行（验收策略：{}，并行上限：{}）。",
                 plan.acceptance.as_str(),
                 plan.max_parallel
             );
+            let initial_text = match root_ticket_code.as_deref() {
+                Some(code) => format!(
+                    "{initial_text}\n已在工单组件创建根工单 {code} 与 {node_count} 个子工单（blocks 依赖边构成 DAG）。"
+                ),
+                None => initial_text,
+            };
             let created_id = send_new_feedback(
                 state,
                 &trigger.conversation_id,
@@ -295,10 +410,12 @@ async fn run_root(state: &AppState, root_id: &str) -> Result<(), String> {
                     title: node.title.clone(),
                     kind: node.kind.clone(),
                     description: node.description.clone(),
+                    instruction: node.instruction.clone(),
                     request_text: root.request_text.clone(),
                     conversation_kind: root.conversation_kind.clone(),
                     dependency_results: deps,
                     revision_note: root.revision_note.clone(),
+                    runtime: None,
                 });
             }
             root.updated_at = now_iso();
@@ -319,6 +436,9 @@ async fn run_root(state: &AppState, root_id: &str) -> Result<(), String> {
             )
         };
         state.persist_roots().await;
+        for (_, node_id, attempt) in &started_events {
+            crate::workitems::mark_running(state, root_id, node_id, *attempt).await;
+        }
         for (key, node_id, attempt) in &started_events {
             record_event(
                 state,
@@ -351,6 +471,7 @@ async fn run_root(state: &AppState, root_id: &str) -> Result<(), String> {
 
         let mut retries_scheduled = false;
         let mut outcome_events: Vec<Value> = Vec::new();
+        let mut ticket_updates: Vec<(String, &'static str, Value)> = Vec::new();
         let (conversation_id, card_message_id, work_card, progress_text) = {
             let mut roots = state.roots.write().await;
             let root = roots
@@ -371,6 +492,17 @@ async fn run_root(state: &AppState, root_id: &str) -> Result<(), String> {
                             "summary": result.summary,
                             "artifacts": result.artifacts.len(),
                         }));
+                        ticket_updates.push((
+                            node.id.clone(),
+                            "mark_done",
+                            json!({
+                                "status": "done",
+                                "attempt": node.attempt,
+                                "result_summary": result.summary.clone(),
+                                "artifacts": result.artifacts.clone(),
+                                "checks": result.checks.clone(),
+                            }),
+                        ));
                         node.status = NodeStatus::Done;
                         node.last_error = None;
                         node.result = Some(result);
@@ -379,6 +511,15 @@ async fn run_root(state: &AppState, root_id: &str) -> Result<(), String> {
                         node.last_error = Some(err.clone());
                         if node.attempt >= state.config.max_attempts {
                             node.status = NodeStatus::Failed;
+                            ticket_updates.push((
+                                node.id.clone(),
+                                "mark_failed",
+                                json!({
+                                    "status": "failed",
+                                    "attempt": node.attempt,
+                                    "error": err.clone(),
+                                }),
+                            ));
                             outcome_events.push(json!({
                                 "kind": "node.failed",
                                 "node_key": key,
@@ -388,6 +529,15 @@ async fn run_root(state: &AppState, root_id: &str) -> Result<(), String> {
                         } else {
                             node.status = NodeStatus::Pending;
                             retries_scheduled = true;
+                            ticket_updates.push((
+                                node.id.clone(),
+                                "mark_retry",
+                                json!({
+                                    "status": "idle",
+                                    "attempt": node.attempt,
+                                    "error": err.clone(),
+                                }),
+                            ));
                             outcome_events.push(json!({
                                 "kind": "node.retry_scheduled",
                                 "node_key": key,
@@ -420,6 +570,9 @@ async fn run_root(state: &AppState, root_id: &str) -> Result<(), String> {
             )
         };
         state.persist_roots().await;
+        for (node_id, op, body) in ticket_updates {
+            crate::workitems::apply_execution(state, root_id, &node_id, op, body).await;
+        }
         for event in outcome_events {
             let kind = event["kind"].as_str().unwrap_or("node.event").to_string();
             record_event(state, &kind, Some(root_id), event).await;
@@ -440,25 +593,66 @@ async fn run_root(state: &AppState, root_id: &str) -> Result<(), String> {
     finalize_root(state, root_id).await
 }
 
+/// Execute one node through the worker runtime registry (SPI). Runtime
+/// selection and fallback live in `worker-runtime`; this function only records
+/// fallback evidence and applies the work-quality gates (status / checks).
 async fn execute_node(state: &AppState, req: ExecuteRequest) -> Result<NodeResult, String> {
-    let url = format!(
-        "{}/api/execute",
-        state.config.runtime_url.trim_end_matches('/')
-    );
-    let response = state
-        .http
-        .post(&url)
-        .json(&req)
-        .send()
+    let execution = state
+        .runtimes
+        .execute(&req)
         .await
-        .map_err(|e| format!("runtime unreachable: {e}"))?;
-    if !response.status().is_success() {
-        return Err(format!("runtime returned HTTP {}", response.status()));
+        .map_err(|err| err.to_string())?;
+    let runtime_id = execution.runtime_id().to_string();
+    let failed_attempts: Vec<crate::runtimes::RuntimeAttempt> =
+        execution.failed_attempts().cloned().collect();
+    let mut body = execution.response;
+
+    // A runtime that failed before the one that answered is recorded as a
+    // fallback: one event per failed runtime + leading trace steps.
+    for failed in &failed_attempts {
+        record_event(
+            state,
+            "worker.runtime_fallback",
+            Some(&req.root_work_item_id),
+            json!({
+                "node_key": req.key,
+                "attempt": req.attempt,
+                "from": failed.runtime_id,
+                "to": runtime_id,
+                "kind": failed.error_kind,
+                "error": failed.error,
+                "duration_ms": failed.duration_ms,
+            }),
+        )
+        .await;
     }
-    let body: ExecuteResponse = response
-        .json()
-        .await
-        .map_err(|e| format!("runtime response invalid: {e}"))?;
+    if !failed_attempts.is_empty() {
+        let mut steps: Vec<ToolTraceStep> = failed_attempts
+            .iter()
+            .map(|failed| {
+                let detail: String = failed
+                    .error
+                    .as_deref()
+                    .unwrap_or("runtime failed")
+                    .chars()
+                    .take(160)
+                    .collect();
+                ToolTraceStep {
+                    tool: "runtime.fallback".into(),
+                    summary: format!(
+                        "{} failed: {}; fell back to {runtime_id}",
+                        failed.runtime_id, detail
+                    ),
+                    ok: false,
+                    duration_ms: failed.duration_ms,
+                }
+            })
+            .collect();
+        steps.append(&mut body.trace);
+        body.trace = steps;
+        body.usage.executor = format!("{}+fallback", body.usage.executor);
+    }
+
     if body.status != "done" {
         return Err(body
             .error
@@ -492,6 +686,7 @@ async fn execute_node(state: &AppState, req: ExecuteRequest) -> Result<NodeResul
         output: body.output,
         artifacts,
         checks: body.checks,
+        trace: body.trace,
     })
 }
 
@@ -561,7 +756,14 @@ async fn finalize_root(state: &AppState, root_id: &str) -> Result<(), String> {
             let mut deliverable_summary: Option<String> = None;
             for node in &root.nodes {
                 if let Some(result) = &node.result {
-                    artifacts.extend(result.artifacts.clone());
+                    // Same-named artifacts from a later (reworked) node replace earlier ones.
+                    for artifact in &result.artifacts {
+                        if let Some(pos) = artifacts.iter().position(|a| a.name == artifact.name) {
+                            artifacts[pos] = artifact.clone();
+                        } else {
+                            artifacts.push(artifact.clone());
+                        }
+                    }
                     checks.extend(result.checks.clone());
                     node_summaries.push(NodeSummary {
                         key: node.key.clone(),
@@ -572,6 +774,15 @@ async fn finalize_root(state: &AppState, root_id: &str) -> Result<(), String> {
                         deliverable_summary = Some(result.summary.clone());
                     }
                 }
+            }
+            if deliverable_summary.is_none() {
+                // Custom LLM-planned DAGs may not use the conventional `doc` kind;
+                // fall back to the last node that actually produced files.
+                deliverable_summary = root.nodes.iter().rev().find_map(|node| {
+                    node.result.as_ref().and_then(|result| {
+                        (!result.artifacts.is_empty()).then(|| result.summary.clone())
+                    })
+                });
             }
             if checks.is_empty() {
                 checks.push(CheckResult {
@@ -635,6 +846,7 @@ async fn finalize_root(state: &AppState, root_id: &str) -> Result<(), String> {
         }
     }
     state.persist_roots().await;
+    crate::workitems::sync_root(state, root_id).await;
 
     match delivery_plan {
         Some(DeliveryDispatch::Failure {
@@ -759,6 +971,7 @@ async fn fail_root(state: &AppState, root_id: &str, reason: &str) {
         )
     };
     state.persist_roots().await;
+    crate::workitems::sync_root(state, root_id).await;
     record_event(
         state,
         "root.failed",
@@ -813,6 +1026,7 @@ async fn accept_delivery(state: &AppState, action: AgentAction) -> Result<Action
         )
     };
     state.persist_roots().await;
+    crate::workitems::sync_root(state, &root_id).await;
     record_event(
         state,
         "acceptance.accepted",
@@ -879,7 +1093,15 @@ async fn reject_delivery(state: &AppState, action: AgentAction) -> Result<Action
         .filter(|s| !s.is_empty())
         .unwrap_or("人工驳回，请修订交付物")
         .to_string();
-    let (conv, work_msg, delivery_msg, work_card, rejected_delivery_card, root_id) = {
+    let (
+        conv,
+        work_msg,
+        delivery_msg,
+        work_card,
+        rejected_delivery_card,
+        root_id,
+        reset_ticket_ids,
+    ) = {
         let mut roots = state.roots.write().await;
         let root = roots
             .get_mut(&action.root_work_item_id)
@@ -905,13 +1127,36 @@ async fn reject_delivery(state: &AppState, action: AgentAction) -> Result<Action
         root.rejection_reason = Some(reason.clone());
         root.revision_note = Some(reason.clone());
         root.bundle = None;
-        // Re-run the deliverable + verification nodes; upstream research/build
-        // results stay valid because the DAG edges never change.
+        // Re-run every node that produced artifacts, every verification node,
+        // and all their descendants. Pure analysis/research nodes without
+        // artifacts stay valid because the DAG edges never change.
+        let mut reset: std::collections::HashSet<String> = root
+            .nodes
+            .iter()
+            .filter(|n| {
+                matches!(
+                    n.kind.as_str(),
+                    "draft" | "produce" | "doc" | "verify" | "test" | "review"
+                ) || n.result.as_ref().is_some_and(|r| !r.artifacts.is_empty())
+            })
+            .map(|n| n.key.clone())
+            .collect();
+        loop {
+            let mut changed = false;
+            for node in &root.nodes {
+                if !reset.contains(&node.key) && node.deps.iter().any(|dep| reset.contains(dep)) {
+                    reset.insert(node.key.clone());
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut reset_ticket_ids: Vec<String> = Vec::new();
         for node in &mut root.nodes {
-            if matches!(
-                node.kind.as_str(),
-                "draft" | "produce" | "doc" | "verify" | "test"
-            ) {
+            if reset.contains(&node.key) {
+                reset_ticket_ids.push(node.id.clone());
                 node.status = NodeStatus::Pending;
                 node.result = None;
                 node.attempt = 0;
@@ -926,9 +1171,14 @@ async fn reject_delivery(state: &AppState, action: AgentAction) -> Result<Action
             root.work_card(),
             rejected_card,
             root.id.clone(),
+            reset_ticket_ids,
         )
     };
     state.persist_roots().await;
+    crate::workitems::sync_root(state, &root_id).await;
+    for ticket_id in &reset_ticket_ids {
+        crate::workitems::reset_node(state, &root_id, ticket_id).await;
+    }
     record_event(
         state,
         "acceptance.rejected",
@@ -964,7 +1214,7 @@ async fn reject_delivery(state: &AppState, action: AgentAction) -> Result<Action
 }
 
 async fn cancel_root(state: &AppState, action: AgentAction) -> Result<ActionResult, String> {
-    let (conv, work_msg, work_card, title, root_id) = {
+    let (conv, work_msg, work_card, title, root_id, cancelled_tickets) = {
         let mut roots = state.roots.write().await;
         let root = roots
             .get_mut(&action.root_work_item_id)
@@ -978,9 +1228,11 @@ async fn cancel_root(state: &AppState, action: AgentAction) -> Result<ActionResu
         root.state = RootState::Cancelled;
         root.acceptance_state = AcceptanceState::NotRequired;
         root.updated_at = now_iso();
+        let mut cancelled_tickets: Vec<(String, u32)> = Vec::new();
         for node in &mut root.nodes {
             if matches!(node.status, NodeStatus::Pending | NodeStatus::Running) {
                 node.status = NodeStatus::Cancelled;
+                cancelled_tickets.push((node.id.clone(), node.attempt));
             }
         }
         (
@@ -989,9 +1241,21 @@ async fn cancel_root(state: &AppState, action: AgentAction) -> Result<ActionResu
             root.work_card(),
             root.title.clone(),
             root.id.clone(),
+            cancelled_tickets,
         )
     };
     state.persist_roots().await;
+    crate::workitems::sync_root(state, &root_id).await;
+    for (ticket_id, attempt) in &cancelled_tickets {
+        crate::workitems::mark_cancelled(
+            state,
+            &root_id,
+            ticket_id,
+            *attempt,
+            Some("root cancelled".into()),
+        )
+        .await;
+    }
     record_event(
         state,
         "root.cancelled",

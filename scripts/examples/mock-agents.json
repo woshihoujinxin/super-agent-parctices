@@ -1,0 +1,11 @@
+{
+  "agents": [
+    {
+      "id": "mock",
+      "name": "Mock ACP Agent (deterministic)",
+      "command": "node",
+      "args": ["scripts/mock-acp-agent.mjs"],
+      "description": "Deterministic ACP planner/worker for -Deterministic mode and tests (no LLM calls; writes workspace files and emits ACP tool_call trace)."
+    }
+  ]
+}

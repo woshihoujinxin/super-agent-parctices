@@ -2,7 +2,7 @@
 // and asserts that both `message.created` (user) and the agent reply arrive as
 // `message.created` events without polling.
 //
-// Usage: node scripts/ws-check.mjs   (stack must be running)
+// Usage: node scripts/ws-check.mjs   (stack must be running; deterministic or ACP mode both work)
 
 const IM = process.env.IM_URL || "http://127.0.0.1:8081";
 const WS = IM.replace(/^http/, "ws") + "/ws";

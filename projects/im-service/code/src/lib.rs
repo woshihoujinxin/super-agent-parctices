@@ -28,8 +28,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use super_agent_contracts::{
     AGENT_MENTIONS, AGENT_NAME, AGENT_USER_ID, AgentAction, AgentFeedback, AgentTrigger,
-    ChatMessage, Conversation, ConversationKind, FeedbackAck, SenderKind, User, UserKind, new_id,
-    now_iso,
+    ChatMessage, Conversation, ConversationKind, FeedbackAck, HistoryTurn, SenderKind, User,
+    UserKind, new_id, now_iso,
 };
 use tokio::sync::{Mutex, RwLock, broadcast};
 use tower_http::cors::{Any, CorsLayer};
@@ -52,7 +52,7 @@ impl Config {
             trigger_timeout_ms: std::env::var("IM_TRIGGER_TIMEOUT_MS")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(15_000),
+                .unwrap_or(120_000),
         }
     }
 
@@ -300,6 +300,7 @@ pub fn app(state: AppState) -> Router {
             get(list_messages).post(post_message),
         )
         .route("/api/agent/actions", post(agent_action))
+        .route("/api/roots/{id}/tickets", get(root_tickets))
         .route("/internal/agent/events", post(agent_feedback))
         .layer(cors)
         .with_state(state)
@@ -502,7 +503,7 @@ async fn post_message(
         return Err(bad_request("message is too long (max 8000 chars)"));
     }
 
-    let (message, conv, sender, trigger_text) = {
+    let (message, conv, sender, trigger_text, history) = {
         let mut inner = state.inner.write().await;
         let Some(conv) = inner.conversation(&conversation_id).cloned() else {
             return Err(not_found("conversation not found"));
@@ -527,9 +528,34 @@ async fn post_message(
             created_at: now_iso(),
             card: None,
         };
+        // Recent conversation turns before this message, oldest first.
+        let history: Vec<HistoryTurn> = inner
+            .messages
+            .iter()
+            .filter(|m| m.conversation_id == conversation_id)
+            .rev()
+            .take(10)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|m| HistoryTurn {
+                role: match m.sender_kind {
+                    SenderKind::Human => "human",
+                    SenderKind::Agent => "agent",
+                    SenderKind::System => "system",
+                }
+                .into(),
+                speaker: m.sender_name.clone(),
+                text: if m.card.is_some() {
+                    format!("[卡片消息] {}", m.content)
+                } else {
+                    m.content.clone()
+                },
+            })
+            .collect();
         inner.messages.push(message.clone());
         let trigger_text = trigger_text_for(&conv, &sender, &content);
-        (message, conv, sender, trigger_text)
+        (message, conv, sender, trigger_text, history)
     };
 
     state.persist().await;
@@ -547,6 +573,7 @@ async fn post_message(
             requester_name: sender.name.clone(),
             text,
             created_at: now_iso(),
+            history,
         };
         tokio::spawn(async move {
             dispatch_trigger(state, trigger).await;
@@ -694,6 +721,33 @@ async fn agent_action(State(state): State<AppState>, Json(action): Json<AgentAct
         state.config.orchestrator_url.trim_end_matches('/')
     );
     match state.http.post(&url).json(&action).send().await {
+        Ok(resp) => {
+            let status =
+                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let bytes = resp.bytes().await.unwrap_or_default();
+            (
+                status,
+                [(header::CONTENT_TYPE, "application/json")],
+                Body::from(bytes),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": format!("orchestrator unreachable: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+/// Proxy the 工单组件 graph for one root task (consumed by the workbench UI).
+async fn root_tickets(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let url = format!(
+        "{}/api/roots/{}/tickets",
+        state.config.orchestrator_url.trim_end_matches('/'),
+        id
+    );
+    match state.http.get(&url).send().await {
         Ok(resp) => {
             let status =
                 StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);

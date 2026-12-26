@@ -357,6 +357,29 @@
     human: "人工验收",
   };
 
+  const PLANNER_LABEL = {
+    llm: "LLM planner",
+    heuristic: "启发式 planner",
+  };
+
+  function plannerLabelFor(source) {
+    if (!source) return "";
+    if (source.startsWith("acp:")) return `Agent planner · ${source.slice(4)}`;
+    return PLANNER_LABEL[source] || source;
+  }
+
+  function renderTraceChips(trace, maxChips = 6) {
+    if (!Array.isArray(trace) || !trace.length) return "";
+    const shown = trace.slice(-maxChips);
+    const hidden = trace.length - shown.length;
+    return `<div class="node-trace">${shown
+      .map(
+        (step) =>
+          `<span class="trace-step${step.ok ? "" : " fail"}" title="${escapeHtml(step.summary || step.tool)}">${escapeHtml(step.summary || step.tool)}</span>`,
+      )
+      .join("")}${hidden > 0 ? `<span class="trace-more">+${hidden} 步</span>` : ""}</div>`;
+  }
+
   const ACCEPTANCE_LABEL = {
     not_required: "无需人工验收",
     pending: "等待人工验收",
@@ -384,18 +407,26 @@
     const nodeRows = nodes
       .map((node) => {
         const status = node.status || "blocked";
-        const meta = node.attempt > 1 ? `第 ${node.attempt} 次尝试` : "";
+        const metaParts = [];
+        if (node.attempt > 1) metaParts.push(`第 ${node.attempt} 次尝试`);
+        if (node.tool_steps > 0) metaParts.push(`工具 ${node.tool_steps} 步`);
+        const meta = metaParts.join("<br>");
         const summary = node.summary ? `<div class="node-summary">${escapeHtml(node.summary)}</div>` : "";
+        const traceHtml = renderTraceChips(node.trace, 6);
         const depText =
           node.depends_on && node.depends_on.length
             ? `依赖：${node.depends_on.join("、")}`
             : "无前置依赖";
+        const ticketTag = node.ticket_code
+          ? `<span class="ticket-tag" title="工单 ${escapeHtml(node.ticket_id || "")}">${escapeHtml(node.ticket_code)}</span>`
+          : "";
         return `<div class="node-item">
           <div class="node-dot ${escapeHtml(status)}">${nodeIcon(status)}</div>
           <div class="node-main">
-            <div class="node-title">${escapeHtml(node.title)}</div>
+            <div class="node-title">${ticketTag}${escapeHtml(node.title)}</div>
             <div class="node-desc">${escapeHtml(node.description || depText)}</div>
             ${summary}
+            ${traceHtml}
           </div>
           <div class="node-meta">${escapeHtml(NODE_LABEL[status] || status)}${meta ? `<br>${escapeHtml(meta)}` : ""}</div>
         </div>`;
@@ -405,12 +436,16 @@
     if (card.state === "running") {
       actions.push(`<button class="small-btn danger" type="button" data-action="cancel" data-root="${escapeHtml(card.root_id)}">取消任务</button>`);
     }
+    const plannerLabel = plannerLabelFor(card.plan_source);
+    const rootTicket = card.ticket_code
+      ? `<span class="ticket-tag root" title="根工单">${escapeHtml(card.ticket_code)}</span>`
+      : "";
     return `<div class="card-msg${selected}" data-root="${escapeHtml(card.root_id)}">
       <div class="card-top">
         <div class="card-icon">⚙</div>
         <div class="card-title-wrap">
-          <div class="card-kicker">Work DAG · ${escapeHtml(POLICY_LABEL[card.acceptance_policy] || card.acceptance_policy)}</div>
-          <div class="card-title">${escapeHtml(card.title)}</div>
+          <div class="card-kicker">Work DAG · ${escapeHtml(POLICY_LABEL[card.acceptance_policy] || card.acceptance_policy)}${plannerLabel ? ` · ${escapeHtml(plannerLabel)}` : ""}</div>
+          <div class="card-title">${rootTicket}${escapeHtml(card.title)}</div>
           <div class="card-note">${escapeHtml(note)}</div>
         </div>
         <span class="pill ${pillClass}">${escapeHtml(stateLabel)}</span>
@@ -680,19 +715,28 @@
     const nodeHtml = nodes
       .map((node) => {
         const status = node.status || "blocked";
+        const traceHtml = renderTraceChips(node.trace, 4);
+        const ticketTag = node.ticket_code
+          ? `<span class="ticket-tag" title="工单 ${escapeHtml(node.ticket_id || "")}">${escapeHtml(node.ticket_code)}</span>`
+          : "";
         return `<div class="insp-node">
           <div class="node-dot ${escapeHtml(status)}">${nodeIcon(status)}</div>
           <div class="node-main">
-            <div class="insp-node-title">${escapeHtml(node.title)}</div>
+            <div class="insp-node-title">${ticketTag}${escapeHtml(node.title)}</div>
             <div class="insp-node-desc">${escapeHtml(node.description || "")}${node.summary ? ` · ${escapeHtml(node.summary)}` : ""}</div>
+            ${traceHtml}
           </div>
         </div>`;
       })
       .join("");
 
+    const planSource = (work && work.plan_source) || "";
+    const planRationale = (work && work.plan_rationale) || "";
+    const plannerLabel = plannerLabelFor(planSource);
     let html = `<div class="insp-card">
       <div class="insp-card-title">${escapeHtml(title)}</div>
-      <div class="insp-card-meta">root ${escapeHtml(record.rootId)} · ${escapeHtml(POLICY_LABEL[policy] || policy)}</div>
+      <div class="insp-card-meta">root ${escapeHtml(record.rootId)} · ${escapeHtml(POLICY_LABEL[policy] || policy)}${plannerLabel ? ` · ${escapeHtml(plannerLabel)}` : ""}</div>
+      ${planRationale ? `<div class="insp-plan-note" title="${escapeHtml(planRationale)}">${escapeHtml(planRationale)}</div>` : ""}
       <div class="acceptance-row" style="border-top:0;padding-top:6px;margin-top:6px">
         <span class="pill ${pillClass}">${escapeHtml(stateLabel)}</span>
         <span>${nodes.length} 个节点</span>
@@ -724,9 +768,88 @@
         html += `<div class="insp-section"><div class="insp-section-title">自检结果</div>${renderChecks(delivery.checks, false)}</div>`;
       }
     }
+    html += `<div class="insp-section" id="insp-tickets-section">
+      <div class="insp-section-title">工单组件 · WorkItem + blocks DAG</div>
+      <div id="insp-tickets-body" class="ticket-list"><div class="insp-empty" style="font-size:11.5px">加载工单组件…</div></div>
+    </div>`;
     html += `<hr class="insp-divider" />
-      <div class="insp-empty" style="font-size:11.5px">任务状态实时同步自 orchestrator；产物由 artifact-service 独立存储，下载链接按 id + SHA-256 校验。</div>`;
+      <div class="insp-empty" style="font-size:11.5px">任务状态实时同步自 orchestrator；工单与 blocks 关系来自 workitem-service；产物由 artifact-service 独立存储并按 SHA-256 校验。</div>`;
     body.innerHTML = html;
+    loadTicketGraph(record.rootId);
+  }
+
+  const TICKET_STATUS_LABEL = {
+    idle: "待执行",
+    running: "执行中",
+    done: "完成",
+    failed: "失败",
+    cancelled: "已取消",
+  };
+
+  async function loadTicketGraph(rootId) {
+    try {
+      const graph = await api(`/api/roots/${encodeURIComponent(rootId)}/tickets`);
+      if (state.selectedRootId && state.selectedRootId !== rootId) return;
+      const target = $("insp-tickets-body");
+      if (!target) return;
+      const root = graph.root || {};
+      const tasks = graph.items || [];
+      const all = [root, ...tasks].filter((item) => item && item.id);
+      const codeById = {};
+      for (const item of all) codeById[item.id] = item.code || item.id;
+      const ready = new Set(graph.ready_ids || []);
+      const rows = all
+        .map((item) => {
+          const isRoot = item.kind === "root";
+          const blocks = (item.blocks || []).map((id) => codeById[id] || id);
+          const blockText = blocks.length
+            ? `blocks 前驱：${blocks.join("、")} → 本工单`
+            : isRoot
+              ? "根工单（验收容器 + DAG 根）"
+              : "无前置依赖（根节点）";
+          const isReady = !isRoot && ready.has(item.id);
+          const statusKey = isRoot ? item.root_state || item.status : isReady ? "ready" : item.status;
+          const label = isRoot
+            ? ROOT_STATE_LABEL[item.root_state] || TICKET_STATUS_LABEL[item.status] || item.status || ""
+            : isReady
+              ? "就绪"
+              : TICKET_STATUS_LABEL[item.status] || item.status || "";
+          const pill = isRoot
+            ? ROOT_STATE_PILL[item.root_state] || "gray"
+            : item.status === "done"
+              ? "green"
+              : item.status === "failed"
+                ? "red"
+                : item.status === "running"
+                  ? "amber"
+                  : isReady
+                    ? "blue"
+                    : "gray";
+          const attempt = item.attempt > 0 ? ` · attempt ${item.attempt}` : "";
+          return `<div class="ticket-item ${escapeHtml(item.kind || "")} ${escapeHtml(item.status || "")}" data-ticket="${escapeHtml(item.code || "")}">
+            <div class="ticket-head">
+              <span class="ticket-code">${escapeHtml(item.code || "")}</span>
+              <span class="ticket-kind">${isRoot ? "根工单" : "子工单"}</span>
+              <span class="pill ${pill}">${escapeHtml(label)}</span>
+            </div>
+            <div class="ticket-title">${escapeHtml(item.title || "")}</div>
+            <div class="ticket-meta">${escapeHtml(blockText)}${escapeHtml(attempt)}</div>
+          </div>`;
+        })
+        .join("");
+      const blockEdges = (graph.relations || [])
+        .filter((rel) => rel.kind === "blocks")
+        .map((rel) => `${codeById[rel.from_id] || rel.from_id} → ${codeById[rel.to_id] || rel.to_id}`);
+      const readyCodes = [...ready].map((id) => codeById[id] || id);
+      target.innerHTML =
+        rows +
+        `<div class="ticket-edges">blocks 依赖边（DAG）：${blockEdges.length ? escapeHtml(blockEdges.join(" · ")) : "无"}<br>ready 集合：${readyCodes.length ? escapeHtml(readyCodes.join("、")) : "（无）"}</div>`;
+    } catch (err) {
+      const target = $("insp-tickets-body");
+      if (target) {
+        target.innerHTML = `<div class="insp-empty" style="font-size:11.5px">工单组件不可用：${escapeHtml(err.message)}</div>`;
+      }
+    }
   }
 
   // -------------------------------------------------------------------------

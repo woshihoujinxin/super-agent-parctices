@@ -1,7 +1,7 @@
 // Browser-level UI smoke test for the Super Agent IM web client.
-// Requires Playwright (global install is fine) and a running stack.
+// Requires Playwright (global install is fine) and a running deterministic stack.
 //
-//   pwsh scripts/start-all.ps1 -Fresh -StepDelayMs 300
+//   pwsh scripts/start-all.ps1 -Fresh -StepDelayMs 300 -Deterministic
 //   node scripts/ui-check.mjs
 //
 // Uses the system Chrome (channel: "chrome"), captures screenshots into
@@ -82,6 +82,21 @@ try {
   check((await page.locator("#inspector-body .insp-node").count()) >= 4, "workbench shows DAG nodes");
   check((await page.locator("#inspector-body .artifact-item").count()) >= 2, "workbench shows delivery artifacts");
   check((await page.locator("#messages .card-msg:has(.node-dot.done)").count()) >= 1, "work card reflects completed DAG nodes");
+  check((await page.locator("#messages .trace-step").count()) >= 2, "work card shows worker tool trace chips");
+  const workKicker = await page.locator('#messages .card-kicker:has-text("Work DAG")').last().innerText();
+  check(workKicker.toLowerCase().includes("planner"), `work card shows planner provenance (${workKicker})`);
+  const planNote = await page.locator("#inspector-body .insp-plan-note").innerText();
+  check(planNote.includes("mock ACP planner"), `workbench shows planner rationale (${planNote.slice(0, 60)})`);
+  check((await page.locator("#inspector-body .trace-step").count()) >= 2, "workbench node list shows tool trace chips");
+  await page.waitForSelector("#insp-tickets-body .ticket-item", { timeout: 10_000 });
+  const ticketCount = await page.locator("#insp-tickets-body .ticket-item").count();
+  check(ticketCount >= 5, `workbench renders 工单 component: root + 4 task tickets (${ticketCount})`);
+  const ticketText = await page.locator("#insp-tickets-section").innerText();
+  check(
+    ticketText.includes("工单组件") && ticketText.includes("blocks 依赖边") && /WO-\d{4}/.test(ticketText),
+    "工单 section shows ticket codes and blocks DAG edges",
+  );
+  check((await page.locator("#messages .ticket-tag").count()) >= 4, "work card nodes show ticket codes");
   await shot(page, "ui-02-delivery.png");
 
   console.log("== UI 3. human acceptance: reject -> rework -> accept ==");
@@ -140,9 +155,30 @@ try {
   check((await groupDelivery.innerText()).includes("delivery-report.md"), "group @mention produces a delivery bundle");
   await shot(page, "ui-06-group.png");
 
-  console.log("== UI 5. side panel / no console errors ==");
+  console.log("== UI 5. side panel / confirm card ==");
   const inspectorText = await page.locator("#inspector-body").innerText();
   check(inspectorText.includes("交付物") && inspectorText.includes("自检结果"), "workbench renders delivery + checks for group task");
+
+  await page.locator('.conv-item[data-conv="c_agent"]').click();
+  await page.waitForFunction(() => document.getElementById("chat-title")?.textContent === "超级助手", null, { timeout: 10_000 });
+  const confirmsBefore = await page.locator("#messages .card-msg:has(.hint-chip)").count();
+  await input.fill("帮我处理一下");
+  await input.press("Enter");
+  await page.waitForFunction(
+    (n) => document.querySelectorAll("#messages .card-msg:has(.hint-chip)").length > n,
+    confirmsBefore,
+    { timeout: 30_000 },
+  );
+  const confirmCard = page.locator("#messages .card-msg:has(.hint-chip)").last();
+  const confirmText = await confirmCard.innerText();
+  check(confirmText.includes("需要补充信息") && confirmText.includes("待确认"), "confirm card rendered with pending state");
+  const hintCount = await confirmCard.locator(".hint-chip").count();
+  check(hintCount >= 2, `confirm card shows ${hintCount} clickable hint chips`);
+  await confirmCard.locator(".hint-chip").first().click();
+  check((await input.inputValue()).trim().length > 5, "clicking a hint chip fills the composer");
+  await input.fill("");
+
+  console.log("== UI 6. no console errors ==");
   const relevantErrors = consoleErrors.filter((e) => !e.includes("favicon"));
   check(relevantErrors.length === 0, `no browser console errors (${relevantErrors.length})`);
   if (relevantErrors.length) console.error(relevantErrors.join("\n"));

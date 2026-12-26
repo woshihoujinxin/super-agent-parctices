@@ -1,4 +1,4 @@
-//! Pure domain logic: intent classification, planning, DAG validation and state
+//! Pure domain logic: acceptance policy, DAG validation, ready set and state
 //! transitions. No I/O happens here, so every rule is unit-testable.
 
 use std::collections::{HashMap, HashSet};
@@ -6,178 +6,9 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use super_agent_contracts::{
-    AcceptanceInfo, ArtifactMeta, Card, CheckResult, DeliveryCard, NodeCard, WorkCard,
+    AcceptanceInfo, ArtifactMeta, Card, CheckResult, DeliveryCard, NodeCard, ToolTraceStep,
+    WorkCard,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Intent {
-    Reply,
-    Confirm,
-    Plan,
-}
-
-impl Intent {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Intent::Reply => "reply",
-            Intent::Confirm => "confirm",
-            Intent::Plan => "plan",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum IntentDecision {
-    Reply(String),
-    Confirm {
-        question: String,
-        hints: Vec<String>,
-    },
-    Plan,
-}
-
-impl IntentDecision {
-    pub fn intent(&self) -> Intent {
-        match self {
-            IntentDecision::Reply(_) => Intent::Reply,
-            IntentDecision::Confirm { .. } => Intent::Confirm,
-            IntentDecision::Plan => Intent::Plan,
-        }
-    }
-}
-
-/// Entry intent recognition (M9): reply / confirm / plan.
-///
-/// Keeps small talk and pure questions out of the DAG, asks one focused
-/// clarifying question when a work request lacks an object, and plans the rest.
-pub fn classify_intent(text: &str) -> IntentDecision {
-    let trimmed = text.trim();
-    let lower = trimmed.to_lowercase();
-    let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
-
-    if trimmed.is_empty() {
-        return IntentDecision::Confirm {
-            question: "你想让我完成什么？可以告诉我最终想要的产出物。".into(),
-            hints: vec!["输出一份调研报告".into(), "输出方案与实现步骤".into()],
-        };
-    }
-
-    let greetings = [
-        "你好",
-        "您好",
-        "hi",
-        "hello",
-        "hey",
-        "在吗",
-        "早上好",
-        "晚上好",
-    ];
-    let thanks = [
-        "谢谢",
-        "感谢",
-        "thanks",
-        "thx",
-        "辛苦了",
-        "好的",
-        "收到",
-        "明白",
-    ];
-    let identity = [
-        "你是谁",
-        "你能做什么",
-        "你会什么",
-        "怎么用",
-        "使用说明",
-        "帮助",
-    ];
-
-    if identity.iter().any(|k| compact.contains(k)) {
-        return IntentDecision::Reply(
-            "我是 Super Agent IM 里的智能协作助手：理解需求 → 拆解 DAG → 调度 worker 执行 → 自检与验收 → 交付产出物。\n\n直接发消息即可，例如：\n• 帮我调研 Rust Web 框架并输出对比报告\n• 帮我设计一个待办事项 API 并给出实现步骤\n• 人工验收：整理一份项目周报模板\n\n闲聊或普通提问我会直接回复；明确要产出物时我才会创建任务。".into(),
-        );
-    }
-
-    // Pure social messages / acknowledgements (avoid matching long work requests
-    // that merely start with "好的，帮我...").
-    if compact.chars().count() <= 12
-        && (greetings
-            .iter()
-            .any(|k| compact == *k || compact.starts_with(k))
-            || thanks
-                .iter()
-                .any(|k| compact == *k || compact.starts_with(k)))
-    {
-        let reply = if greetings.iter().any(|k| compact.starts_with(k)) {
-            "你好，我是超级助手。直接告诉我你要完成什么：需要交付物的工作我会自动拆解、调度 worker 执行，并把产出物交给你。"
-        } else {
-            "不客气。还有需要交付的工作随时告诉我；需要产出物时我会自动拆解并执行。"
-        };
-        return IntentDecision::Reply(reply.into());
-    }
-
-    let work_verbs = [
-        "帮我", "请", "生成", "写", "做", "实现", "开发", "调研", "研究", "分析", "对比", "输出",
-        "整理", "设计", "修复", "重构", "总结", "起草", "规划", "制定", "制作", "完成", "给我",
-        "产出", "报告", "方案", "周报", "代码",
-    ];
-    let vague_phrases = [
-        "帮我处理一下",
-        "帮我做一下",
-        "帮我弄一下",
-        "帮我看看",
-        "处理一下",
-        "做一下",
-        "搞一下",
-        "弄一下",
-        "看看这个",
-        "安排一下",
-        "帮我搞定",
-    ];
-    let has_work_verb = work_verbs.iter().any(|k| lower.contains(k));
-
-    if vague_phrases.contains(&compact.as_str()) || (compact.chars().count() <= 8 && has_work_verb)
-    {
-        return IntentDecision::Confirm {
-            question: "可以，先确认一下：你希望最终拿到什么产出物？有没有范围、格式或时间要求？"
-                .into(),
-            hints: vec![
-                "输出一份 Markdown 报告".into(),
-                "输出方案并给出实现步骤".into(),
-                "先帮我拆解任务".into(),
-            ],
-        };
-    }
-
-    let is_question = compact.ends_with('?')
-        || compact.ends_with('？')
-        || [
-            "为什么",
-            "怎么",
-            "如何",
-            "什么是",
-            "谁是",
-            "解释一下",
-            "介绍一下",
-            "什么时候",
-            "哪个好",
-        ]
-        .iter()
-        .any(|k| compact.starts_with(k));
-    if is_question && !has_work_verb {
-        return IntentDecision::Reply(
-            "这是一个信息性问题，我直接在对话里回复，不创建任务（reply 通道）。\n\n当前演示环境的知识问答为固定回复；需要可交付成果时可以直接说「帮我调研/生成/设计 …」，我会进入 plan 通道拆解并执行。".into(),
-        );
-    }
-
-    if has_work_verb || compact.chars().count() > 12 {
-        return IntentDecision::Plan;
-    }
-
-    IntentDecision::Reply(
-        "收到。需要我产出什么可以直接告诉我；需要交付物的任务我会自动拆解并执行。".into(),
-    )
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -227,6 +58,9 @@ pub struct PlannedNode {
     pub key: String,
     pub title: String,
     pub description: String,
+    /// Concrete, self-contained instruction for the worker of this node.
+    #[serde(default)]
+    pub instruction: String,
     /// Worker capability hint: collect / compare / draft / verify / design / build / test / doc / analyze / produce.
     pub kind: String,
     /// Dependency keys within the same DAG. Empty means ready at start.
@@ -239,160 +73,15 @@ pub struct Plan {
     pub acceptance: AcceptancePolicy,
     pub max_parallel: u32,
     pub nodes: Vec<PlannedNode>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Sector {
-    Research,
-    Code,
-    Generic,
-}
-
-fn sector_of(text: &str) -> Sector {
-    let lower = text.to_lowercase();
-    let research = [
-        "调研", "研究", "对比", "报告", "分析", "方案", "选型", "总结", "周报", "模板",
-    ];
-    let code = [
-        "代码", "实现", "开发", "接口", "api", "bug", "修复", "重构", "脚本", "程序", "rust",
-        "服务",
-    ];
-    if research.iter().any(|k| lower.contains(k)) {
-        Sector::Research
-    } else if code.iter().any(|k| lower.contains(k)) {
-        Sector::Code
-    } else {
-        Sector::Generic
-    }
-}
-
-fn topic_of(text: &str) -> String {
-    let cleaned = text
-        .trim()
-        .trim_start_matches(|c: char| c.is_whitespace() || "，,。.:：".contains(c));
-    let topic: String = cleaned.chars().take(40).collect();
-    if topic.is_empty() {
-        "未命名任务".into()
-    } else {
-        topic
-    }
-}
-
-/// Decompose a work request into a DAG. The plan is fixed once created; later
-/// scope changes require aborting the root and submitting a new request.
-pub fn build_plan(text: &str) -> Plan {
-    let acceptance = parse_acceptance(text);
-    let topic = topic_of(text);
-    match sector_of(text) {
-        Sector::Research => Plan {
-            title: format!("调研与报告：{topic}"),
-            acceptance,
-            max_parallel: 2,
-            nodes: vec![
-                node(
-                    "collect",
-                    "资料收集与要点提取",
-                    "检索并整理需求相关的一手信息、关键事实与约束。",
-                    "collect",
-                    &[],
-                ),
-                node(
-                    "compare",
-                    "方案对比与评估",
-                    "按统一维度对比候选方案，形成推荐结论。",
-                    "compare",
-                    &[],
-                ),
-                node(
-                    "draft",
-                    "撰写交付文档",
-                    "综合前置结果，生成可下载的交付报告与清单。",
-                    "draft",
-                    &["collect", "compare"],
-                ),
-                node(
-                    "verify",
-                    "质量校验",
-                    "检查交付物完整性、结构与验收清单。",
-                    "verify",
-                    &["draft"],
-                ),
-            ],
-        },
-        Sector::Code => Plan {
-            title: format!("实现与交付：{topic}"),
-            acceptance,
-            max_parallel: 2,
-            nodes: vec![
-                node(
-                    "design",
-                    "方案与接口设计",
-                    "明确边界、接口契约与失败语义。",
-                    "design",
-                    &[],
-                ),
-                node(
-                    "build",
-                    "编码实现",
-                    "按设计落地核心实现并处理边界情况。",
-                    "build",
-                    &["design"],
-                ),
-                node(
-                    "test",
-                    "测试与验证",
-                    "覆盖核心路径与失败路径，给出验证结果。",
-                    "test",
-                    &["build"],
-                ),
-                node(
-                    "doc",
-                    "交付说明",
-                    "生成可下载的实现与交付说明文档。",
-                    "doc",
-                    &["test"],
-                ),
-            ],
-        },
-        Sector::Generic => Plan {
-            title: format!("任务交付：{topic}"),
-            acceptance,
-            max_parallel: 2,
-            nodes: vec![
-                node(
-                    "analyze",
-                    "需求分析与拆解",
-                    "梳理目标、约束与交付边界。",
-                    "analyze",
-                    &[],
-                ),
-                node(
-                    "produce",
-                    "制作交付成果",
-                    "按需求生成可下载的交付文档与清单。",
-                    "produce",
-                    &["analyze"],
-                ),
-                node(
-                    "verify",
-                    "检查与验收",
-                    "检查交付物完整性与验收清单。",
-                    "verify",
-                    &["produce"],
-                ),
-            ],
-        },
-    }
-}
-
-fn node(key: &str, title: &str, description: &str, kind: &str, deps: &[&str]) -> PlannedNode {
-    PlannedNode {
-        key: key.into(),
-        title: title.into(),
-        description: description.into(),
-        kind: kind.into(),
-        deps: deps.iter().map(|s| s.to_string()).collect(),
-    }
+    /// How the plan was produced: `llm` or `heuristic`.
+    #[serde(default)]
+    pub source: String,
+    /// Planner's one-line rationale for the decomposition.
+    #[serde(default)]
+    pub rationale: String,
+    /// Assumptions the planner made (recorded for audit / later review).
+    #[serde(default)]
+    pub assumptions: Vec<String>,
 }
 
 /// Validate DAG structure: unique keys, known dependencies, no cycles.
@@ -507,6 +196,9 @@ pub struct NodeResult {
     pub output: Value,
     pub artifacts: Vec<ArtifactMeta>,
     pub checks: Vec<CheckResult>,
+    /// Tool steps executed by the worker during the latest successful attempt.
+    #[serde(default)]
+    pub trace: Vec<ToolTraceStep>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -515,8 +207,13 @@ pub struct WorkNode {
     pub key: String,
     pub title: String,
     pub description: String,
+    #[serde(default)]
+    pub instruction: String,
     pub kind: String,
     pub deps: Vec<String>,
+    /// Human-readable work item (工单) code from workitem-service, e.g. `WO-0002`.
+    #[serde(default)]
+    pub ticket_code: Option<String>,
     pub status: NodeStatus,
     pub attempt: u32,
     pub result: Option<NodeResult>,
@@ -554,6 +251,18 @@ pub struct RootWork {
     pub acceptance_by: Option<String>,
     pub max_parallel: u32,
     pub nodes: Vec<WorkNode>,
+    /// Planner provenance: `llm` or `heuristic`.
+    #[serde(default)]
+    pub plan_source: String,
+    /// Planner's one-line rationale for the DAG (audit trail).
+    #[serde(default)]
+    pub plan_rationale: Option<String>,
+    /// Assumptions the planner recorded for this plan.
+    #[serde(default)]
+    pub plan_assumptions: Vec<String>,
+    /// Root work item code from workitem-service, e.g. `WO-0001`.
+    #[serde(default)]
+    pub ticket_code: Option<String>,
     pub card_message_id: Option<String>,
     pub delivery_message_id: Option<String>,
     pub bundle: Option<DeliveryBundle>,
@@ -634,9 +343,20 @@ impl RootWork {
                     depends_on: n.deps.clone(),
                     attempt: n.attempt,
                     summary: n.result.as_ref().map(|r| r.summary.clone()),
+                    ticket_id: Some(n.id.clone()),
+                    ticket_code: n.ticket_code.clone(),
+                    tool_steps: n.result.as_ref().map(|r| r.trace.len() as u32).unwrap_or(0),
+                    trace: n
+                        .result
+                        .as_ref()
+                        .map(|r| r.trace.clone())
+                        .unwrap_or_default(),
                 })
                 .collect(),
             note: build_note(self),
+            ticket_code: self.ticket_code.clone(),
+            plan_source: self.plan_source.clone(),
+            plan_rationale: self.plan_rationale.clone(),
         }
     }
 
@@ -707,36 +427,35 @@ fn build_note(root: &RootWork) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use super_agent_contracts::{new_id, now_iso};
 
-    #[test]
-    fn intent_classification_covers_reply_confirm_plan() {
-        assert!(matches!(classify_intent("你好"), IntentDecision::Reply(_)));
-        assert!(matches!(classify_intent("谢谢"), IntentDecision::Reply(_)));
-        assert!(matches!(
-            classify_intent("你是谁"),
-            IntentDecision::Reply(_)
-        ));
-        assert!(matches!(
-            classify_intent("帮我处理一下"),
-            IntentDecision::Confirm { .. }
-        ));
-        assert!(matches!(
-            classify_intent("做一下"),
-            IntentDecision::Confirm { .. }
-        ));
-        assert_eq!(
-            classify_intent("帮我调研 Rust Web 框架并输出对比报告").intent(),
-            Intent::Plan
-        );
-        assert_eq!(
-            classify_intent("帮我设计一个待办事项 API 并给出实现步骤").intent(),
-            Intent::Plan
-        );
-        assert_eq!(
-            classify_intent("人工验收：整理一份项目周报模板").intent(),
-            Intent::Plan
-        );
+    fn node(key: &str, title: &str, kind: &str, deps: &[&str]) -> PlannedNode {
+        PlannedNode {
+            key: key.into(),
+            title: title.into(),
+            description: format!("{title} desc"),
+            instruction: format!("完成 {key}"),
+            kind: kind.into(),
+            deps: deps.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn sample_plan() -> Plan {
+        Plan {
+            title: "调研与报告".into(),
+            acceptance: AcceptancePolicy::Auto,
+            max_parallel: 2,
+            nodes: vec![
+                node("collect", "资料收集", "collect", &[]),
+                node("compare", "方案对比", "compare", &[]),
+                node("draft", "撰写交付", "draft", &["collect", "compare"]),
+                node("verify", "质量校验", "verify", &["draft"]),
+            ],
+            source: "acp:mock".into(),
+            rationale: "mock ACP planner".into(),
+            assumptions: vec!["由 mock ACP agent 生成".into()],
+        }
     }
 
     #[test]
@@ -757,44 +476,26 @@ mod tests {
     }
 
     #[test]
-    fn plans_are_valid_dags_with_expected_shapes() {
-        let research = build_plan("帮我调研 Rust Web 框架并输出对比报告");
+    fn validate_plan_accepts_acp_plans_and_rejects_cycles_and_unknown_deps() {
+        let research = sample_plan();
         assert_eq!(research.nodes.len(), 4);
         assert_eq!(research.nodes[0].deps, Vec::<String>::new());
         assert_eq!(research.nodes[1].deps, Vec::<String>::new());
         assert_eq!(research.nodes[2].deps, vec!["collect", "compare"]);
         assert!(validate_plan(&research).is_ok());
 
-        let code = build_plan("帮我设计一个待办事项 API 并给出实现步骤");
-        assert_eq!(
-            code.nodes
-                .iter()
-                .map(|n| n.key.as_str())
-                .collect::<Vec<_>>(),
-            vec!["design", "build", "test", "doc"]
-        );
-        assert!(validate_plan(&code).is_ok());
+        let mut cyclic = sample_plan();
+        cyclic.nodes[0].deps = vec!["verify".into()];
+        assert!(validate_plan(&cyclic).unwrap_err().contains("cycle"));
 
-        let generic = build_plan("人工验收：整理一份项目周报模板");
-        assert_eq!(generic.acceptance, AcceptancePolicy::Human);
-        assert!(validate_plan(&generic).is_ok());
-    }
-
-    #[test]
-    fn validate_plan_rejects_cycles_and_unknown_deps() {
-        let mut plan = build_plan("帮我写周报");
-        plan.nodes[0].deps = vec![plan.nodes[1].key.clone()];
-        plan.nodes[1].deps = vec![plan.nodes[0].key.clone()];
-        assert!(validate_plan(&plan).unwrap_err().contains("cycle"));
-
-        let mut plan2 = build_plan("帮我写周报");
-        plan2.nodes[0].deps = vec!["missing".into()];
-        assert!(validate_plan(&plan2).unwrap_err().contains("unknown"));
+        let mut unknown = sample_plan();
+        unknown.nodes[0].deps = vec!["missing".into()];
+        assert!(validate_plan(&unknown).unwrap_err().contains("unknown"));
     }
 
     #[test]
     fn ready_nodes_respect_dependencies() {
-        let plan = build_plan("帮我调研 Rust Web 框架并输出对比报告");
+        let plan = sample_plan();
         let now = now_iso();
         let mut root = RootWork {
             id: "wi_test".into(),
@@ -818,14 +519,20 @@ mod tests {
                     key: n.key.clone(),
                     title: n.title.clone(),
                     description: n.description.clone(),
+                    instruction: n.instruction.clone(),
                     kind: n.kind.clone(),
                     deps: n.deps.clone(),
+                    ticket_code: None,
                     status: NodeStatus::Pending,
                     attempt: 0,
                     result: None,
                     last_error: None,
                 })
                 .collect(),
+            plan_source: plan.source.clone(),
+            plan_rationale: Some(plan.rationale.clone()),
+            plan_assumptions: plan.assumptions.clone(),
+            ticket_code: None,
             card_message_id: None,
             delivery_message_id: None,
             bundle: None,
@@ -840,8 +547,24 @@ mod tests {
         root.nodes[1].status = NodeStatus::Done;
         assert_eq!(root.ready_node_keys(), vec!["draft"]);
         root.nodes[2].status = NodeStatus::Done;
+        root.nodes[3].result = Some(NodeResult {
+            summary: "校验通过".into(),
+            output: json!({}),
+            artifacts: vec![],
+            checks: vec![],
+            trace: vec![ToolTraceStep {
+                tool: "read_file".into(),
+                summary: "check report".into(),
+                ok: true,
+                duration_ms: 3,
+            }],
+        });
         assert_eq!(root.ready_node_keys(), vec!["verify"]);
         let card = root.work_card();
         assert_eq!(card.nodes[3].status, "ready");
+        assert_eq!(card.plan_source, "acp:mock");
+        assert!(card.plan_rationale.is_some());
+        assert_eq!(card.nodes[3].tool_steps, 1);
+        assert_eq!(card.nodes[3].trace[0].tool, "read_file");
     }
 }

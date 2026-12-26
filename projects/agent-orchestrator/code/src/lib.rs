@@ -8,6 +8,9 @@
 
 pub mod domain;
 pub mod engine;
+pub mod planner;
+pub mod runtimes;
+pub mod workitems;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -20,7 +23,7 @@ use axum::{
     Json, Router,
     extract::{Path, State},
     http::StatusCode,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde_json::{Value, json};
@@ -36,8 +39,24 @@ use crate::domain::{NodeStatus, RootState, RootWork};
 #[derive(Debug, Clone)]
 pub struct Config {
     pub im_url: String,
-    pub runtime_url: String,
     pub artifact_url: String,
+    /// ACP gateway: the single worker driver (planner + ACP worker runtime)
+    /// and the base URL for `acp:<agent>` runtimes. `off`/`none`/`0`/empty
+    /// disables ACP (the service then has no planner and no worker runtime).
+    pub acp_gateway_url: Option<String>,
+    /// Work item (工单) component. Empty env value disables ticket sync.
+    pub workitem_url: Option<String>,
+    /// ACP agent bound to the built-in `acp:<agent>` worker runtime.
+    pub worker_agent: String,
+    /// Explicit default worker runtime id (`WORKER_RUNTIME`); `None` derives
+    /// `acp:<WORKER_AGENT>` when the gateway is configured.
+    pub worker_runtime: Option<String>,
+    /// Explicit fallback chain (`WORKER_FALLBACK_RUNTIMES`) among registered
+    /// ACP runtimes; `None` uses the config file's list or none.
+    pub worker_fallbacks: Option<Vec<String>>,
+    /// Optional JSON file registering additional ACP agent runtimes
+    /// (`WORKER_RUNTIMES_CONFIG`).
+    pub worker_runtimes_config: Option<PathBuf>,
     pub max_attempts: u32,
     pub retry_delay_ms: u64,
     pub sweep_interval_ms: u64,
@@ -51,23 +70,77 @@ impl Config {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(default)
         };
+        let acp_gateway_url =
+            std::env::var("ACP_GATEWAY_URL").unwrap_or_else(|_| "http://127.0.0.1:8085".into());
+        let acp_gateway_url = {
+            let trimmed = acp_gateway_url.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("off")
+                || trimmed.eq_ignore_ascii_case("none")
+                || trimmed == "0"
+            {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        let workitem_url =
+            std::env::var("WORKITEM_URL").unwrap_or_else(|_| "http://127.0.0.1:8087".into());
+        let workitem_url = {
+            let trimmed = workitem_url.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("off")
+                || trimmed.eq_ignore_ascii_case("none")
+                || trimmed == "0"
+            {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        let worker_agent = std::env::var("WORKER_AGENT")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| runtimes::DEFAULT_WORKER_AGENT.into());
+        let worker_runtime = std::env::var("WORKER_RUNTIME")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let worker_fallbacks = std::env::var("WORKER_FALLBACK_RUNTIMES")
+            .ok()
+            .map(|raw| runtimes::parse_runtime_list(&raw));
+        let worker_runtimes_config = std::env::var("WORKER_RUNTIMES_CONFIG")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
         Self {
             im_url: std::env::var("IM_URL").unwrap_or_else(|_| "http://127.0.0.1:8081".into()),
-            runtime_url: std::env::var("RUNTIME_URL")
-                .unwrap_or_else(|_| "http://127.0.0.1:8083".into()),
             artifact_url: std::env::var("ARTIFACT_URL")
                 .unwrap_or_else(|_| "http://127.0.0.1:8084".into()),
+            acp_gateway_url,
+            workitem_url,
+            worker_agent,
+            worker_runtime,
+            worker_fallbacks,
+            worker_runtimes_config,
             max_attempts: parse("ORCH_MAX_ATTEMPTS", 3).max(1) as u32,
             retry_delay_ms: parse("ORCH_RETRY_DELAY_MS", 400),
             sweep_interval_ms: parse("ORCH_SWEEP_MS", 1000).max(200),
         }
     }
 
-    pub fn for_tests(im_url: String, runtime_url: String, artifact_url: String) -> Self {
+    pub fn for_tests(im_url: String, artifact_url: String) -> Self {
         Self {
             im_url,
-            runtime_url,
             artifact_url,
+            acp_gateway_url: None,
+            workitem_url: None,
+            worker_agent: runtimes::DEFAULT_WORKER_AGENT.into(),
+            worker_runtime: None,
+            worker_fallbacks: None,
+            worker_runtimes_config: None,
             max_attempts: 3,
             retry_delay_ms: 100,
             sweep_interval_ms: 200,
@@ -84,6 +157,9 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub config: Config,
     pub http: reqwest::Client,
+    /// ACP worker runtime registry (SPI) built from `Config`: built-in
+    /// `acp:<WORKER_AGENT>` + `WORKER_RUNTIMES_CONFIG`, default + fallback chain.
+    pub runtimes: Arc<runtimes::RuntimeRegistry>,
 }
 
 impl AppState {
@@ -110,9 +186,11 @@ impl AppState {
             }
         }
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
+            // Workers are real agents doing file edits and commands; allow long turns.
+            .timeout(Duration::from_secs(900))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let runtimes = runtimes::build(&config);
         Self {
             roots: Arc::new(RwLock::new(roots)),
             triggers: Arc::new(Mutex::new(HashMap::new())),
@@ -121,6 +199,7 @@ impl AppState {
             data_dir,
             config,
             http,
+            runtimes: Arc::new(runtimes),
         }
     }
 
@@ -178,6 +257,8 @@ pub fn app(state: AppState) -> Router {
         .route("/api/actions", post(action))
         .route("/api/roots", get(list_roots))
         .route("/api/roots/{id}", get(get_root))
+        .route("/api/roots/{id}/tickets", get(root_tickets))
+        .route("/api/runtimes", get(list_runtimes))
         .layer(cors)
         .with_state(state)
 }
@@ -189,6 +270,19 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "service": "agent-orchestrator",
         "roots": root_count,
         "active": state.active_roots.lock().await.len(),
+        "worker_runtime": runtimes::summary(&state.runtimes),
+    }))
+}
+
+/// Discovery for the Worker Runtime SPI: configured default + fallback chain
+/// and every registered runtime with descriptor/capabilities + live health.
+async fn list_runtimes(State(state): State<AppState>) -> Json<Value> {
+    let statuses = state.runtimes.statuses().await;
+    Json(json!({
+        "spi": super_agent_contracts::WORKER_RUNTIME_SPI,
+        "default_runtime": state.runtimes.default_runtime(),
+        "fallbacks": state.runtimes.fallbacks(),
+        "runtimes": statuses,
     }))
 }
 
@@ -245,6 +339,21 @@ async fn get_root(
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "root not found" })),
         )),
+    }
+}
+
+async fn root_tickets(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match crate::workitems::fetch_graph(&state, &id).await {
+        Ok(graph) => Json(graph).into_response(),
+        Err(err) if err.contains("HTTP 404") => {
+            (StatusCode::NOT_FOUND, Json(json!({ "error": err }))).into_response()
+        }
+        Err(err) if err.contains("not configured") => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": err })),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": err }))).into_response(),
     }
 }
 

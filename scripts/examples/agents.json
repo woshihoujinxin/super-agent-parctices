@@ -1,0 +1,32 @@
+{
+  "agents": [
+    {
+      "id": "opencode",
+      "name": "OpenCode",
+      "command": "opencode",
+      "args": ["acp"],
+      "description": "OpenCode ACP agent (default). Bare command names resolve via PATH; Windows .cmd/.bat shims are wrapped with cmd.exe /C automatically."
+    },
+    {
+      "id": "dsh",
+      "name": "DeepSeek Harness (ACP)",
+      "command": "dsh",
+      "args": ["acp"],
+      "description": "DSH ACP profile (`dsh acp`). Requires DSH provider credentials on the bridge host."
+    },
+    {
+      "id": "codex",
+      "name": "Codex (ACP adapter)",
+      "command": "codex-acp",
+      "args": [],
+      "description": "OpenAI Codex via an installed ACP adapter (for example @zed-industries/codex-acp). Point command/args at the adapter on your machine; availability is reported by bridge /api/agents."
+    },
+    {
+      "id": "kode",
+      "name": "Kode (ACP)",
+      "command": "kode-acp",
+      "args": [],
+      "description": "Kode CLI ACP adapter (@shareai-lab/kode)."
+    }
+  ]
+}
