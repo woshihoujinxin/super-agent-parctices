@@ -1,6 +1,10 @@
 # Worker 工作体系：设计沉淀
 
-> 状态：设计沉淀（参考方案已收敛，尚未进入实现）
+> 状态：设计沉淀（参考方案已收敛）；**Planner 与 Worker 已作为两个真实 Agent 角色落地**：
+> Planner 与 Worker 都只走 **ACP 运行时**（`acp-gateway` + `acp-bridge` + ACP agent）。Worker Runtime 抽象只保留 ACP driver：
+> 默认 `acp:opencode`；`acp:dsh` / `acp:codex` 等通过 ACP 适配器 + runtime 配置接入；确定性测试使用 `acp:mock`（mock ACP agent，仍走真实 gateway/bridge/ACP 链路）。
+> 不再有本地 LLM loop、`agent-runtime` 服务、独立 `worker-runtime` crate 或 CLI driver。详见 [WORKER-RUNTIME.md](WORKER-RUNTIME.md) 与 [ACP-RUNTIME.md](ACP-RUNTIME.md)。
+> 其余内核（lease/CAS、独立 BFA 服务与 businessStatus 分权、容量准入/配额、L0–L2 升级链、长驻 ACP 会话、沙箱隔离等）尚未实现。详见 [SYSTEM-DESIGN.md](SYSTEM-DESIGN.md) 第 5 节。
 > 权威来源：[references/2026-12-24-worker-v11-complete-design-zh.md](../references/2026-12-24-worker-v11-complete-design-zh.md)（v11 唯一权威，已合并并替代 v5–v10）
 > 关联：[VISION.md](VISION.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [CONVENTIONS.md](CONVENTIONS.md)
 > 外部对照：[SUPERAGENT-COMPARE.md](SUPERAGENT-COMPARE.md)（官方 `dsh-superagent-prototype` 对比）
@@ -191,9 +195,11 @@
 | WorkItem / Relation / DAG、成环校验、graph 查询 | `WorkItemStore` |
 | M1 / M1-E / M2 / M6 / M9 状态机与写权限约束 | `BfaAdapter`（唯一写 businessStatus） |
 | ready 集合、maxParallel、admission_pending | `CapacityGate`（模拟 429 + Redis 计数语义） |
-| 验收策略 auto/rule/human、delivery bundle 组装 | `Runtime`（启停 worker、run 终态） |
+| 验收策略 auto/rule/human、delivery bundle 组装 | `RuntimeRegistry` + `WorkerRuntime` SPI（启停/选择 worker runtime、run 终态与回退） |
 | 升级 L0/L1/L2、超时收口 | `Waker` / `Clock`（post-commit + deadline sweep） |
 | 意图决策与 Feedback 契约 | `ContextAssembler`、`ArtifactStore` |
+
+**已落地映射（Worker Runtime 抽象，仅 ACP driver）**：v11 的 `meta.executor{runtimeKind, agentId}` 在本仓库落地为 runtime id `acp:<agent>`：`acp:opencode`（默认）、`acp:codex` / `acp:dsh`（同一 gateway 按 `x-worker-agent` 选适配器，适配器注册在 bridge）、`acp:mock`（确定性测试）。`WorkerRuntime` trait + `RuntimeRegistry`（default/hint + 有序 fallback + attempts）位于 orchestrator `src/runtimes.rs`；`GET /api/runtimes` 暴露 descriptor/健康。新增 ACP 兼容工具通过 `BRIDGE_AGENTS_CONFIG` + `WORKER_RUNTIMES_CONFIG` 注册；不提供本地 LLM/CLI driver（详见 [WORKER-RUNTIME.md](WORKER-RUNTIME.md)）。
 
 建议路径：先新建 `projects/worker-core/`（文档/参考/代码/产物四目录），以 TDD 方式实现领域内核 + 内存模拟闭环，再逐步接真实后端。子项目命名与拆分待下一步确认。
 
@@ -201,7 +207,7 @@
 
 - 不实现 A2A 协议、P2P 沙箱直连、task-service、独立调度器服务。
 - 不把 persona/tool/skill 放进 context-service。
-- 不复刻 ksxc / Higress / ACP gateway / Redis / BFA 真实基础设施。
+- 不复刻 Higress / Redis / BFA / ksxc 等真实基础设施；ACP 通道以自研轻量 `acp-gateway` + `acp-bridge` 落地，确定性测试以 mock ACP agent 落地。
 - 不把 `businessStatus` 开放给 planner/worker 写。
 
 ## 6. 未决事项（实现前需要拍板）

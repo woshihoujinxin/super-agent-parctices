@@ -16,8 +16,9 @@
 | `GET /api/users` | 用户列表 |
 | `POST /api/conversations` | `{kind:"direct"|"group", title, member_ids}`；自动补 `u_me`；单聊按成员集合去重 |
 | `GET /api/conversations/{id}/messages` | 会话消息 |
-| `POST /api/conversations/{id}/messages` | `{sender_id, content}` → 落库、广播 `message.created`、按规则异步触发 Agent |
+| `POST /api/conversations/{id}/messages` | `{sender_id, content}` → 落库、广播 `message.created`、按规则异步触发 Agent；触发时附带最近 10 条 `history: HistoryTurn[]` 供 planner agent 理解上下文 |
 | `POST /api/agent/actions` | 代理到 orchestrator `POST /api/actions`，透传状态码与响应体 |
+| `GET /api/roots/{id}/tickets` | 代理 orchestrator（再代理 workitem-service）的工单 + DAG 图，供 Web 工作台「工单组件」面板使用 |
 | `POST /internal/agent/events` | 接收 `AgentFeedback`：新建 Agent 消息或原地更新消息（`message_id` 存在时）并广播 |
 | `GET /ws` | WebSocket：`hello`、`message.created`、`message.updated`、`conversation.created` |
 
@@ -40,7 +41,7 @@
 | `IM_BIND` | `127.0.0.1:8081` | 监听地址 |
 | `IM_DATA_DIR` | `projects/im-service/artifacts/data` | `state.json` 持久化目录 |
 | `ORCHESTRATOR_URL` | `http://127.0.0.1:8082` | 触发与动作转发目标 |
-| `IM_TRIGGER_TIMEOUT_MS` | `15000` | 触发请求超时；失败时向会话补一条 Agent 错误消息 |
+| `IM_TRIGGER_TIMEOUT_MS` | `120000` | 触发请求超时（planner agent 首次调用可能 10–30s）；失败时向会话补一条 Agent 错误消息 |
 
 ## 运行与测试
 
