@@ -1,0 +1,166 @@
+// Browser-level UI smoke test for the Super Agent IM web client.
+// Requires Playwright (global install is fine) and a running stack.
+//
+//   pwsh scripts/start-all.ps1 -Fresh -StepDelayMs 300
+//   node scripts/ui-check.mjs
+//
+// Uses the system Chrome (channel: "chrome"), captures screenshots into
+// docs/assets/ and exercises: reply/plan via UI, DAG card, delivery card,
+// artifact links, human reject -> rework -> accept, and group creation +
+// @mention trigger.
+
+import { createRequire } from "node:module";
+import { execSync } from "node:child_process";
+import { mkdirSync } from "node:fs";
+import path from "node:path";
+
+const require = createRequire(import.meta.url);
+const globalRoot = execSync("npm root -g", { encoding: "utf8" }).trim();
+const { chromium } = require(path.join(globalRoot, "playwright"));
+
+const BASE = process.env.IM_URL || "http://127.0.0.1:8081";
+const OUT = path.resolve("docs/assets");
+mkdirSync(OUT, { recursive: true });
+
+const shots = [];
+let failures = 0;
+
+function check(cond, message) {
+  if (cond) {
+    console.log(`  PASS  ${message}`);
+  } else {
+    failures += 1;
+    console.error(`  FAIL  ${message}`);
+  }
+}
+
+async function shot(page, name) {
+  const file = path.join(OUT, name);
+  await page.screenshot({ path: file, fullPage: false });
+  shots.push(file);
+}
+
+const browser = await chromium.launch({ channel: "chrome", headless: true });
+const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
+const page = await context.newPage();
+const consoleErrors = [];
+page.on("console", (msg) => {
+  if (msg.type() === "error") consoleErrors.push(msg.text());
+});
+page.on("pageerror", (err) => consoleErrors.push(`pageerror: ${err.message}`));
+
+try {
+  console.log("== UI 1. home loads with seeded conversations ==");
+  await page.goto(BASE, { waitUntil: "domcontentloaded" });
+  await page.waitForSelector(".conv-item");
+  const convCount = await page.locator(".conv-item").count();
+  check(convCount >= 3, `sidebar shows seeded conversations (${convCount})`);
+  await page.waitForFunction(() => document.getElementById("chat-title")?.textContent === "超级助手");
+  check(true, "default conversation is direct chat with 超级助手");
+  await page.waitForSelector("#messages .agent-text");
+  check((await page.locator("#messages .agent-text").count()) >= 1, "agent welcome message rendered");
+  await shot(page, "ui-01-home.png");
+
+  console.log("== UI 2. send research request -> DAG card -> delivery card ==");
+  const input = page.locator("#composer-input");
+  const deliveriesBefore = await page.locator("#messages .card-msg:has(.card-icon.delivery)").count();
+  await input.fill("帮我调研 Rust Web 框架并输出对比报告");
+  await input.press("Enter");
+  await page.waitForFunction(
+    (n) => document.querySelectorAll("#messages .card-msg:has(.card-icon.delivery)").length > n,
+    deliveriesBefore,
+    { timeout: 45_000 },
+  );
+  const deliveryCard = page.locator("#messages .card-msg:has(.card-icon.delivery)").last();
+  await deliveryCard.locator(".artifact-item").first().waitFor({ timeout: 10_000 });
+  const deliveryText = await deliveryCard.innerText();
+  check(deliveryText.includes("delivery-report.md"), "delivery card lists delivery-report.md");
+  check(deliveryText.includes("delivery-manifest.json"), "delivery card lists delivery-manifest.json");
+  check(deliveryText.includes("已交付"), "auto-accepted delivery shows 已交付");
+  const artifactHref = await deliveryCard.locator(".artifact-item").first().getAttribute("href");
+  check(Boolean(artifactHref && artifactHref.startsWith("http")), "artifact link points to artifact-service");
+  check((await page.locator("#inspector-body .insp-node").count()) >= 4, "workbench shows DAG nodes");
+  check((await page.locator("#inspector-body .artifact-item").count()) >= 2, "workbench shows delivery artifacts");
+  check((await page.locator("#messages .card-msg:has(.node-dot.done)").count()) >= 1, "work card reflects completed DAG nodes");
+  await shot(page, "ui-02-delivery.png");
+
+  console.log("== UI 3. human acceptance: reject -> rework -> accept ==");
+  const verifyBefore = await page.locator("#messages .card-msg:has(.card-icon.verify)").count();
+  await page.locator('#quick-prompts [data-action="quick"]', { hasText: "人工验收" }).click();
+  await page.waitForFunction(
+    (n) => document.querySelectorAll("#messages .card-msg:has(.card-icon.verify)").length > n,
+    verifyBefore,
+    { timeout: 45_000 },
+  );
+  const verifyCard = page.locator("#messages .card-msg:has(.card-icon.verify)").last();
+  await verifyCard.locator('[data-action="reject"]').waitFor();
+  check((await verifyCard.innerText()).includes("待验收"), "human acceptance delivery is 待验收");
+  await shot(page, "ui-03-pending-verify.png");
+
+  page.once("dialog", (dialog) => dialog.accept("请补充风险说明与下一步行动，并标注修订版本"));
+  await verifyCard.locator('[data-action="reject"]').click();
+  const revisedCard = page.locator("#messages .card-msg", { hasText: "已按驳回意见修订" }).last();
+  await revisedCard.locator('[data-action="accept"]').waitFor({ timeout: 45_000 });
+  const revisedText = await revisedCard.innerText();
+  check(revisedText.includes("人工验收"), "reworked delivery still pending human acceptance");
+  check(/sha256\s+[0-9a-f]{12}/.test(revisedText), "reworked delivery shows fresh artifact digest");
+  await shot(page, "ui-04-reworked.png");
+
+  await revisedCard.locator('[data-action="accept"]').click();
+  await page.waitForFunction(() => {
+    const cards = [...document.querySelectorAll("#messages .card-msg")];
+    const card = cards.reverse().find((el) => el.textContent.includes("已按驳回意见修订"));
+    return card && card.textContent.includes("已交付") && !card.querySelector('[data-action="accept"]');
+  }, { timeout: 15_000 });
+  check(true, "accept closes the delivery and hides accept/reject buttons");
+  await shot(page, "ui-05-accepted.png");
+
+  console.log("== UI 4. create group + @mention triggers agent ==");
+  await page.locator("#btn-new-group").click();
+  await page.waitForSelector("#modal-backdrop:not(.hidden)");
+  await page.locator("#modal-name").fill("UI 验收小组");
+  await page.locator('#modal-members input[value="u_lin"]').check();
+  await page.locator('#modal-members input[value="u_agent"]').check();
+  await page.locator("#modal-submit").click();
+  await page.waitForFunction(() => document.getElementById("chat-title")?.textContent === "UI 验收小组", null, { timeout: 10_000 });
+  check(true, "group conversation created and selected");
+  await input.fill("大家好，准备开始联调");
+  await input.press("Enter");
+  await page.waitForFunction(() =>
+    [...document.querySelectorAll("#messages .msg-row")].some((el) => el.textContent.includes("大家好，准备开始联调")),
+  );
+  await page.waitForTimeout(1200);
+  check((await page.locator("#messages .msg-row").count()) === 1, "plain group message sent by me");
+  check((await page.locator("#messages .card-msg").count()) === 0, "plain group message does not trigger agent");
+
+  await page.locator('#quick-prompts [data-action="quick"]').first().click();
+  await page.waitForSelector("#messages .card-msg:has(.card-icon.delivery)", { timeout: 60_000 });
+  const groupDelivery = page.locator("#messages .card-msg:has(.card-icon.delivery)").last();
+  await groupDelivery.locator(".artifact-item").first().waitFor({ timeout: 10_000 });
+  check((await groupDelivery.innerText()).includes("delivery-report.md"), "group @mention produces a delivery bundle");
+  await shot(page, "ui-06-group.png");
+
+  console.log("== UI 5. side panel / no console errors ==");
+  const inspectorText = await page.locator("#inspector-body").innerText();
+  check(inspectorText.includes("交付物") && inspectorText.includes("自检结果"), "workbench renders delivery + checks for group task");
+  const relevantErrors = consoleErrors.filter((e) => !e.includes("favicon"));
+  check(relevantErrors.length === 0, `no browser console errors (${relevantErrors.length})`);
+  if (relevantErrors.length) console.error(relevantErrors.join("\n"));
+} catch (err) {
+  failures += 1;
+  console.error("[ui-check] FAILED:", err.message);
+  try {
+    await shot(page, "ui-failure.png");
+  } catch {
+    // ignore screenshot failures
+  }
+} finally {
+  await browser.close();
+}
+
+console.log("");
+if (failures > 0) {
+  console.error(`UI check failed with ${failures} failure(s). Screenshots: ${shots.join(", ")}`);
+  process.exit(1);
+}
+console.log(`UI check passed. Screenshots saved to docs/assets/ (${shots.length} files)`);
