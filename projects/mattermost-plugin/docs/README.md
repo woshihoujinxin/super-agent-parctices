@@ -2,9 +2,9 @@
 
 基于 **Mattermost 官方插件机制** 实现的任务面板：在 Mattermost 内直接查看任务 DAG 执行过程、节点状态、产物下载、工具调用明细、交付 checks 与验收操作。**不再跳转旧 WebUI 地址**；任务数据仍以 Super Agent 为唯一事实源，Mattermost 只存消息与插件 UI。
 
-![Mattermost 插件任务面板](../../docs/assets/mattermost-plugin.png)
+![Mattermost 插件任务面板](../../../docs/assets/mattermost-plugin.png)
 
-![Mattermost 插件 DAG 视图](../../docs/assets/mattermost-plugin-dag.png)
+![Mattermost 插件 DAG 视图](../../../docs/assets/mattermost-plugin-dag.png)
 
 ## 架构（非侵入）
 
@@ -51,7 +51,9 @@ IM Bridge :8090（host.docker.internal:8090）
 
 ## 目录
 
-| 路径 | 说明 |
+> 子项目遵循 `projects/<subproject>/{docs,references,code,artifacts}` 约定；Mattermost 插件规范要求的 `plugin.json`、`server/`、`webapp/` 放在 `code/` 下。
+
+| 路径（相对 `code/`） | 说明 |
 |---|---|
 | `plugin.json` | 插件清单（id `com.superagent.mattermost`，min_server_version 12.0.0，server executable + webapp bundle + 设置项） |
 | `server/main.go` | Go 插件服务端：认证校验、代理 Bridge Integration API、动作透传、产物流式下载 |
@@ -62,7 +64,9 @@ IM Bridge :8090（host.docker.internal:8090）
 | `build.ps1` | 交叉编译 Linux amd64 插件二进制 → 组包 `dist/com.superagent.mattermost/` → 生成 tar.gz |
 | `pack_bundle.py` | 打包 tar.gz 并显式写入 POSIX 权限（Windows 上 server 可执行文件必须 0755，否则 Mattermost `fork/exec: permission denied`） |
 | `install_plugin.py` | 通过官方 Plugin API 上传 + 启用（Mattermost v12 要求从 filestore 安装） |
-| `dist/` | 构建产物（tar.gz 与解包目录） |
+| `dist/` | 构建产物（tar.gz 与解包目录，不入库） |
+
+子项目其它目录：`docs/`（本文档）、`references/`（调研资料）、`artifacts/`（运行产物，不入库）。
 
 ## 构建与安装
 
@@ -70,16 +74,16 @@ IM Bridge :8090（host.docker.internal:8090）
 
 ```powershell
 # 1) 构建 tar.gz
-pwsh -File projects/mattermost-plugin/build.ps1
+pwsh -File projects/mattermost-plugin/code/build.ps1
 
 # 2) 确保 Mattermost 开启插件上传（一次性，配置位于 .run/im-poc/mattermost/volumes/app/mattermost/config/config.json）
 #    PluginSettings.EnableUploads = true, RequirePluginSignature = false，然后重启容器
 #    docker restart mattermost-mattermost-1
 
 # 3) 上传并启用（删除旧版本→上传→enable）
-python projects/mattermost-plugin/install_plugin.py `
+python projects/mattermost-plugin/code/install_plugin.py `
   --config .run/im-poc/bridge/config.json `
-  --bundle projects/mattermost-plugin/dist/com.superagent.mattermost-0.1.0.tar.gz
+  --bundle projects/mattermost-plugin/code/dist/com.superagent.mattermost-0.1.0.tar.gz
 ```
 
 > **Mattermost v12 注意**：v12 启动时会执行 `syncPlugins()`：本地直接拷进 `plugins/` 目录的插件会在同步时被删除（"Removing local installation of managed plugin before sync"），只保留从 filestore 同步的插件。因此必须用官方 `POST /api/v4/plugins` 上传（`install_plugin.py` 已封装），不能只 `Copy-Item` 到插件目录。
@@ -126,7 +130,7 @@ Mattermost 会把 `/plugins/com.superagent.mattermost/*` 转发到插件 `ServeH
 - 实时刷新实测：在 Mattermost 发 `@planner 创建 hello-live.txt ...` 后，RHS 自动出现新任务并依次展示 `已发送任务提示词` → `工具 write 执行完成` → `调用工具 read` → `工具 shell 执行完成` → `已完成`，最终产物 `hello-live.txt` 可下载，工具调用明细 4 步。
 - 浏览器会话内同源 artifact fetch 返回 200 且内容正确；插件动作接口经 Mattermost → 插件服务端 → Bridge → orchestrator 返回 400 业务错误（`任务当前不在待验收状态`）并被 UI 正常展示。
 - Mattermost 容器重启后从 filestore 自动重装/激活插件，配置与接口保持可用。
-- Bridge 离线单测：`python scripts/im-bridge/test_im_bridge.py`（10 tests OK，含 integration token/action/origin 映射）。
+- Bridge 离线单测：`python projects/im-bridge/code/test_im_bridge.py`（10 tests OK，含 integration token/action/origin 映射）。
 
 ## 已知边界/下一步
 

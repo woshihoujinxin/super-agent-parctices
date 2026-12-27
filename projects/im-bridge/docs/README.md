@@ -28,7 +28,7 @@ providers render TaskCard（DAG 节点/产物/部署/checks/按钮）→ 发回�
 | `providers/feishu_cli.py` | 飞书 `lark-cli` transport（`transport: "lark_cli"`）：长连接消费 `im.message.receive_v1` / `card.action.trigger`，通过 `lark-cli im +messages-send` 发卡片、`lark-cli api PATCH /open-apis/im/v1/messages/{id}` 原地更新；无需公网回调地址/App Secret（当前 POC 已启用） |
 | `providers/wechat_work.py` | 企业微信（WeCom）：应用回调 XML webhook（text + 可选 `cryptography` AES 解密）、应用消息 `message/send` 或群机器人 webhook 的 Markdown 卡片、产物链接 |
 | `test_im_bridge.py` | 离线单测（Feishu 事件/卡片/action、WeCom XML/卡片、Mattermost 卡片、TaskCard 产物/按钮/DM 路由） |
-| `im_bridge.py` | CLI 入口：`python scripts/im-bridge/im_bridge.py --config ...` |
+| `im_bridge.py` | CLI 入口：`python projects/im-bridge/code/im_bridge.py --config ...` |
 | `deliverables.py` / `renderer_enablement.py` | 交付物分类、动态渲染器注册表（filesystem POC）、ZIP 打包、Agent 生成 renderer 包（extractor.py + 沙箱 renderer） |
 | `h5/index.html` + `styles.css` + `app.js` | 飞书 H5 任务中心（任务/DAG/工具明细/交付物/ZIP/动态 renderer 预览），Bridge `:8090` 同源提供 `/h5/`，API 走 `/api/h5/*` + `X-Panel-Token` |
 | `create_mattermost_bot.py` | 一键创建 Mattermost Agent bot（官方 Bot API）并注册进 Bridge 配置（加 team/channel、写入 token/keywords） |
@@ -110,10 +110,10 @@ providers render TaskCard（DAG 节点/产物/部署/checks/按钮）→ 发回�
 
 ```powershell
 # 启动（Mattermost/Zulip 轮询 + 可选 Feishu/WeCom webhook server）
-python scripts/im-bridge/im_bridge.py --config .run/im-poc/bridge/config.json
+python projects/im-bridge/code/im_bridge.py --config .run/im-poc/bridge/config.json
 
 # 离线单测
-python scripts/im-bridge/test_im_bridge.py
+python projects/im-bridge/code/test_im_bridge.py
 ```
 
 当前运行状态：Mattermost 主接入已跑通（频道 @ 提及 + 1:1 DM + 任务/交付回帖 + Work 卡原地更新）；飞书/企业微信 provider 已实现并通过离线单测，填入 App 凭据/回调地址并置 `enabled: true` 即可启用（尚未用真实租户联调）。
@@ -123,7 +123,7 @@ python scripts/im-bridge/test_im_bridge.py
 Mattermost 里的每个 Agent 是一个官方 **Bot account** + Bridge 配置里的一条 persona 记录：
 
 ```powershell
-python scripts/im-bridge/create_mattermost_bot.py `
+python projects/im-bridge/code/create_mattermost_bot.py `
   --config .run/im-poc/bridge/config.json `
   --key worker-docs `
   --username docs-writer `
@@ -151,7 +151,7 @@ Bridge 在同一个 HTTP server（默认 `0.0.0.0:8090`）暴露只读/动作 In
 | POST | `/api/integration/actions` | `{root_id, action, text?, user_id?, user_name?}` → orchestrator `/api/actions`；失败时透传状态和 `{ok:false,error}` |
 | GET | `/api/integration/artifacts/{id}/download` | 代理 artifact-service 下载（校验 id） |
 
-对应插件与使用说明见 `projects/mattermost-plugin/README.md`。
+对应插件与使用说明见 `projects/mattermost-plugin/docs/README.md`。
 
 ## Mattermost 按钮/实时刷新配置（避免 `Action integration error`）
 

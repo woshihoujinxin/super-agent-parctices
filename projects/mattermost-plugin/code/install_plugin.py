@@ -6,9 +6,9 @@ supported path is: upload the .tar.gz bundle via POST /api/v4/plugins (requires
 PluginSettings.EnableUploads=true), then POST /api/v4/plugins/{id}/enable.
 
 Usage:
-    python projects/mattermost-plugin/install_plugin.py \
+    python projects/mattermost-plugin/code/install_plugin.py \
         --config .run/im-poc/bridge/config.json \
-        --bundle projects/mattermost-plugin/dist/com.superagent.mattermost-0.1.0.tar.gz
+        --bundle projects/mattermost-plugin/code/dist/com.superagent.mattermost-0.1.0.tar.gz
 """
 from __future__ import annotations
 
@@ -58,7 +58,7 @@ def _multipart(field: str, filename: str, content: bytes):
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default=os.path.join(".run", "im-poc", "bridge", "config.json"))
-    ap.add_argument("--bundle", default=os.path.join("projects", "mattermost-plugin", "dist", f"{PLUGIN_ID}-0.1.0.tar.gz"))
+    ap.add_argument("--bundle", default=os.path.join("projects", "mattermost-plugin", "code", "dist", f"{PLUGIN_ID}-0.1.0.tar.gz"))
     args = ap.parse_args()
 
     with open(args.config, encoding="utf-8") as fh:

@@ -69,12 +69,12 @@ Super Agent 架构里 **Planner / Worker 是 AgentJob 的 role，不是单一账
 | Worker 角色 / 运行时 `worker:opencode` | `@worker`（General）、`@worker-backend`、`@worker-frontend`、`@worker-test`、`@ops-analyst` | **Worker 可以是 N 个个人身份**：每个是独立 bot 用户，可被 @/DM；Bridge 优先按显式 @ 选择，否则按关键词（后端/前端/测试/运维/通用）挑选；交付消息由选中的 worker bot 发出 |
 | 单次 worker 执行（DAG 节点/attempt） | 不单独新建 IM bot | 执行实例在任务/线程内体现（Work 卡节点、trace、attempt），避免每次执行污染组织目录；将来后端有多个 worker AgentDefinition（不同模型/适配器/persona）时，可一个 definition 映射一个 bot，Bridge 配置一对一绑定 |
 
-当前后端 `AgentCatalog.workers` 只有默认 `worker:opencode` 一个 definition（同一 runtime 可并行执行多个 DAG 节点）；IM 层把 N 个 worker persona bot 都路由到该 worker role/runtime。`scripts/im-bridge/` 的配置结构支持任意数量 bot，每个 bot 标注 `role: planner|worker`。
+当前后端 `AgentCatalog.workers` 只有默认 `worker:opencode` 一个 definition（同一 runtime 可并行执行多个 DAG 节点）；IM 层把 N 个 worker persona bot 都路由到该 worker role/runtime。`projects/im-bridge/code/` 的配置结构支持任意数量 bot，每个 bot 标注 `role: planner|worker`。
 
-**新增 Agent 个人身份**：用 `scripts/im-bridge/create_mattermost_bot.py` 一条命令完成（官方 Bot API 创建 bot → 加入 team/频道 → 写入 Bridge 配置的 `bots[key]`，含 `keywords` 路由词；重启 Bridge 后生效）：
+**新增 Agent 个人身份**：用 `projects/im-bridge/code/create_mattermost_bot.py` 一条命令完成（官方 Bot API 创建 bot → 加入 team/频道 → 写入 Bridge 配置的 `bots[key]`，含 `keywords` 路由词；重启 Bridge 后生效）：
 
 ```powershell
-python scripts/im-bridge/create_mattermost_bot.py --config .run/im-poc/bridge/config.json `
+python projects/im-bridge/code/create_mattermost_bot.py --config .run/im-poc/bridge/config.json `
   --key worker-docs --username docs-writer --display-name "Docs Worker 文档工程师" `
   --description "Worker Agent（文档）：文档撰写、README 与规范整理" --keywords "文档|docs|readme|写作|规范"
 ```
@@ -83,7 +83,7 @@ python scripts/im-bridge/create_mattermost_bot.py --config .run/im-poc/bridge/co
 
 ## IM Bridge 接入（provider 抽象；Mattermost 已跑通，飞书/企业微信已实现适配器）
 
-脚本：`scripts/im-bridge/im_bridge.py` + `bridge_core.py` + `providers/`（Python 标准库；说明见 `scripts/im-bridge/README.md`）。
+脚本：`projects/im-bridge/code/im_bridge.py` + `bridge_core.py` + `providers/`（Python 标准库；说明见 `projects/im-bridge/code/README.md`）。
 运行配置：`.run/im-poc/bridge/config.json`（从本地 credentials 生成，不入库）。
 
 **Bridge 抽象（`models.py` / `bridge_core.py`）**
@@ -98,7 +98,7 @@ python scripts/im-bridge/create_mattermost_bot.py --config .run/im-poc/bridge/co
 - **交付物获取**：卡片产物列表带 artifact-service 下载链接（名字/大小/SHA 短码）；大文件不重复存 IM，链接直达；provider 能力表里预留文件上传扩展。
 - **飞书**：事件订阅 webhook（`im.message.receive_v1`，URL verification challenge，`verification_token`），`mentions` → canonical agent key，interactive 卡发送（custom bot webhook 或 app_id/app_secret 应用 API），卡片 action 回调；加密 `encrypt_key` 需可选 `cryptography` 依赖（当前标准库 POC 支持未加密模式）。
 - **企业微信（WeCom）**：应用回调 XML（`MsgType=text`，@名称 → canonical agent；GET echostr 验证；加密回调需可选 `cryptography`），出站用应用消息 `message/send`（markdown）或群机器人 webhook；提醒：**个人微信没有官方 bot/消息 API，合规接入使用企业微信/公众号**，个人微信需第三方 hook（有账号/合规风险）。
-- 两个适配器均有离线单测：`python scripts/im-bridge/test_im_bridge.py`（5 tests：飞书事件/卡片/action、WeCom XML/卡片、Mattermost 卡片/按钮/产物、TaskCard 路由）；真实租户联调需填凭据并把 `enabled` 改为 `true`。
+- 两个适配器均有离线单测：`python projects/im-bridge/code/test_im_bridge.py`（5 tests：飞书事件/卡片/action、WeCom XML/卡片、Mattermost 卡片/按钮/产物、TaskCard 路由）；真实租户联调需填凭据并把 `enabled` 改为 `true`。
 
 流程：
 
@@ -124,7 +124,7 @@ Mattermost 频道 @planner / @worker-* 或 1:1 DM
 
 ```powershell
 # 启动（脱离终端隐藏运行；日志在 .run/im-poc/bridge/bridge.out.log / bridge.err.log）
-Start-Process python -ArgumentList 'scripts/im-bridge/im_bridge.py','--config','.run/im-poc/bridge/config.json' `
+Start-Process python -ArgumentList 'projects/im-bridge/code/im_bridge.py','--config','.run/im-poc/bridge/config.json' `
   -WorkingDirectory (Get-Location) -WindowStyle Hidden -PassThru `
   -RedirectStandardOutput .run/im-poc/bridge/bridge.out.log -RedirectStandardError .run/im-poc/bridge/bridge.err.log
 # 停止
@@ -134,7 +134,7 @@ Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^python' -and $_.
 
 ## Mattermost 插件（Super Agent Tasks，嵌入式 UI）
 
-为满足「基于插件机制实现一套 UI 嵌入 Mattermost」这一要求，已新增独立 Mattermost 插件 `com.superagent.mattermost`（详见 `projects/mattermost-plugin/README.md`，含截图与部署步骤）。**插件内直接渲染任务面板，不再依赖旧 WebUI 地址；也不改 Mattermost 镜像/源码/数据库 schema。**
+为满足「基于插件机制实现一套 UI 嵌入 Mattermost」这一要求，已新增独立 Mattermost 插件 `com.superagent.mattermost`（详见 `projects/mattermost-plugin/docs/README.md`，含截图与部署步骤）。**插件内直接渲染任务面板，不再依赖旧 WebUI 地址；也不改 Mattermost 镜像/源码/数据库 schema。**
 
 ![Mattermost 插件任务面板](assets/mattermost-plugin.png)
 
@@ -150,7 +150,7 @@ Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^python' -and $_.
   - 对 Mattermost 会话鉴权（`Mattermost-User-ID`），代理请求到 Bridge Integration API（`X-SuperAgent-Token`）；
   - 路由：`GET /api/v1/roots`、`GET /api/v1/roots/{id}`、`POST /api/v1/actions`、`GET /api/v1/artifacts/{id}/download`、`GET /api/v1/health`；
   - 动作以实际 Mattermost 用户名提交 orchestrator `/api/actions`；产物下载经 Bridge → artifact-service 同源代理。
-- Bridge 新增 Integration API（`scripts/im-bridge/bridge_core.py`）：
+- Bridge 新增 Integration API（`projects/im-bridge/code/bridge_core.py`）：
   - `GET /api/integration/roots`：代理 orchestrator `/api/runtime`，附带会话 origin 映射（channel_id/channel_name/thread_root_id，用于「当前频道」过滤）；
   - `GET /api/integration/roots/{id}`：runtime root（含 live/trace/executing）+ `/history` + origin；
   - `POST /api/integration/actions`：校验动作后代理 `/api/actions`；
@@ -168,9 +168,9 @@ Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^python' -and $_.
 **构建/安装（Mattermost v12 要点）**
 
 ```powershell
-pwsh -File projects/mattermost-plugin/build.ps1
-python projects/mattermost-plugin/install_plugin.py --config .run/im-poc/bridge/config.json `
-  --bundle projects/mattermost-plugin/dist/com.superagent.mattermost-0.1.0.tar.gz
+pwsh -File projects/mattermost-plugin/code/build.ps1
+python projects/mattermost-plugin/code/install_plugin.py --config .run/im-poc/bridge/config.json `
+  --bundle projects/mattermost-plugin/code/dist/com.superagent.mattermost-0.1.0.tar.gz
 ```
 
 > Mattermost v12 启动时会从 filestore 同步插件并删除本地直接拷贝的安装（日志 `Removing local installation of managed plugin before sync`），所以必须走官方 Plugin API 上传（`install_plugin.py` 已封装：删旧→multipart 上传→enable）。Windows 上打包 tar.gz 需给 `server/dist/plugin-linux-amd64` 写 0755 权限（`pack_bundle.py` 已处理，否则 `fork/exec: permission denied`）。容器重启后插件会从 filestore 自动重装并激活（已实测）。
@@ -187,11 +187,11 @@ python projects/mattermost-plugin/install_plugin.py --config .run/im-poc/bridge/
 实测：
 - 已通过 lark-cli 向用户飞书私聊发送 CardKit 2.0 任务追踪卡片，并验证 `PATCH` 原地更新成功。
 - Bridge 当前 providers：`mattermost, zulip, feishu`；Feishu 事件消费者已连接（`lark-cli event status` 可见 `im.message.receive_v1` active）。
-- 离线单测：`python scripts/im-bridge/test_im_bridge.py`（12 tests OK）。
+- 离线单测：`python projects/im-bridge/code/test_im_bridge.py`（12 tests OK）。
 
 **飞书 H5 任务中心（已实现）**
 
-- 静态前端：`scripts/im-bridge/h5/{index.html,styles.css,app.js}`（零依赖 vanilla SPA），由 Bridge `:8090` 同源提供 `/h5/`；桌面/移动端响应式，适配飞书 WebView。
+- 静态前端：`projects/feishu-h5/code/web/{index.html,styles.css,app.js}`（零依赖 vanilla SPA），由 Bridge `:8090` 同源提供 `/h5/`；桌面/移动端响应式，适配飞书 WebView。
 - 能力：任务/交付物双 Tab；任务列表 + 状态/进度/实时活动；任务详情（DAG SVG 节点图可点击、节点指令/摘要/checks/产物/工具调用明细/实时事件/执行时间线、接受/驳回/重试）；交付物中心（类型筛选/搜索、交付摘要/checks、单文件下载、**下载全部 ZIP**、报告 Markdown 预览、代码文件树+文本预览、**动态交付物渲染器沙箱 iframe 预览**如思维导图）。
 - H5 API（`/api/h5/*`）：`tasks`、`tasks/{id}`、`actions`、`deliverables`、`deliverables/{id}`、`deliverables/{id}/bundle.zip`、`artifacts/{id}/download`、`renderers/{type}/{version}/bundle.html`；通过 `X-Panel-Token` / `?token=` 校验（`feishu.panel_token`），产物/渲染器同源代理，浏览器不直连内部服务。
 - 飞书卡片按钮：`build_outbound` 在 `origin.platform=="feishu"` 且配置了 `feishu.panel_h5_url` 时，给 Work/Delivery 卡追加「打开任务面板」`open_url` 按钮：`<panel_h5_url>?chat_id=<chat_id>&token=<panel_token>`，**不会指向 Mattermost/旧 WebUI**；H5 读取 `chat_id` 默认显示当前会话任务，并可切换「全部」。

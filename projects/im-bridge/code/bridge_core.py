@@ -680,7 +680,14 @@ class BridgeCore:
         return html
 
     def h5_static_file(self, rel):
-        base = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "h5"))
+        cfg_h5 = str(self.cfg.get("h5_dir") or "").strip()
+        if cfg_h5:
+            base = os.path.abspath(cfg_h5)
+        else:
+            # projects/im-bridge/code -> projects/feishu-h5/code/web
+            base = os.path.abspath(
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "feishu-h5", "code", "web")
+            )
         rel = (rel or "index.html").replace("\\", "/").lstrip("/")
         if not rel:
             rel = "index.html"

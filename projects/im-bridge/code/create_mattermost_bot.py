@@ -5,7 +5,7 @@ This uses only the official Mattermost REST API and the Bridge config file; it
 does not touch the Mattermost container/image or Super Agent services.
 
 Example:
-    python scripts/im-bridge/create_mattermost_bot.py \
+    python projects/im-bridge/code/create_mattermost_bot.py \
         --config .run/im-poc/bridge/config.json \
         --key worker-docs --username docs-writer \
         --display-name "Docs Worker 文档工程师" \

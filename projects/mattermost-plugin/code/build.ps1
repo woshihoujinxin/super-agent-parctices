@@ -1,5 +1,5 @@
 # Build the Super Agent Mattermost plugin bundle (server: linux-amd64; webapp: no-build plain JS).
-# Usage: pwsh -File projects/mattermost-plugin/build.ps1 [-Deploy]
+# Usage: pwsh -File projects/mattermost-plugin/code/build.ps1 [-Deploy]
 param(
   [switch]$Deploy,
   [string]$PluginsDir = ""
@@ -7,7 +7,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
-$root = Resolve-Path (Join-Path $here "..\..")
+$root = Resolve-Path (Join-Path $here "..\..\..")
 $serverDir = Join-Path $here "server"
 $webappSrc = Join-Path $here "webapp\src\index.js"
 $webappDist = Join-Path $here "webapp\dist"

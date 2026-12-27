@@ -16,6 +16,9 @@
 | 基础 | [artifact-service](artifact-service/docs/README.md) | 服务 `:8084` | 产物 SHA-256 存储/下载、公开 URL |
 | 前端 | [web-client](web-client/docs/README.md) | 库（嵌入 im-service） | 对话 UI、工作台、交互式 DAG、运行实况 |
 | 入口 | [super-agent](super-agent/docs/README.md) | 库 | 愿景常量/入口占位 |
+| 集成 | [im-bridge](im-bridge/docs/README.md) | Python Bridge `:8090` | Provider 抽象 IM Bridge（Mattermost / Zulip / 飞书 / 企业微信）、任务同步卡片、交付物与 Integration API |
+| 集成 | [mattermost-plugin](mattermost-plugin/docs/README.md) | Mattermost 官方插件 | 聊天内嵌 RHS 任务面板、DAG/工具明细/交付物中心、沙箱动态渲染器 |
+| 前端 | [feishu-h5](feishu-h5/docs/README.md) | H5（Bridge 提供 `/h5/`） | 飞书任务中心：任务/DAG/工具明细/交付物/ZIP/动态 renderer 预览 |
 
 ## 启动的 6 个进程
 
