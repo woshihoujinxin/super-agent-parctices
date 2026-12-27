@@ -7,7 +7,7 @@
 | 层 | 内容 | 权威存储 | 谁使用 |
 |---|---|---|---|
 | **SharedContext（共享上下文板）** | `ContextEntry` 列表：用户请求、Planner 决策/计划、Worker 结果/失败、人工驳回/验收/取消/重试、系统自动验收 | orchestrator：`contexts.json`（按会话，最近 40 条）+ `RootWork.shared_context`（root 快照）+ `context_journal.jsonl` WAL | Planner 每轮、Worker 每次、Web/API 查看、重启恢复 |
-| **原生会话（Native Session）** | 各 ACP agent 自己保存的对话文件 | opencode `storage` / codex `sessions` / dsh `sessions` / mock JSON | `agent-context` 读取、规范化、跨格式导入/注入 prompt |
+| **原生会话（Native Session）** | 各 ACP 适配器进程自己保存的对话文件 | opencode `storage` / codex `sessions` / dsh `sessions` / mock JSON | `agent-context` 读取、规范化、跨格式导入/注入 prompt |
 
 **不是同一件事**：每个 Planner/Worker job 仍是独立 ACP 会话；跨 job 共享靠上下文板与工作区 `AGENT_CONTEXT.md`，不靠共享 ACP 会话。
 
@@ -145,7 +145,7 @@ sequenceDiagram
     participant AD as ContextAdapter(agent)
     participant FS as 原生存储
     participant WS as 工作区/planner workspace
-    participant AG as ACP agent
+    participant AG as ACP 适配器进程
 
     O->>G: PlannerRequest / ExecuteRequest（含 shared_context 快照）
     G->>CB: read_latest_for_workspace(agent, workspace)

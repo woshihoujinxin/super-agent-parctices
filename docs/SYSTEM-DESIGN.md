@@ -103,6 +103,7 @@
 | POST | `/api/actions` | `AgentAction{root_work_item_id, action: accept\|reject\|cancel\|retry, user_id, user_name, text?}` → `ActionResult{ok, message}` |
 | GET | `/api/roots`、`/api/roots/{id}` | root 列表/详情（含节点、bundle、`shared_context`、时间字段） |
 | GET | `/api/roots/{id}/tickets` | 代理 workitem-service 工单图（`WorkItemGraph`） |
+| GET | `/api/roots/{id}/history` | 任务运行回放数据：`{root_id, events[], runs[], runs_error}`；`events` 为该 root 的审计事件（按时间顺序，最多 600 条），`runs` 为 gateway `/api/runs` 中 `request_ref==id` 的 worker/planner 运行记录；im-service 同路由透传，Web「运行回放」消费 |
 | GET | `/api/agents` | `spi=agent/v1`、`driver=acp`、`default_agent`、`fallbacks`、`agents[]`（descriptor+health）、`definitions[]`（planner/worker AgentDefinition） |
 | GET | `/api/contexts/{conversation_id}` | `{conversation_id, entries: ContextEntry[]}` |
 | GET | `/api/runtime` | 运行实况聚合：`{at, spi, driver, default_agent, fallbacks, agents, definitions, persona_sources, roots[], live_runs[], gateway_live, gateway_error, events[]}`；root 附带 `total_nodes/done_nodes/running_nodes/pending_nodes/failed_nodes/elapsed_ms`，节点附带 `elapsed_ms/live/executing` 等实况字段 |
@@ -112,7 +113,7 @@
 
 端点完整说明见 [ACP-RUNTIME.md](ACP-RUNTIME.md) §2：
 
-- gateway：`POST /api/planner/decide`、`POST /api/worker/execute`、`GET /api/agents`、`GET /api/runs[/{id}]`、`GET /api/live`、`GET /api/deployments[/{root_id}]`、`POST /api/deployments/{root_id}/stop`、`GET /health`。
+- gateway：`POST /api/planner/decide`、`POST /api/worker/execute`、`GET /api/agents`、`GET /api/runs[/{id}]`（启动时从 `gateway-runs.jsonl` 恢复最近 100 条历史，记录含 `node_key/node_title/attempt`）、`GET /api/live`（启动时从 `gateway-runs.jsonl` 恢复最近 60 条历史运行，流式细节不可恢复但保留 agent/model/session/耗时/工具数/节点归属）、`GET /api/deployments[/{root_id}]`、`POST /api/deployments/{root_id}/stop`、`GET /health`。
 - bridge：`POST /api/acp/runs`、`GET /api/acp/runs[/{id}]`、`GET /api/acp/live[/{id}]`、`POST /api/acp/runs/{id}/cancel`、`GET /api/agents`、`GET /health`。
 
 ### 3.4 workitem-service（`:8087`）与 artifact-service（`:8084`）
@@ -164,7 +165,7 @@ pwsh scripts/stop-all.ps1 [-Quiet]
 pwsh scripts/start-all.ps1 -Fresh -RestoreBackup latest
 ```
 
-- `-Fresh`：备份后清理数据与 workspace；`-NoBuild`：跳过 `cargo build`；`-Deterministic`：mock ACP agent（不调用模型，仍走真实 Agent/ACP 链路，见下）。
+- `-Fresh`：备份后清理数据与 workspace；`-NoBuild`：跳过 `cargo build`；`-Deterministic`：mock ACP 适配器进程（不调用模型，仍走真实 Agent/ACP 链路，见下）。
 - 启动自动探测局域网 IP（优先 `192.168.*`，可用 `SUPER_AGENT_LAN_IP` 覆盖）；`im-service` 与 `artifact-service` 默认绑定 `0.0.0.0:8081/8084`，其他内部服务保持 `127.0.0.1`；启动日志打印本机与 LAN Web 地址、产物公开地址。
 
 ### 5.2 环境变量
@@ -176,7 +177,7 @@ pwsh scripts/start-all.ps1 -Fresh -RestoreBackup latest
 | orchestrator | `ACP_PLANNER_MODEL` / `ACP_WORKER_MODEL` | 未设 | AgentDefinition 模型覆盖 |
 | orchestrator | `PLANNER_INSTRUCTIONS` / `WORKER_INSTRUCTIONS` | 未设 | 覆盖默认 Persona 的全局 instructions |
 | orchestrator | `AGENT_DEFAULT` / `AGENT_FALLBACKS` | 派生 `acp:<WORKER_AGENT>` / 未设 | 默认 Agent 执行绑定 / 有序回退链（`off/none/-` 关闭） |
-| orchestrator | `ACP_AGENTS_CONFIG` | 未设 | 追加/特化 ACP Agent 绑定 JSON（示例 `scripts/examples/orchestrator-agents.json`） |
+| orchestrator | `ACP_AGENTS_CONFIG` | 未设 | 追加/特化 ACP 适配器进程绑定 JSON（示例 `scripts/examples/orchestrator-agents.json`） |
 | orchestrator | `ORCH_MAX_ATTEMPTS` / `ORCH_RETRY_DELAY_MS` / `ORCH_SWEEP_MS` | `3` / `400` / `1000` | 节点自动重试次数、退避、waker 扫描 |
 | orchestrator | `ORCH_DATA_DIR` / `IM_URL` / `ARTIFACT_URL` / `WORKITEM_URL` | `projects/agent-orchestrator/artifacts/data` / `:8081` / `:8084` / `:8087` | 数据目录与依赖服务 |
 | gateway | `ACP_BRIDGE_URL` / `GATEWAY_BIND` | `http://127.0.0.1:8086` / `127.0.0.1:8085` | bridge 地址与监听 |
@@ -191,7 +192,7 @@ pwsh scripts/start-all.ps1 -Fresh -RestoreBackup latest
 | bridge | `BRIDGE_AGENTS_CONFIG` | 未设（内置 opencode） | 追加 ACP 适配器 JSON（`scripts/examples/agents.json` / `mock-agents.json`） |
 | bridge | `BRIDGE_DEFAULT_TIMEOUT_MS` / `BRIDGE_MAX_TIMEOUT_MS` | `3600000` / `86400000` | ACP run 默认超时 / 上限（1s–24h） |
 | bridge | `ACP_OPENCODE_COMMAND` / `ACP_OPENCODE_ARGS` | 自动解析 / `acp` | opencode 启动覆盖 |
-| bridge | `MOCK_AGENT_DELAY_MS` | `0` | mock ACP agent 执行前延迟 |
+| bridge | `MOCK_AGENT_DELAY_MS` | `0` | mock ACP 适配器进程执行前延迟 |
 | context | `OPENCODE_STORAGE_DIR` / `CODEX_SESSIONS_DIR` / `DSH_SESSIONS_DIR` / `MOCK_CONTEXT_DIR` | 各 agent 默认 / 临时目录 | 原生会话根覆盖 |
 | im | `IM_BIND` / `IM_DATA_DIR` / `ORCHESTRATOR_URL` / `IM_TRIGGER_TIMEOUT_MS` | start-all 设 `0.0.0.0:8081` / `projects/im-service/artifacts/data` / `http://127.0.0.1:8082`；触发超时代码默认 `120000`（start-all 设 `180000`） | 监听、数据、编排器地址、触发超时 |
 | artifact | `ARTIFACT_BIND` / `ARTIFACT_DATA_DIR` / `ARTIFACT_PUBLIC_URL` | start-all 设 `0.0.0.0:8084` / `projects/artifact-service/artifacts/data` / `http://<LAN-IP>:8084` | 监听、数据、公开下载地址 |
@@ -233,15 +234,15 @@ pwsh scripts/start-all.ps1 -RestoreBackup latest
 
 ### 7.1 单元/集成与静态检查
 
-- `cargo test --workspace`：**70 passed / 0 failed**。
-  - `agent-orchestrator` 15（含 `/api/runtime` 聚合、任务记录重建、context journal replay、DAG/ready、planner job）
-  - `acp-gateway` 20（含 `/api/live`、空闲超时/取消后 RESUME、上下文注入/产物/checks/deploy）
+- `cargo test --workspace`：**72 passed / 0 failed**。
+  - `agent-orchestrator` 16（含 `/api/runtime` 聚合、`/api/roots/{id}/history` 回放数据、任务记录重建、context journal replay、DAG/ready、planner job）
+  - `acp-gateway` 21（含 `/api/live`、启动从 `gateway-runs.jsonl` 恢复历史 live、空闲超时/取消后 RESUME、上下文注入/产物/checks/deploy）
   - `acp-bridge` 6（含 live/cancel、真实 stdio mock 会话/权限/工具、超时终止、PATH/.cmd）
   - `im-service` 6（含 WAL 重放、快照备份、卡片 history）
   - `agent-context` 5、`acp-agent` 3、`agent` 4、`workitem` 5、`artifact` 2、`contracts` 2、`web-client` 1、`super-agent` 1
 - `cargo clippy --workspace --all-targets`：**0 warnings**。
 
-### 7.2 确定性端到端（mock ACP agent，真实 gateway/bridge/ACP 链路）
+### 7.2 确定性端到端（mock ACP 适配器进程，真实 gateway/bridge/ACP 链路）
 
 | 命令 | 覆盖 | 结果 |
 |---|---|---|
@@ -280,10 +281,14 @@ commit `4156be4` 的 ACP-only 基线上，`verify-todolist.ps1 -NoBuild` 使用�
 
 ![运行实况](assets/ui-07-runtime.png)
 
+运行实况三视图：任务视图 / Agent 视角（按 `acp:<agent>` 聚合运行、节点与统计）/ 运行回放（按审计事件逐帧回放 DAG + gateway 运行历史）；DAG 支持缩放（工具栏/Ctrl+滚轮/适应/100%）与拖拽平移，节点详情随帧变化：
+
+![运行回放](assets/ui-08-replay.png)
+
 ## 8. 边界与后续工作
 
 1. **长任务续跑**：已实现 idle/budget/hard-cap 监督、bridge cancel、部分产物回收、`RESUME_<key>.md` 检查点与下一 attempt prompt 续跑；未实现 ACP `session/load` 会话级续跑、bridge 异步 202 run、失败自动拆子节点。
-2. **多 ACP agent 真实 E2E**：dsh / codex-acp / kode 已具备适配器注册与握手验证；真实任务需本机凭证/模型配置。
+2. **多 ACP 适配器进程 真实 E2E**：dsh / codex-acp / kode 已具备适配器注册与握手验证；真实任务需本机凭证/模型配置。
 3. **TodoList 全栈复跑**：脚本已更新，待以真实 opencode 全链路重跑取证。
 4. **原生会话**：`inject_session` 支持 opencode/codex/dsh/mock 跨格式导入与 `.zst/.zstd` 解码；自动链路只读不写入用户真实存储。
 5. **生产化**：当前是本地单机多进程；分布式需要远端 ACP transport、共享工作区存储、鉴权、数据库与可观测性后端。

@@ -8,10 +8,10 @@
 
 ## 1. 一句话与设计原则
 
-**人在 IM 提需求/验收；orchestrator 把任务作为 `AgentJob` 交给 `AgentRegistry`；`AcpAgent` 通过 ACP driver 调用真实 ACP agent；执行产生的共享上下文、产物与状态回写，驱动下一轮规划、返工与交付。**
+**人在 IM 提需求/验收；orchestrator 把任务作为 `AgentJob` 交给 `AgentRegistry`；`AcpAgent` 通过 ACP driver 调用真实 ACP 适配器进程；执行产生的共享上下文、产物与状态回写，驱动下一轮规划、返工与交付。**
 
 - 中心抽象是 **Agent**（不是 Worker）：Planner 和 Worker 都是 `AgentDefinition` 执行的 job role。
-- **Agent 实现只保留 ACP**（`AcpAgent`），不自研 LLM/tool-loop、本地 runtime 或 CLI driver；确定性测试用 `mock` ACP agent 走真实 ACP 链路。
+- **Agent 实现只保留 ACP**（`AcpAgent`），不自研 LLM/tool-loop、本地 runtime 或 CLI driver；确定性测试用 `mock` ACP 适配器进程走真实 ACP 链路。
 - **共享上下文**权威在 orchestrator（`contexts.json` + `RootWork.shared_context`）；gateway 只负责物化到工作区 `AGENT_CONTEXT.md` 并注入 prompt。
 - 所有外部产物（文件、checks、部署记录、工单、事件）必须可核对、可下载、可恢复；长任务可观测、可取消、可断点续跑。
 
@@ -25,15 +25,21 @@
 | **AgentOutcome** | `Planner(PlannerResponse)` 或 `Worker(ExecuteResponse)`，必须与 job role 匹配 | Registry 发现 role 不匹配按协议错误处理 |
 | **AgentCatalog** | orchestrator 启动时根据配置生成的 `planner:<agent>` + 每个注册 agent 的 `worker:<agent>` 定义集合 | 与 `AgentRegistry`（可执行实例池）不同：前者是“岗位表”，后者是“执行池” |
 | **AgentRegistry** | 持有 `Arc<dyn Agent>`；`execute(hint, job)` 解析 default/hint/fallback 链、记录 attempts、并发探活 | 不是独立网络服务 |
-| **AcpAgent** | `projects/acp-agent` 中 `impl Agent for AcpAgent`：Planner job → `/api/planner/decide`，Worker job → `/api/worker/execute`（HTTP） | 是 Agent 的一种实现；不包含 ACP 协议细节 |
+| **AcpAgent（Rust 类型）** | `projects/acp-agent` 中 `impl Agent for AcpAgent`：Planner job → `/api/planner/decide`，Worker job → `/api/worker/execute`（HTTP） | 是 Agent 的一种实现；不包含 ACP 协议细节 |
 | **ACP driver** | `acp-gateway`（:8085）+ `acp-bridge`（:8086）的合称：角色通道、prompt/产物/checks/部署、ACP 会话/权限/工具事件 | 不是后端抽象；可以替换成别的 `impl Agent` |
-| **ACP agent** | 实现 ACP 的本地进程：`opencode acp`（默认）、`dsh acp`、Codex ACP adapter、`kode-acp`、`mock-acp-agent.mjs` | 不是 worker runtime；由 bridge 启动 |
+| **ACP 适配器进程** | 由 bridge 启动的外部 ACP 工具进程：`opencode acp`（默认）、`dsh acp`、Codex ACP adapter、`kode-acp`、`mock-acp-agent.mjs`（按 job 角色称 planner / worker 适配器进程） | 不是本系统的 `Agent` 抽象，也不是 `AcpAgent` 类型；配置文件里的 `agent` 字段是它的适配器 id |
 | **SharedContext** | orchestrator 维护的上下文板：会话级 `contexts.json` + root 级 `RootWork.shared_context`；元素 `ContextEntry` | 不是 ACP 会话共享；不是 `AGENT_CONTEXT.md` 文件本身 |
 | **ContextAdapter / ContextBridge** | `projects/agent-context` 的上下文 SPI 与组合入口：读取原生会话（opencode/codex/dsh/mock）、格式转换、`inject_session`、渲染 `AGENT_CONTEXT.md` | 抽象层负责“读取/转换/注入”，不拥有权威上下文板 |
 | **RootWork / WorkNode** | 一次需求的执行记录与 DAG 节点（`status/attempt/result/started_at/finished_at/duration_ms` 等） | root≠工单；工单由 workitem-service 单独保存并同步 |
 | **WorkItem（工单）** | workitem-service 中的 root 工单 + 每个 DAG 节点对应的 task 工单；`parent`/`blocks` 关系描述层级与 DAG 边 | 工单同步失败不阻断主流程 |
 | **Artifact / Check** | 工作区新增/修改文件上传到 artifact-service 的元数据/内容；checks 为自检 + gateway 强制检查 | 产物必须来自工作区 diff；共享上下文文件不算产物 |
 | **RESUME checkpoint** | worker 失败/超时/取消时 gateway 写 `RESUME_<key>.md`（错误、部分产物、上次输出、session_id、续跑要求） | 不进入产物列表；下一次 attempt 读取并续写 |
+
+> **术语约定（严格区分）**：
+> - **`AcpAgent`** 只指 `projects/acp-agent` 里的 Rust 类型（`impl Agent`）。
+> - **`ACP 适配器进程`** 只指外部工具进程（opencode/dsh/codex-acp/kode-acp/mock）；按 job 角色可简称 planner / worker 适配器进程。
+> - 代码/配置字段里的 `agent`（如 `AgentDefinition.agent`、`BRIDGE_AGENTS_CONFIG` 条目、`x-acp-agent`）表示 ACP 适配器 id；不要把它和外部进程的中文称呼混用。
+> - `projects/acp-agent` 是 crate 目录名，`acp-bridge` 的适配器注册表管理 ACP 适配器命令；不存在用大小写变体表示不同概念的写法。
 
 ## 3. 静态分层、进程与组件数据流
 
@@ -65,7 +71,7 @@ flowchart TB
         BR["acp-bridge :8086<br/>ACP v1 客户端 · 适配器注册 · live/cancel"]
     end
 
-    subgraph L0["L0 ACP agent 进程"]
+    subgraph L0["L0 ACP 适配器进程"]
         OC["opencode acp（默认）"]
         OT["dsh acp / codex-acp / kode-acp / mock"]
     end
@@ -131,7 +137,7 @@ flowchart LR
         BAPI --> BSTORE
     end
 
-    subgraph P_AGENT["ACP agent 进程"]
+    subgraph P_AGENT["ACP 适配器进程"]
         ACP["opencode acp / dsh / codex-acp / mock"]
     end
 
@@ -212,7 +218,7 @@ flowchart LR
        ## 会话              ← conversation_id / requester
        ## 当前用户消息      ← req.text.trim()   ← gateway 真正读取用户消息的位置
        ## 决策规则 / 输出契约
-   - 经 acp-bridge 调用 ACP planner agent
+   - 经 acp-bridge 调用 planner 适配器进程
 ```
 
 **Worker 也不是直接从 IM 拿用户消息**：orchestrator 把 root 的 `request_text`、plan 下发的节点 `instruction` 和 root `shared_context` 放进 `ExecuteRequest`；gateway 读 `req.request_text` 作为 worker prompt 的 `## 原始用户需求（背景数据）`，读 `req.instruction` 作为 `## 本节点任务`，`req.shared_context` 用于 `AGENT_CONTEXT.md` 与 prompt 的共享上下文段。用户在后续轮次的新消息只有再次触发 Planner 后，才会通过 planner 的 plan/instruction 或共享上下文进入 Worker。
@@ -233,7 +239,7 @@ flowchart LR
     CTX -.-> NATIVE[("opencode/codex/dsh<br/>原生会话")]
     GW -->|"渲染 + 写 planner workspace"| BOARDMD["AGENT_CONTEXT.md<br/>prompt = history + shared_context<br/>+ native + instructions + 输出契约"]
     BOARDMD -->|"AcpRunRequest(role=planner)"| BR["acp-bridge"]
-    BR -->|"ACP v1 stdio / session/prompt"| PA["ACP planner agent"]
+    BR -->|"ACP v1 stdio / session/prompt"| PA["planner 适配器进程"]
     PA -->|"JSON decision + tool_calls"| BR
     BR -->|"AcpRunResponse{output, session_id}"| GW
     GW -->|"校验 JSON/DAG；非法则 retry prompt<br/>PlannerResponse{source=acp:<agent>}"| AA
@@ -266,7 +272,7 @@ sequenceDiagram
     participant G as acp-gateway
     participant C as agent-context
     participant BR as acp-bridge
-    participant P as ACP planner agent
+    participant P as planner 适配器进程
 
     U->>IM: 发消息（直接会话或群聊 @agent）
     IM->>O: POST /api/triggers（AgentTrigger + history）
@@ -318,7 +324,7 @@ flowchart LR
     GW -->|"read_latest_for_workspace（可选）<br/>写 AGENT_CONTEXT.md（snapshot 之前）"| CTX["agent-context"]
     CTX -.-> NATIVE[("agent 原生会话")]
     GW -->|"snapshot before → AcpRunRequest(role=worker)"| BR["acp-bridge"]
-    BR -->|"ACP v1 stdio"| WA["ACP worker agent"]
+    BR -->|"ACP v1 stdio"| WA["worker 适配器进程"]
     WA -->|"真实读写共享工作区<br/>workspaces/&lt;root_id&gt;/"| WS[("共享工作区 + AGENT_CONTEXT.md")]
     WA -->|"tool_call / output / stopReason"| BR
     BR -->|"AcpRunResponse"| GW
@@ -350,7 +356,7 @@ sequenceDiagram
     participant G as acp-gateway
     participant C as agent-context
     participant BR as acp-bridge
-    participant W as ACP worker agent
+    participant W as worker 适配器进程
     participant WS as 共享工作区/存储
     participant ART as artifact-service
     participant WI as workitem-service

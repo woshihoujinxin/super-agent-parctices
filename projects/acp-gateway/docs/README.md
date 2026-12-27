@@ -16,8 +16,8 @@ ACP driver 服务端（`:8085`）：执行 Planner/Worker 角色通道、注入�
 - 端点、请求头、ACP 会话过程、产物/checks/部署规则、长任务空闲超时/软预算/硬上限/cancel/`RESUME_<key>.md` 续跑：见 [docs/ACP-RUNTIME.md](../../../docs/ACP-RUNTIME.md)。
 - 上下文注入点：gateway 在每次 job 前用 `agent-context` 读可选原生会话，写工作区 `AGENT_CONTEXT.md`（worker 在 snapshot 之前），并注入 prompt；`AGENT_CONTEXT.md` 与 `RESUME_*.md` 永不计入产物。详见 [docs/CONTEXT-LAYER.md](../../../docs/CONTEXT-LAYER.md) §5。
 - 不是 Agent 抽象的一部分：Agent 选择/回退在 orchestrator `AgentRegistry`；gateway 只按请求中的 `agent/model` 或环境默认值执行。
-- 数据：`GATEWAY_DATA_DIR`（`gateway-runs.jsonl`、`deployments.json`）与 `GATEWAY_WORKSPACE_ROOT/workspaces/<root_id>/`。
+- 数据：`GATEWAY_DATA_DIR`（`gateway-runs.jsonl`、`deployments.json`）与 `GATEWAY_WORKSPACE_ROOT/workspaces/<root_id>/`；启动时从 `gateway-runs.jsonl` 恢复最近 60 条历史记录到 `/api/live`（无流式细节，保留 agent/model/session/耗时/工具数）。
 
 ## 测试
 
-`cargo test -p acp-gateway`（20）：planner/worker prompt 与上下文注入、输出解析/DAG 校验、产物收集/checks/trace、`AGENT_CONTEXT.md` 非产物、headers 路由、健康/错误、部署启停与失败、`/api/live` 与长任务取消/RESUME 检查点、运行审计。
+`cargo test -p acp-gateway`（21）：planner/worker prompt 与上下文注入、输出解析/DAG 校验、产物收集/checks/trace、`AGENT_CONTEXT.md` 非产物、headers 路由、健康/错误、部署启停与失败、`/api/live`（含启动历史恢复）与长任务取消/RESUME 检查点、运行审计。

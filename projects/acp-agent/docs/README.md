@@ -1,6 +1,6 @@
 # acp-agent（Agent 的 ACP 实现）
 
-`projects/acp-agent`（`acp-agent`）是 `Agent` 抽象的生产实现：`impl Agent for AcpAgent`。把 Planner/Worker job 发送到 ACP driver（`acp-gateway` → `acp-bridge` → 本地 ACP agent 进程）。
+`projects/acp-agent`（crate `acp-agent`）是 `Agent` 抽象的生产实现：`impl Agent for AcpAgent`。把 Planner/Worker job 发送到 ACP driver（`acp-gateway` → `acp-bridge` → 外部 ACP 适配器进程）。**术语约定**：`AcpAgent` 只是这里的 Rust 类型；外部进程统一称 **ACP 适配器进程**（按 job 角色称 planner / worker 适配器进程）。
 
 ## 映射
 

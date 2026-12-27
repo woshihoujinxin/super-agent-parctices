@@ -1,6 +1,6 @@
 # acp-bridge
 
-ACP v1 客户端桥 + 适配器注册表（`:8086`）：把本地 ACP agent 进程（opencode / dsh / codex-acp / kode-acp / mock）封装成稳定的 HTTP API，并提供实时状态与取消。
+ACP v1 客户端桥 + 适配器注册表（`:8086`）：把本地 ACP 适配器进程（opencode / dsh / codex-acp / kode-acp / mock）封装成稳定的 HTTP API，并提供实时状态与取消。
 
 ## 模块与职责
 
@@ -21,4 +21,4 @@ ACP v1 客户端桥 + 适配器注册表（`:8086`）：把本地 ACP agent 进�
 
 ## 已知边界
 
-一次 run 一个独立 ACP 会话（无 `session/load` 复用）；不声明/处理 `fs/*`、`terminal/*` 客户端请求（由 ACP agent 自带工具）；未做子进程沙箱。
+一次 run 一个独立 ACP 会话（无 `session/load` 复用）；不声明/处理 `fs/*`、`terminal/*` 客户端请求（由 ACP 适配器进程 自带工具）；未做子进程沙箱。

@@ -20,6 +20,7 @@
 | `POST /api/agent/actions` | 代理到 orchestrator `POST /api/actions`，透传状态码与响应体 |
 | `GET /api/roots/{id}/tickets` | 代理 orchestrator（再代理 workitem-service）的工单 + DAG 图，供 Web 工作台「工单组件」面板使用 |
 | `GET /api/runtime` | 代理 orchestrator `/api/runtime` 运行实况聚合，供 Web 同源轮询 |
+| `GET /api/roots/{id}/history` | 代理 orchestrator 的历史回放数据（审计事件 + gateway 运行记录），供 Web「运行回放」视图使用 |
 | `POST /internal/agent/events` | 接收 `AgentFeedback`：新建 Agent 消息或原地更新消息（`message_id` 存在时）并广播 |
 | `GET /ws` | WebSocket：`hello`（含 `instance_id`，前端据此发现服务端重启/重置并重新 bootstrap）、`message.created`、`message.updated`、`conversation.created` |
 

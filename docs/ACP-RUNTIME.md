@@ -9,7 +9,7 @@ ACP 是 `Agent` 抽象的一种实现后端；本文件只描述 ACP 后端自�
 | `projects/acp-agent`（库，orchestrator 内） | 把 `AgentJob` 转成 HTTP 调用 `/api/planner/decide` 或 `/api/worker/execute`；`x-acp-agent`/`x-acp-model`；错误分类 | ACP 协议、prompt、工作区、产物 |
 | `acp-gateway :8085` | 角色端点、prompt/输出契约、上下文物化与注入、工作区/产物/checks/trace、长任务监督、`deploy.json` 部署、运行/live 记录 | Agent 选择/回退（`AgentRegistry`）、DAG/验收、SharedContext 权威存储 |
 | `acp-bridge :8086` | ACP v1 客户端、适配器注册与启动、会话/权限/`session/update`、live 快照、取消进程 | 业务 JSON/角色语义、校验 plan/checks |
-| 外部 ACP agent 进程 | LLM/工具循环（opencode/dsh/codex-acp/kode-acp/mock） | 平台编排逻辑 |
+| 外部 ACP 适配器进程 | LLM/工具循环（opencode/dsh/codex-acp/kode-acp/mock） | 平台编排逻辑 |
 
 ## 2. 端点
 
@@ -46,7 +46,7 @@ sequenceDiagram
     autonumber
     participant GW as acp-gateway
     participant BR as acp-bridge
-    participant P as ACP agent 子进程
+    participant P as ACP 适配器子进程
 
     GW->>BR: POST /api/acp/runs
     BR->>BR: resolve adapter command（PATH/PATHEXT/.cmd 规范化）<br/>登记 LiveRun
@@ -137,12 +137,12 @@ Node 运行后若工作区根 `deploy.json` 新增/修改，gateway 自动执行
 
 - **bridge 适配器注册**：内置 `opencode`；`BRIDGE_AGENTS_CONFIG` 指向 JSON `{agents:[{id,name,command,args?,env?,description?}]}`（或裸数组）。示例：`scripts/examples/agents.json`、`scripts/examples/mock-agents.json`。
 - **启动解析**：裸命令名在 `PATH` 中按 `PATHEXT`（Windows）查找；Windows 下 `.cmd`/`.bat` 自动包成 `cmd.exe /C <shim> ...`；opencode 优先 `ACP_OPENCODE_COMMAND`/`ACP_OPENCODE_ARGS`，否则解析 `opencode acp`（Windows 优先 `node_modules/@opencode/cli/bin/opencode.exe`）。
-- **orchestrator 侧 Agent 绑定**：`PLANNER_AGENT`/`WORKER_AGENT`、`ACP_PLANNER_MODEL`/`ACP_WORKER_MODEL`、`PLANNER_INSTRUCTIONS`/`WORKER_INSTRUCTIONS`，可用 `ACP_AGENTS_CONFIG` 追加/特化 ACP agent 定义（示例 `scripts/examples/orchestrator-agents.json`）。
+- **orchestrator 侧 Agent 绑定**：`PLANNER_AGENT`/`WORKER_AGENT`、`ACP_PLANNER_MODEL`/`ACP_WORKER_MODEL`、`PLANNER_INSTRUCTIONS`/`WORKER_INSTRUCTIONS`，可用 `ACP_AGENTS_CONFIG` 追加/特化 ACP 适配器绑定定义（示例 `scripts/examples/orchestrator-agents.json`）。
 - `/api/agents`（bridge）显示每个适配器的 `available`；未就绪的适配器不影响其他 Agent，调用时返回错误并交 `AgentRegistry` 处理。
 
 ## 8. 错误映射与验证
 
 - **`AcpAgent` 错误分类**：HTTP 4xx → `Rejected`；5xx/连接失败 → `Unavailable`；请求超时 → `Timeout`；其他传输错误 → `Transport`；非法响应 JSON/ROLE 不匹配 → `Protocol`；未注册 hint/未配置 → `UnknownAgent`/`NotConfigured`。只有 `Err` 触发 AgentRegistry 回退。
-- **单测**：`acp-gateway`（21 tests：prompt 注入、产物/checks/trace、headers、部署、live/runtime 聚合、启动从历史 `gateway-runs.jsonl` 恢复 live、持久化/恢复等）、`acp-bridge`（6 tests：真实 stdio mock 握手/权限/tool_call、超时终止、HTTP API 记录、PATH/.cmd 规范化、live/cancel）、`acp-agent`（3 tests）。
+- **单测**（当前工作树共 72 passed / clippy 0 warnings）：`acp-gateway`（21 tests：prompt 注入、产物/checks/trace、headers、部署、live/runtime 聚合、启动从历史 `gateway-runs.jsonl` 恢复 live/runs（含 node_key/attempt）、持久化/恢复等）、`acp-bridge`（6 tests：真实 stdio mock 握手/权限/tool_call、超时终止、HTTP API 记录、PATH/.cmd 规范化、live/cancel）、`acp-agent`（3 tests）、`agent-orchestrator`（16 tests：含 `/api/runtime` 与 `/api/roots/{id}/history` 回放数据）。
 - **真实 opencode 基线（2026-12-26）**：`verify-opencode.ps1 -NoBuild` → **62 checks PASS**（root `wi_be42495c7cbe`：planner 10.9s、root 43.4s、2 节点、7 次真实工具调用、7 项 checks、2 产物、3 次 ACP 会话、无 `agent.fallback`、共享上下文与 `AGENT_CONTEXT.md` 通过）。
-- **多 ACP agent**：dsh / codex-acp / kode-acp 已具备适配器注册与握手能力验证；真实任务需要本机凭证/模型配置，未做完整真实 E2E。
+- **多 ACP 适配器进程**：dsh / codex-acp / kode-acp 已具备适配器注册与握手能力验证；真实任务需要本机凭证/模型配置，未做完整真实 E2E。

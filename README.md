@@ -22,8 +22,8 @@ Super Agent IM 的可运行工程实践：人在 IM 里提需求、看交付、�
 人在 IM 提需求/验收
    ↓
 orchestrator 记录共享上下文，把任务作为 AgentJob 交给 AgentRegistry
-   ├─ AgentJob::Planner → AcpAgent → acp-gateway → acp-bridge → ACP planner agent → 决策/DAG
-   └─ AgentJob::Worker  → AcpAgent → acp-gateway → acp-bridge → ACP worker agent（共享工作区）→ 产物/checks/trace
+   ├─ AgentJob::Planner → AcpAgent → acp-gateway → acp-bridge → ACP 适配器进程（planner）→ 决策/DAG
+   └─ AgentJob::Worker  → AcpAgent → acp-gateway → acp-bridge → ACP 适配器进程（worker，共享工作区）→ 产物/checks/trace
    ↓
 共享上下文回写 → 工单/产物/交付卡片 → 人工验收（auto / rule / human）
 ```
@@ -31,7 +31,7 @@ orchestrator 记录共享上下文，把任务作为 AgentJob 交给 AgentRegist
 几个容易混淆的概念先定清（完整定义见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)）：
 
 - **Agent 是中心抽象，不是 Worker**；Planner 和 Worker 只是 `AgentJob` 的 role。
-- **ACP 是 Agent 的一种实现**（`projects/acp-agent`），不是抽象层；`acp-gateway`/`acp-bridge` 是 ACP driver。
+- **ACP 是 Agent 的一种实现**（`projects/acp-agent` 的 Rust 类型 `AcpAgent`），不是抽象层；`acp-gateway`/`acp-bridge` 是 ACP driver；外部工具进程统一称 **ACP 适配器进程**，不再用大小写变体称呼两种东西。
 - **共享上下文**的权威存储在 orchestrator；`agent-context` 负责原生会话读取/格式转换/注入与 `AGENT_CONTEXT.md` 渲染。
 
 ## 快速开始
@@ -54,7 +54,7 @@ pwsh scripts/stop-all.ps1
 pwsh scripts/start-all.ps1 -RestoreBackup latest
 ```
 
-确定性回归（不调用模型，仍走真实 `AgentRegistry → AcpAgent → acp-gateway → acp-bridge → ACP stdio`，只把 ACP agent 进程换成 `scripts/mock-acp-agent.mjs`）：
+确定性回归（不调用模型，仍走真实 `AgentRegistry → AcpAgent → acp-gateway → acp-bridge → ACP stdio`，只把 ACP 适配器进程换成 `scripts/mock-acp-agent.mjs`）：
 
 ```powershell
 pwsh scripts/start-all.ps1 -Fresh -Deterministic -StepDelayMs 60
@@ -71,7 +71,7 @@ pwsh scripts/verify-opencode.ps1 -NoBuild      # 真实 opencode planner + worke
 pwsh scripts/verify-todolist.ps1 -NoBuild      # 群聊 TodoList 全栈（约 21 分钟，自动部署 + SQLite）
 ```
 
-### 切换/追加 ACP agent
+### 切换/追加 ACP 适配器进程
 
 ```powershell
 $env:BRIDGE_AGENTS_CONFIG = "scripts/examples/agents.json"                 # bridge 侧适配器命令
@@ -106,23 +106,23 @@ pwsh scripts/start-all.ps1 -Fresh
 
 | 检查 | 最近结果 |
 |---|---|
-| `cargo test --workspace` | **70 passed / 0 failed** |
+| `cargo test --workspace` | **72 passed / 0 failed** |
 | `cargo clippy --workspace --all-targets` | **0 warnings** |
 | `scripts/verify-opencode.ps1 -NoBuild`（真实 opencode 基线） | **62 checks PASS**（root `wi_be42495c7cbe`：planner 10.9s、root 43.4s、2 节点、7 工具调用、7 checks、2 产物；共享上下文与 `AGENT_CONTEXT.md` 通过） |
 | `scripts/e2e-smoke.ps1`（确定性 mock ACP） | **76 checks PASS** |
 | `scripts/verify-interactions.ps1 -NoBuild` | **56 checks PASS** |
-| `node scripts/ui-check.mjs` | **PASS**（截图在 `docs/assets/`，含运行实况 `ui-07-runtime.png`） |
+| `node scripts/ui-check.mjs` + 运行实况专项检查 | **PASS**（截图在 `docs/assets/`，含运行实况 `ui-07-runtime.png`、运行回放 `ui-08-replay.png`）；覆盖任务视图 / Agent 视角 / 运行回放三视图、DAG 缩放/拖拽、节点详情 |
 | `node scripts/ws-check.mjs` | **PASS** |
 | TodoList 全栈基线（`4156be4` 上的真实 opencode 记录；本轮新功能未重跑） | **69 checks PASS**（详见 [docs/SYSTEM-DESIGN.md](docs/SYSTEM-DESIGN.md) §7） |
 
-> 说明：70 个单测/静态检查是当前工作树最新结果（覆盖 WAL/重放、持久化恢复、运行实况/长任务超时取消续跑、`/api/runtime` 聚合等新功能）；端到端数字来自 2026-12-26 的基线运行，用于验证主链路；完整日志在 `.run/`（不入库）。
+> 说明：72 个单测/静态检查是当前工作树最新结果（覆盖 WAL/重放、持久化恢复、运行实况三视图/重启历史恢复/运行回放、DAG 缩放/拖拽、长任务超时取消续跑、`/api/runtime` 与 `/api/roots/{id}/history` 聚合等）；端到端数字来自 2026-12-26 的基线运行，另有新一轮运行实况专项 UI 检查与真实 opencode 实测；完整日志在 `.run/`（不入库）。
 
 ## 仓库结构
 
 ```text
 projects/      子项目（抽象层 / 实现层 / 服务 / Web 客户端）
 docs/          架构与上下文（ARCHITECTURE / CONTEXT-LAYER / ACP-RUNTIME / SYSTEM-DESIGN）+ 截图
-scripts/       启动/停止、E2E、验证脚本、mock ACP agent、示例配置
+scripts/       启动/停止、E2E、验证脚本、mock ACP 适配器进程、示例配置
 references/    历史参考材料（不参与运行）
 templates/     新子项目模板
 ```
