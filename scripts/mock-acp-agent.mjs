@@ -382,7 +382,11 @@ rl.on("line", (line) => {
     case "initialize":
       sendResult(msg.id, {
         protocolVersion: 1,
-        agentCapabilities: { loadSession: false, promptCapabilities: {} },
+        agentCapabilities: {
+          loadSession: true,
+          promptCapabilities: {},
+          sessionCapabilities: { list: {}, resume: {} },
+        },
         authMethods: [],
         agentInfo: { name: "Mock ACP Agent", version: "1.0.0" },
       });
@@ -392,6 +396,24 @@ rl.on("line", (line) => {
       const sessionId = `ses_mock_${sessionSeq}`;
       sessions.set(sessionId, { cwd: msg.params?.cwd || process.cwd() });
       sendResult(msg.id, { sessionId, configOptions: [] });
+      break;
+    }
+    case "session/list": {
+      const cwd = msg.params?.cwd || process.cwd();
+      sendResult(msg.id, {
+        sessions: Array.from(sessions.entries())
+          .filter(([, s]) => (s.cwd || cwd) === cwd)
+          .map(([sessionId, s]) => ({ sessionId, cwd: s.cwd || cwd, title: "Mock session" })),
+      });
+      break;
+    }
+    case "session/resume":
+    case "session/load": {
+      // The deterministic mock keeps no durable conversation state; accepting
+      // the id is enough for retries/rework to continue under the same session.
+      const sessionId = msg.params?.sessionId || `ses_mock_${sessionSeq || 1}`;
+      if (!sessions.has(sessionId)) sessions.set(sessionId, { cwd: msg.params?.cwd || process.cwd() });
+      sendResult(msg.id, { configOptions: [] });
       break;
     }
     case "session/set_config_option":
