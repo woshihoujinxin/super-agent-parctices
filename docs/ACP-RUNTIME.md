@@ -32,7 +32,7 @@ ACP 是 `Agent` 抽象的一种实现后端；本文件只描述 ACP 后端自�
 |---|---|---|
 | GET | `/health` | 服务状态、适配器数量、最近运行数 |
 | GET | `/api/agents` | 适配器：`id/name/description/command/args/available/is_default`（不泄露 env） |
-| POST | `/api/acp/runs` | 执行一次 ACP 会话：`AcpRunRequest{agent?, role, cwd, prompt, model?, timeout_ms?, auto_approve_permissions?}` → `AcpRunResponse{run_id, agent, role, acp_session_id, agent_name, agent_version, stop_reason, output, thought_chars, tool_calls[], permission_grants, permission_denials, context_tokens, context_window, model_requested, duration_ms}` |
+| POST | `/api/acp/runs` | 执行一次 ACP 会话：`AcpRunRequest{agent?, role, cwd, prompt, model?, timeout_ms?, auto_approve_permissions?, run_id?}` → `AcpRunResponse{run_id, agent, role, acp_session_id, agent_name, agent_version, stop_reason, output, thought_chars, tool_calls[], permission_grants, permission_denials, context_tokens, context_window, model_requested, duration_ms}`；`run_id` 可选由调用方指定，便于 gateway 轮询 `/api/acp/live/{id}` |
 | GET | `/api/acp/runs`、`/api/acp/runs/{id}` | 最近 100 次运行记录（内存）+ `runs.jsonl` |
 | GET | `/api/acp/live`、`/api/acp/live/{id}` | 正在运行的 ACP 会话实时快照（streamed 文本、thought、当前工具、活动、updated_at、tool_calls 状态） |
 | POST | `/api/acp/runs/{id}/cancel` | 取消进行中的 ACP run 并终止对应子进程 |

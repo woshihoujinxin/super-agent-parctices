@@ -219,7 +219,7 @@ sequenceDiagram
     O->>B: 读取会话上下文快照 shared_context
     O->>R: execute(hint=planner.runtime, AgentJob::Planner(PlannerRequest))
     R->>A: Agent.execute(job)
-    A->>G: POST /api/planner/decide（PlannerRequest; x-acp-agent/model）
+    A->>G: POST /api/planner/decide（PlannerRequest, headers x-acp-agent/x-acp-model）
     G->>C: read_latest_for_workspace(agent, planner workspace)（可选）
     C-->>G: Option<CanonicalTranscript>
     G->>G: 写 planner/<conversation>/AGENT_CONTEXT.md

@@ -86,7 +86,9 @@
 |---|---|---|
 | GET | `/`、`/app.js`、`/styles.css` | Web 客户端静态资源 |
 | GET | `/health`、`/api/bootstrap` | 健康/初始化数据（用户、会话、`instance_id`） |
-| GET | `/api/users`、`GET/POST /api/conversations`（含消息列表/发送） | 会话/消息 API（消息支持 `sender_id`/`content` 等，Agent 触发规则见 im-service 内部） |
+| GET | `/api/users` | 用户列表 |
+| POST | `/api/conversations` | 创建单聊/群聊（单聊按成员去重，自动补 `u_me`） |
+| GET / POST | `/api/conversations/{id}/messages` | 读取消息 / 发送消息（触发 Agent 规则：与 Agent 单聊每条触发；含 Agent 群聊需 @提及） |
 | POST | `/api/agent/actions` | 代理到 orchestrator `/api/actions`（accept/reject/cancel/retry） |
 | GET | `/api/roots/{id}/tickets` | 代理 workitem 工单图 |
 | GET | `/api/runtime` | 代理 orchestrator `/api/runtime`（Web 同源轮询运行实况） |
@@ -115,7 +117,7 @@
 
 ### 3.4 workitem-service（`:8087`）与 artifact-service（`:8084`）
 
-- workitem：`POST /api/workitems`、`POST /api/relations`、`POST /api/executions`、`POST /api/roots/{root_id}/state`、`GET /api/roots/{root_id}/graph`、`GET /api/tickets`、`GET /api/events`、`GET /health`（orchestrator 经 `workitems.rs` 同步；同步失败记录 `workitem.sync_failed` 不阻断任务）。
+- workitem：`POST /api/workitems/plan`（物化 root/task 工单 + parent/blocks 关系，幂等）、`GET /api/workitems`、`GET /api/workitems/{id}`、`POST /api/workitems/{id}/execution`（状态/attempt/结果/产物/checks/reset）、`GET /api/roots/{root_id}/graph`、`POST /api/roots/{root_id}/state`、`GET /api/events`、`GET /health`（orchestrator 经 `workitems.rs` 同步；同步失败记录 `workitem.sync_failed` 不阻断任务）。
 - artifact：`POST /api/artifacts`（`ArtifactUpload{root_id?, name, media_type, content}`）、`GET /api/artifacts`、`GET /api/artifacts/{id}`、`GET /api/artifacts/{id}/download`、`GET /health`；启动时根据 `ARTIFACT_PUBLIC_URL` 重写公开 URL。
 
 ## 4. 持久化、WAL 与恢复
