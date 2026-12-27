@@ -1,31 +1,28 @@
-# contracts
+# contracts（共享契约）
 
-跨服务共享的序列化 DTO（`projects/contracts/code/src/lib.rs`），仅描述线协议，不含业务逻辑。
+`projects/contracts`（`super-agent-contracts`）只包含跨服务 JSON DTO 与常量，无业务逻辑。
 
-## 契约分组
+## 分组
 
 | 分组 | 类型 / 常量 |
 |---|---|
-| IM 领域 | `User`、`Conversation`、`ChatMessage`、`Card::{Work, Delivery, Confirm}`、`WorkCard`、`DeliveryCard`、`ConfirmCard`、`NodeCard`、`AcceptanceInfo`、`HistoryTurn`、`AgentTrigger`、`TriggerResponse`、`AgentAction`、`ActionResult`、`AgentFeedback`、`FeedbackAck` |
-| Planner / Worker job | `PlannerRequest`、`PlannerResponse`、`PlannedNodeSpec`、`ExecuteRequest`、`ExecuteResponse`、`DependencyResult`、`RuntimeArtifact`、`Usage`、`CheckResult`、`ToolTraceStep` |
-| Agent 定义 | `AgentRole::{Planner, Worker}`、`AgentDefinition { id, name, role, runtime, agent, model?, description, instructions, shared_context }` |
-| 上下文 | `ContextEntry { at, author, kind, node_key?, text }`；`PlannerRequest.shared_context`、`ExecuteRequest.shared_context` |
-| 工单 | `WorkItem`、`WorkItemRelation`、`WorkItemGraph`（工单由 workitem-service 维护） |
-| 产物 | `ArtifactMeta`、`ArtifactUpload` |
-| 常量 / 工具 | `AGENT_SPI = "agent/v1"`、`ME_USER_ID`、`AGENT_USER_ID`、`new_id(prefix)`、`now_iso()` |
+| 常量 | `AGENT_SPI = "agent/v1"`、`ME_USER_ID`、`AGENT_USER_ID`、`new_id(prefix)`、`now_iso()` |
+| IM/卡片 | `User`、`Conversation`、`ChatMessage`、`HistoryTurn`、`AgentTrigger`、`TriggerResponse`、`AgentAction`、`ActionResult`、`AgentFeedback`、`Card::{Work, Delivery, Confirm}`、`WorkCard`、`NodeCard`、`DeliveryCard`、`ConfirmCard`、`AcceptanceInfo`、`ToolTraceStep` |
+| Agent/job | `AgentRole::{Planner, Worker}`、`AgentDefinition`、`PlannerRequest/Response`、`PlannedNodeSpec`、`ExecuteRequest/Response`、`DependencyResult`、`RuntimeArtifact`、`CheckResult`、`Usage` |
+| 上下文 | `ContextEntry`；`PlannerRequest.shared_context`、`ExecuteRequest.shared_context` |
+| 工单/产物 | `WorkItem`、`WorkItemRelation`、`WorkItemGraph`、`ArtifactMeta`、`ArtifactUpload` |
 
-## 关键字段
+## 关键契约点
 
-- `PlannerRequest`：`agent` / `model` / `instructions`（来自 planner `AgentDefinition` 的覆盖）与 `shared_context`（会话上下文板快照）。
-- `ExecuteRequest`：`runtime` 是 Agent 选择 hint（`acp:<agent>`，`None` 用默认/回退链）、`instructions` 来自 worker `AgentDefinition`、`shared_context` 是 root 快照。
-- `AgentDefinition` 是 `/api/agents` 暴露的一等 Agent 定义；`AgentRole` 只说明 job 类型，不代表两套 runtime。
-- `ExecuteResponse`：`status`、`summary`、`output`、`artifacts`、`checks`、`usage.executor`（`acp-worker:<agent>`）、`trace`；`PlannerResponse` 带 `source`（`acp:<agent>`）、`acp_session_id`、`trace`。
+- `AgentDefinition`：`id/name/role/runtime/agent/model?/description/instructions/shared_context`，由 `/api/agents` 返回。
+- `PlannerRequest`：`agent?/model?/instructions?/shared_context` 由 Planner 定义与会话上下文提供。
+- `ExecuteRequest`：`runtime?` 是 Agent 选择 hint；`instructions?` 来自 Worker 定义；`shared_context` 是 root 快照；`runtime` 缺省走 Registry 默认/回退。
+- `ContextEntry.kind` 当前包含 `request/reply/confirm/plan/node_result/node_failed/rejection/acceptance/cancel`，orchestrator 的失败重试还写入 `retry`。
 
-## 已移除（不做兼容）
+## 边界
 
-- `WORKER_RUNTIME_SPI` / `"worker-runtime/v1"` → 改为 `AGENT_SPI = "agent/v1"`。
-- 旧的 runtime hint/headers/config 名称不再出现在契约中。
+DTO 字段的完整 API 语义见 [docs/SYSTEM-DESIGN.md](../../../docs/SYSTEM-DESIGN.md) §2–§3；上下文模型见 [docs/CONTEXT-LAYER.md](../../../docs/CONTEXT-LAYER.md)。旧 `WORKER_RUNTIME_SPI`/`worker-runtime/v1` 已移除。
 
 ## 测试
 
-`cargo test -p super-agent-contracts`：卡片序列化往返、id 前缀等基础验证（2 tests）。
+`cargo test -p super-agent-contracts`（2）：卡片序列化往返、id 前缀格式。

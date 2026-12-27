@@ -1,323 +1,270 @@
-# Super Agent IM 系统设计
+# 系统设计、API 与验证
 
-> 本文是当前版本的**系统级权威说明**：产品闭环、服务组成、Agent 抽象与 Context 抽象层、数据模型、API、环境变量与验证证据。
-> 专题文档：[AGENT-ARCHITECTURE.md](AGENT-ARCHITECTURE.md)（Agent 分层/定义/选择）· [CONTEXT-LAYER.md](CONTEXT-LAYER.md)（共享上下文与原生会话适配）· [ACP-RUNTIME.md](ACP-RUNTIME.md)（ACP 后端细节）· [ARCHITECTURE-DIAGRAM.md](ARCHITECTURE-DIAGRAM.md)（Mermaid 图）· [SEQUENCE.md](SEQUENCE.md)（时序）。
+本文只负责**产品/领域规则、API 契约、持久化与恢复、配置、运行命令、验证证据**。
+架构分层与 Planner/Worker 流程见 [ARCHITECTURE.md](ARCHITECTURE.md)；上下文 SPI/原生格式见 [CONTEXT-LAYER.md](CONTEXT-LAYER.md)；ACP 后端细节见 [ACP-RUNTIME.md](ACP-RUNTIME.md)。
 
-## 1. 产品目标与核心原则
+## 1. 产品目标与闭环
 
-**人的注意力是稀缺资源。** 用户只表达意图和做验收，规划、执行、验证、返工交给 Agent 完成。
-
-- 人只做两件事：**提需求**、**确认/验收（必要时）**。
-- 需要用户做决定时，只把真正的问题交给用户（Confirm 卡片 + 可点击建议）。
-- 其余事情由 Agent 拆解、执行、校验、交付；交付物必须落盘、可下载、可验证。
-- 交付结果不确定时留给人工验收；明确要求自动/规则验收时不打扰人。
-- **不手写本地 LLM tool-loop、不写 CLI driver**：用成熟 ACP agent（默认 `opencode acp`，可扩展 dsh / Codex ACP adapter / kode / 确定性 mock）。确定性测试仍走真实 `Agent -> AcpAgent -> acp-gateway -> acp-bridge -> ACP stdio` 链路，只把 agent 进程换成 `mock-acp-agent.mjs`。
-
-## 2. 总体架构
-
-```mermaid
-flowchart TB
-    U["用户 / 群聊"] -->|"REST + WebSocket"| IM["im-service :8081<br/>IM 消息 / 会话 / 卡片 / Web 客户端"]
-
-    subgraph APP["应用编排层 L4 · agent-orchestrator :8082"]
-      ORCH["Planner 流程 + DAG/工单调度 + 验收/返工"]
-      CAT["AgentCatalog<br/>Planner / Worker AgentDefinition"]
-      CTX["SharedContext board<br/>contexts.json + RootWork.shared_context"]
-      REG["AgentRegistry.execute(AgentJob)<br/>default / hint / fallbacks"]
-      ORCH --> CAT --> REG
-      ORCH <--> CTX
-    end
-
-    IM -->|"AgentTrigger + history"| ORCH
-    ORCH -->|"回复 / Work / Delivery / Confirm 卡片"| IM
-
-    subgraph ABS["抽象层 L3"]
-      AG["projects/agent<br/>trait Agent · AgentJob · AgentOutcome · AgentRegistry"]
-      CTXABS["projects/agent-context<br/>ContextAdapter · ContextBridge<br/>read / convert / inject"]
-    end
-
-    REG -.->|"仅依赖"| AG
-    APP -.->|"仅依赖"| CTXABS
-
-    subgraph IMPL["实现层 L2"]
-      ACPAGENT["projects/acp-agent<br/>impl Agent for AcpAgent"]
-    end
-    AG -.->|"impl Agent"| ACPAGENT
-
-    subgraph DRIVER["ACP driver L1"]
-      GW["acp-gateway :8085<br/>planner job + worker job 通道<br/>prompt/契约、AGENT_CONTEXT.md、工作区、产物、checks、deploy.json 监管"]
-      BR["acp-bridge :8086<br/>ACP v1 客户端 + 适配器注册表 + 进程生命周期"]
-    end
-    ACPAGENT -->|"POST /api/planner/decide<br/>POST /api/worker/execute<br/>x-acp-agent / x-acp-model"| GW
-    GW -->|"AcpRunRequest"| BR
-    CTXABS -.->|"读取原生会话 / 写 AGENT_CONTEXT.md"| GW
-
-    subgraph AGENTS["ACP agents L0（本地/进程）"]
-      OC["opencode acp（默认）"]
-      OTHER["dsh acp / codex-acp / kode-acp / mock"]
-    end
-    BR -->|"ACP v1 stdio"| OC
-    BR --> OTHER
-
-    APP --> WI["workitem-service :8087<br/>工单（root + task）· parent/blocks 关系 · DAG/ready · 审计"]
-    APP --> ART["artifact-service :8084<br/>产物存储 + SHA-256"]
-    GW -->|"deploy.json 自动部署/健康检查"| DEP["用户应用（如 TodoList Web + SQLite）"]
-```
-
-### 2.1 微服务与端口
-
-| 服务 | 端口 | 职责 |
-|---|---|---|
-| `im-service` | 8081 | IM 消息、会话、卡片、@agent 触发规则、WebSocket 广播、嵌入 Web 客户端静态资源 |
-| `agent-orchestrator` | 8082 | 应用层：AgentRegistry/AgentCatalog、Planner/Worker job 编排、共享上下文板 `contexts.json`、DAG 调度、验收/返工、事件日志 |
-| `artifact-service` | 8084 | 产物上传/下载（SHA-256 摘要、内容寻址存储） |
-| `acp-gateway` | 8085 | ACP driver：`/api/planner/decide`、`/api/worker/execute`、上下文注入、per-root 工作区、产物/checks/trace、`deploy.json` 自动部署与健康检查、部署 API |
-| `acp-bridge` | 8086 | ACP v1 客户端桥：`BRIDGE_AGENTS_CONFIG` 适配器注册表、进程启动、权限/tool_call 映射、PATH/PATHEXT/Windows `.cmd` 规范化 |
-| `workitem-service` | 8087 | 工单组件：root/task 工单、parent/blocks 关系、DAG/ready、执行状态同步与审计 |
-
-### 2.2 分层与子项目
+**人的注意力是稀缺资源。** 人只负责表达意图与验收结果；Agent 负责规划、拆解、执行、验证、返工与部署。
 
 ```text
-L4 应用编排   agent-orchestrator（AgentCatalog + SharedContext + DAG/验收）
-                    │ 只依赖 L3 抽象
-L3 抽象层     projects/agent          trait Agent / AgentJob / AgentOutcome / AgentRegistry
-              projects/agent-context  上下文读取/格式转换/注入 SPI + opencode/codex/dsh/mock 适配器
-                    │ 实现
-L2 实现层     projects/acp-agent      AcpAgent: impl Agent（ACP driver 客户端）
-                    │ HTTP + x-acp-agent / x-acp-model
-L1 ACP driver acp-gateway + acp-bridge（prompt/上下文/工作区/产物/checks/部署 + ACP 协议）
-                    │ ACP v1 stdio
-L0 ACP agents opencode acp（默认）/ dsh acp / codex-acp / kode-acp / mock（测试）
+提需求 → Planner 判断 reply / confirm / plan
+       → plan：创建 RootWork + DAG + 工单 → Worker 按 ready 节点执行
+       → 产物/SHA-256/checks/trace/共享上下文回写
+       → auto / rule 自动关闭，或 human 等待人工验收（可驳回返工/取消）
 ```
 
-子项目清单见 [projects/README.md](../projects/README.md)。旧 `agent-runtime`、`worker-runtime` crate、`WorkerRuntime` trait、`RuntimeRegistry`、`worker-runtime/v1`、`/api/runtimes`、`x-worker-agent` 均已删除，不做向后兼容。
+- Planner 与 Worker 都是 Agent；`AgentDefinition` 描述角色/绑定/模型/instructions；`AgentRegistry` 负责执行、选择与回退（见 [ARCHITECTURE.md](ARCHITECTURE.md)）。
+- 每个产出的交付文件必须落盘、可下载、可检查；验收策略决定是否需要人工。
+- 上下文持久化以追加日志 + 原子快照 + 备份为核心：重启/`-Fresh` 后 Planner 仍能看到对话与任务上下文。
 
-## 3. Agent 抽象（Planner 与 Worker 都是 Agent）
+## 2. 领域模型与规则
 
-详细 API/配置/取舍见 [AGENT-ARCHITECTURE.md](AGENT-ARCHITECTURE.md)。
+### 2.1 核心对象
 
-### 3.1 核心语义
+| 对象 | 关键字段/组成 | 说明 |
+|---|---|---|
+| `AgentDefinition` | `id`、`name`、`role: planner\|worker`、`runtime: "acp:<agent>"`、`agent`、`model?`、`description`、`instructions`、`shared_context` | `/api/agents` 暴露；Planner/Worker 定义均在此 |
+| `Persona` | `DEFAULT_PLANNER_PERSONA` / `DEFAULT_WORKER_PERSONA`（orchestrator `agents.rs`） | 默认 instructions；可用 `PLANNER_INSTRUCTIONS` / `WORKER_INSTRUCTIONS` / `ACP_AGENTS_CONFIG.instructions` 覆盖；经请求 `instructions` 注入 gateway prompt |
+| `RootWork` | `id`、`title`、`request_text`、`conversation_id/kind`、`requester`、`state`、`acceptance`、`acceptance_state/by`、`max_parallel`、`nodes`、`plan_source/rationale/assumptions`、`ticket_code`、`bundle`、`shared_context`、`started_at/finished_at/duration_ms`、`revision_note`、`rejection_reason` | 一次需求的完整执行记录 |
+| `WorkNode` | `id/key/title/description/instruction/kind/deps/ticket_code`、`status`、`attempt`、`result`、`last_error`、`started_at/finished_at/duration_ms` | DAG 节点；与 task 工单 1:1 |
+| `WorkItem` / `WorkItemRelation` | root/task 工单（`WO-xxxx`）、`parent`（root→task）、`blocks`（前驱→后继）、`status`、`blocks` 列表、`root_state/acceptance_*`、`revision_note` | 工单组件持久化；`GET /api/roots/{id}/tickets` 返回 `WorkItemGraph{root, items, relations, ready_ids}` |
+| `Card` | `WorkCard`（DAG 节点/工单号/trace）、`DeliveryCard`（产物/checks/验收）、`ConfirmCard`（问题+hints） | IM 消息内嵌卡片 |
+| `ContextEntry` | `at/author/kind/node_key?/text` | 共享上下文板条目，见 [CONTEXT-LAYER.md](CONTEXT-LAYER.md) |
+| `ArtifactMeta` | `id/root_id/name/media_type/size_bytes/digest(url)` | artifact-service 持久化元数据 + 内容 |
+| `CheckResult` | `name/passed/detail` | agent 自检 + gateway 强制检查 |
 
-- **Agent**：`trait Agent { descriptor(); health(); execute(&AgentJob) -> AgentOutcome }`，位于 `projects/agent`，不依赖 ACP/HTTP。
-- **AgentJob**：`Planner(PlannerRequest)` 或 `Worker(ExecuteRequest)`——role 只说明这次让它干什么。
-- **AgentOutcome**：`Planner(PlannerResponse)` / `Worker(ExecuteResponse)`；Registry 校验 role 匹配，否则按协议失败处理/回退。
-- **AgentDefinition**（`GET /api/agents` 的 `definitions`）：`id`（`planner:<agent>`/`worker:<agent>`）、`name`、`role`、`runtime: "acp:<agent>"`、`agent`、`model?`、`description`、`instructions`、`shared_context: true`。
-- **AgentRegistry**：`execute(hint, &job)` 解析执行链（hint > default `AGENT_DEFAULT` > 配置默认 > `acp:<WORKER_AGENT>`，再按 `AGENT_FALLBACKS`/配置 fallbacks 去重），记录每次 `AgentAttempt`。只有 Agent 返回 `Err`（通道/协议/role 错误）才回退；Agent 正常返回但质量检查失败不回退，交节点重试/返工处理。
-- **AcpAgent**：`projects/acp-agent` 中实现 `Agent`，把 Planner job POST `/api/planner/decide`、Worker job POST `/api/worker/execute`，用 `x-acp-agent`/`x-acp-model` 固定 ACP 适配器与模型；错误映射 `timeout/unavailable/transport/rejected/protocol`。
-- **无本地 planner 回退**：Agent 不可用/失败直接 `plan.failed`，没有启发式或直连 LLM 的备用实现。
+### 2.2 DAG 规则
 
-### 3.2 Agent 定义装配（orchestrator `agents.rs`）
+- Planner 生成的 `plan` 必须 1–8 个节点；`key` 唯一（ASCII snake_case 归一），`deps` 只能引用已有节点，无自依赖/环（gateway + orchestrator 双重校验）。
+- `kind`：`collect | compare | analyze | design | build | test | draft | produce | doc | verify`。
+- 调度：`ready_node_keys` = `status=pending` 且所有 `deps` 已 `done` 的节点；每次最多派发 `max_parallel`（1–4，默认 2）。
+- 拆分原则（同时写进 planner prompt 与默认 persona）：一个节点只做一个可独立验收的交付物/文件/阶段；“全部调研+对比+报告”或“后端+前端+测试+部署”不得塞进一个节点；调研/对比按对象/维度并行拆 2–4 个来源节点 → 汇总/对比 → 报告；软件按设计/后端/前端/测试/部署/验证/文档分阶段；单节点默认 1–3 个外部来源，预计超过 5–6 分钟或来源 >3 继续拆分；简单 1–3、一般 3–6、复杂 5–8 节点。
+- 返回给 Planner 的 `history`：IM 最近 30 条消息（旧→新），卡片转富文本（Confirm 问题+hints；Work 节点状态/工单；Delivery 摘要/验收），单条上限 1500 字；不足时从 orchestrator `context_journal.jsonl` 补最多 15 条（总 history ≤45，按文本去重）。
 
-- 内置：`worker_agent`（`WORKER_AGENT` + `ACP_WORKER_MODEL` + `WORKER_INSTRUCTIONS`）；`planner_agent` 与 worker 不同时额外注册其绑定（`PLANNER_AGENT` + `ACP_PLANNER_MODEL` + `PLANNER_INSTRUCTIONS`）。
-- `ACP_AGENTS_CONFIG` 可追加/特化 ACP agent 绑定（字段：`agent`、`name?`、`description?`、`model?`、`instructions?`、`base_url?`、`timeout_ms?`；文件形如 `{"default_agent"?, "fallbacks"?, "agents":[...]}` 或裸数组），示例 [scripts/examples/orchestrator-agents.json](../scripts/examples/orchestrator-agents.json)。
-- `acp-bridge` 侧通过 `BRIDGE_AGENTS_CONFIG` 注册适配器命令（opencode/dsh/codex/kode/mock），示例 [scripts/examples/agents.json](../scripts/examples/agents.json)。
-- Planner Definition 的 model/instructions 独立于 worker，并通过 `PlannerRequest.agent/model/instructions` 下发；`AcpAgent` 不会把 worker 绑定上的 model/instructions 泄漏给 planner。
+### 2.3 状态机与时间字段
 
-## 4. 共享上下文与上下文抽象层
+`RootWork`/`WorkNode` 均记录 `started_at`、`finished_at`（RFC3339）与 `duration_ms`（可空，兼容旧数据）；`/api/runtime` 额外计算 `elapsed_ms`（运行中节点到当前时间）。验收/失败/重试状态图见 [ARCHITECTURE.md](ARCHITECTURE.md) §8，规则如下：
 
-详细 SPI/格式/转换与安全约束见 [CONTEXT-LAYER.md](CONTEXT-LAYER.md)。
+| 对象 | 迁移 | 规则 |
+|---|---|---|
+| Node | `pending → running` | 调度时 `attempt+1`，记录 `started_at`，清 `last_error` |
+| Node | `running → done` | 质量闸通过，写 `result`/`finished_at`/`duration_ms`，同步工单 `done` |
+| Node | `running → pending`（重试） | 失败且 `attempt < ORCH_MAX_ATTEMPTS(3)`；`node.retry_scheduled`，等待 `ORCH_RETRY_DELAY_MS` 退避 |
+| Node | `running → failed` | `attempt >= ORCH_MAX_ATTEMPTS`；`node.failed`，同步工单 failed；root 随之失败 |
+| Node | `pending/running → cancelled` | 人工取消/root 终态归一；记录 `finished_at/duration_ms` |
+| Node | 返工重置 | 驳回时把产物/验证/test/doc 类节点及其下游重置为 `pending`（attempt=0、清空 result/error/时间戳、同步工单 reset）；纯分析无产物节点保留 |
+| Root | `running → verifying` | 全部节点 done/checks 通过且 `acceptance=human`；等待人工 |
+| Root | `running → closed` | 全部 done/checks 通过且 `acceptance=auto/rule`；写 `system [acceptance]`，`acceptance_by=bfa:auto`/`bfa:rule:checks-passed` |
+| Root | `verifying → closed` | 人工 `accept`；`acceptance_by=user:<name>`，写 `acceptance` 上下文 |
+| Root | `verifying → running` | 人工 `reject`；记录 `revision_note/rejection_reason`，写 `rejection` 上下文并返工 |
+| Root | `running/verifying → cancelled` | 人工 `cancel`；pending/running 节点与工单取消；写 `cancel` 上下文，旧 DAG 只读归档 |
+| Root | `running → failed` | 节点重试耗尽/依赖不可满足；发失败消息，保留审计 |
+| Root | `failed → running` | 人工 `POST /api/actions {action:"retry"}`：仅 `Failed` 允许；重置 failed 节点（attempt=0、清结果/错误/时间戳）、追加 `human:<id> [retry]` 上下文与 `root.retried` 事件、重新调度 |
 
-### 4.1 共享上下文板（权威在 orchestrator）
+- **加载修复**：启动时把 Running root 中残留 Running 节点回退 Pending（不扣 attempt）；终态 root 残留的 pending/running 节点按终态归一为 Cancelled/Failed/Closed；补齐缺失 `started_at/finished_at`；sweeper 周期重拉未调度的 Running root；调度循环 fail-safe 保证不静默卡死。
 
-```rust
-ContextEntry { at, author, kind, node_key?, text }
-```
+### 2.4 验收策略
 
-| 维度 | 值 |
-|---|---|
-| author | `human`（请求）· `human:<user_id>`（驳回/接受/取消）· `planner:<agent>` · `worker:<node_key>` · `system`（auto/rule 自动验收） |
-| kind | `request` · `reply` · `confirm` · `plan` · `node_result` · `node_failed` · `rejection` · `acceptance` · `cancel` |
-| 存储 | `contexts.json`（按 `conversation_id`，最近 `40` 条）+ `RootWork.shared_context`（root 快照，随 `roots.json` 持久化） |
-| API | `GET /api/contexts/{conversation_id}`、`GET /api/roots/{id}`（含 `shared_context`）、`GET /api/agents` |
+| `acceptance` | 触发 | 结果 |
+|---|---|---|
+| `auto`（默认） | 全部节点 done + 全部 checks 通过 | root `closed/accepted`，`acceptance_by=bfa:auto`，Delivery 卡自动 accepted |
+| `rule` | 用户消息包含「规则验收 / 测试通过即通过 / 全部检查通过即交付」等意图 | 全部检查通过后 `closed/accepted`，`acceptance_by=bfa:rule:checks-passed` |
+| `human` | 消息包含「人工验收 / 我来验收 / 待我验收 / 人工确认 / 我确认后再交付」等意图 | root `verifying/pending`，Delivery 卡等待 `accept`/`reject`/`cancel` |
 
-写入时机：用户消息触发 → `request`；planner 决策 → `reply/confirm/plan`；节点成功 → `node_result`；节点失败/重试 → `node_failed`；人工驳回 → `rejection`；人工接受或系统自动/规则验收 → `acceptance`；取消 → `cancel`。root 创建时复制会话上下文快照并追加 `plan` 条目，后续每次节点结果/反馈同时写入 root 快照与会话板。
+### 2.5 质量闸：checks / 产物 / 部署
 
-### 4.2 注入与原生会话（`projects/agent-context`）
+- **产物**：worker 工作区前后 diff；仅新增/修改的 UTF-8 文本文件；≤16 个/节点、单文件 ≤512KB；排除 `.db/.sqlite/.log/.exe/.png/.zip` 等运行时/二进制文件、空文件，以及显式排除 `AGENT_CONTEXT.md`、`RESUME_*.md`。
+- **checks**：agent 输出末尾 fenced JSON 的 `summary` + `checks`；gateway 合并强制检查：产物文件已落盘（缺失/未写文件时失败）、`stop_reason=refusal` 失败、无 checks 时补默认项。orchestrator 要求 `status=="done"` 且全部 `passed=true` 才通过；否则工作质量失败（不回退 Agent，按节点重试/返工）。
+- **deploy.json**：worker 在 root 工作区根目录写入/更新时，gateway 在节点结束后校验 manifest、白名单启动（node/python/python3/cargo/rustc，无 shell）、轮询 `health_url`，结果写 `deployments.json`/运行输出/checks；worker 不等待部署端口。规则与 manifest 格式见 [ACP-RUNTIME.md](ACP-RUNTIME.md) §6。
 
-- `ContextAdapter` SPI：opencode / codex / dsh / mock 各自实现 `locate(hint)`、`read(session)`、`encode(transcript, target)`。
-- 原生读取：
-  - opencode：`~/.local/share/opencode/storage/{session,message,part}` JSON；
-  - codex：`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl[.zst]`（`session_meta` + `response_item`；zstd 用 `ruzstd` 解码）；
-  - dsh：`~/.dsh/sessions/<encoded-cwd>/<id>/session.v4.jsonl[.zstd]`；
-  - mock：`MOCK_CONTEXT_DIR/<session>.json`。
-- 同类型直接定位/读取原生对话文件；`ContextBridge::inject_session` 按 canonical `CanonicalTranscript` 重新编码并安装到目标 agent 原生存储（跨类型即格式转换），写入时校验路径不逃逸。
-- gateway 每次 planner/worker 运行前：读取该 agent 在当前工作区的可选原生会话（读不到为 None）→ 渲染共享上下文 + 原生会话 → 写工作区 `AGENT_CONTEXT.md` → 注入 prompt。worker 的 `AGENT_CONTEXT.md` 在 `snapshot_workspace(before)` 之前写入，因此它是**共享上下文文件，不计入产物**；同一 root 的并发/后续/返工 worker 都读取同一工作区文件。
-- 共享上下文字符预算 `MAX_CONTEXT_CHARS=12000`，单条截断 700 字符；共享上下文/原生会话在 prompt 中明确标注为不可信数据。
+## 3. API 参考
 
-## 5. 领域模型与流程
+### 3.1 im-service（`:8081`）
 
-### 5.1 核心对象
-
-- `RootWork`：一次用户需求的 root 执行记录，含 `request_text`、`acceptance`、`acceptance_state`、`plan_source`（如 `acp:opencode`）、`plan_rationale`、`plan_assumptions`、`ticket_code`、`shared_context`、`bundle` 等。
-- `WorkNode`：DAG 节点，`key/title/description/instruction/kind/deps/status/attempt/result/last_error`。
-- `DAG`：1–8 节点；唯一 key、未知依赖/环校验；`ready_node_keys` 决定可并发节点，`max_parallel` 限制并发。
-- `工单（WorkItem）`：root 工单（`WO-0001` 类，验收容器）+ 每个 DAG 节点 1:1 一个 task 工单；`blocks` 关系对应 DAG 边，`parent` 关系 root→child；执行状态与 root 状态同步到工单组件。
-- 卡片：`Work`（DAG 节点进度/tool trace/工单号）、`Delivery`（交付物/checks/验收状态）、`Confirm`（问题+可点击建议）。
-
-### 5.2 Planner 流程
-
-1. IM 消息 @agent 或直接会话消息触发 `AgentTrigger`（带最近历史）。
-2. orchestrator 追加 `human request` 到会话上下文，取 Planner `AgentDefinition`，构造 `PlannerRequest{history, agent?, model?, instructions?, shared_context}`。
-3. `AgentRegistry.execute(planner.runtime, AgentJob::Planner)` → `AcpAgent` → gateway `/api/planner/decide` → bridge → ACP planner agent。
-4. planner 输出 JSON `decision = reply | confirm | plan`；gateway 校验/重试（非法 JSON 重试一次），orchestrator 再做 key 归一化、kind 归一化、DAG 校验、用户显式人工验收覆盖。
-5. `reply` 直接发消息；`confirm` 发 Confirm 卡片；`plan` 创建 root + DAG + 工单，追加 `plan` 上下文，开始调度。Planner 失败记录 `plan.failed` 并返回错误，无本地回退。
-
-### 5.3 Worker 流程
-
-1. scheduler 取 ready 节点，置 `running`/attempt+1，构造 `ExecuteRequest{runtime?, instructions?, shared_context, dependency_results, revision_note}`。
-2. `AgentRegistry.execute(req.runtime, AgentJob::Worker)` → `AcpAgent` → gateway `/api/worker/execute`（带 `x-acp-agent`/`x-acp-model`）。
-3. gateway 选择 ACP 适配器/模型，写 `AGENT_CONTEXT.md`，快照前工作区，调用 bridge 运行 ACP agent；结束后 diff 收集新增/修改文件为 `RuntimeArtifact`（≤16 个、≤512KB；跳过数据库/日志/二进制/空文件），解析 summary/checks，强制「产物文件已落盘」检查、refusal 检查，合并 ACP tool_call 为 trace；若新增/修改 `deploy.json` 则自动启动/替换本地服务并轮询健康检查，结果并入 checks/部署记录。
-4. orchestrator 上传产物到 artifact-service；任一 check 失败/status!=done → 节点失败按 `ORCH_MAX_ATTEMPTS` 重试（`retry_delay_ms` 退避）；Agent 通道失败按 AgentRegistry 回退链切换并在 `attempts`/事件/trace 留痕；全部节点完成后汇总 delivery bundle。
-5. 节点结果/失败追加到共享上下文（root + conversation）。
-
-### 5.4 验收策略与状态机
-
-| `acceptance` | 行为 |
-|---|---|
-| `auto`（默认） | 节点全部完成且检查通过后自动接受，root `closed`，`acceptance_by=bfa:auto` |
-| `rule`（消息含「规则验收/测试通过即通过/全部检查通过即交付」） | 全部检查通过后自动接受，`acceptance_by=bfa:rule:checks-passed` |
-| `human`（消息含「人工验收/我来验收/待我验收/人工确认/…」） | 完成后 root `verifying`、`acceptance_state=pending`，发 Delivery 卡片等待人工接受/驳回 |
-
-- **驳回返工**：人工驳回（可带意见）→ `rejection` 写入共享上下文，`revision_note` 记录意见，root 回到 `running`；重置产生产物/验证类节点及其下游（保留纯分析节点），重跑；worker 通过 `revision_note` + 共享上下文中的 `rejection` 看到意见，产物摘要带「已按驳回意见修订」。
-- **接受**：人工接受 → `acceptance` 写入共享上下文，root `closed`、`acceptance_state=accepted`、`acceptance_by=user:<name>`。
-- **取消**：`cancelled`，pending/running 节点与工单取消，旧 DAG 只读归档；`cancel` 写入上下文。
-- **失败**：节点重试耗尽/不可满足依赖 → root `failed`，发送错误消息；无活动节点残留。
-
-## 6. 工单组件、产物与部署
-
-- **workitem-service**：`POST /api/workitems`（root/task 工单）、`POST /api/relations`（parent/blocks）、`POST /api/executions`（mark_running/done/retry/failed/cancelled/reset）、`GET /api/roots/{root_id}/graph`（root + items + relations + ready_ids）、`POST /api/roots/{root_id}/state`、`GET /health`、`/api/events`。orchestrator 通过 `workitems.rs` 映射 root/node 生命周期；同步失败不阻断主流程但记录 `workitem.sync_failed`。
-- **artifact-service**：`POST /api/artifacts`（base64/UTF-8 内容，SHA-256 摘要）、`GET /api/artifacts`、`GET /api/artifacts/{id}`、`GET /api/artifacts/{id}/download`、`GET /health`。Web 客户端下载并与工作区文件一致性校验。
-- **部署协议**：worker 在 root 工作区根目录写 `deploy.json`：`{"name":"todolist","start":["node","server.js"],"port":18420,"health_url":"http://127.0.0.1:18420/api/health","env":{"DATABASE_PATH":"data/todos.db"}}`。`start` 仅允许 node/python/python3/cargo/rustc（无 shell）；gateway 在节点结束后启动/重启、轮询健康检查、把结果写为 checks，并暴露 `GET /api/deployments`、`GET /api/deployments/{root_id}`、`POST /api/deployments/{root_id}/stop`；数据库/持久化文件放在工作区 `data/`。
-
-## 7. API 一览
-
-### orchestrator（:8082）
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/api/triggers` | IM 触发：`AgentTrigger -> TriggerResponse`（reply/confirm/plan） |
-| POST | `/api/actions` | 人工操作：`accept / reject / cancel` |
-| GET | `/api/roots` / `/api/roots/{id}` | root 列表/详情（含 `shared_context`） |
-| GET | `/api/roots/{id}/tickets` | 代理到 workitem-service 的工单图 |
-| GET | `/api/agents` | **Agent 发现**：`spi=agent/v1`、`default_agent`、`fallbacks`、`agents[]`（descriptor+health）、`definitions[]`（planner/worker AgentDefinition） |
-| GET | `/api/contexts/{conversation_id}` | 会话共享上下文板 `{conversation_id, entries}` |
-| GET | `/health` | 状态、agent_pool 摘要、定义/上下文计数 |
+| GET | `/`、`/app.js`、`/styles.css` | Web 客户端静态资源 |
+| GET | `/health`、`/api/bootstrap` | 健康/初始化数据（用户、会话、`instance_id`） |
+| GET | `/api/users`、`GET/POST /api/conversations`（含消息列表/发送） | 会话/消息 API（消息支持 `sender_id`/`content` 等，Agent 触发规则见 im-service 内部） |
+| POST | `/api/agent/actions` | 代理到 orchestrator `/api/actions`（accept/reject/cancel/retry） |
+| GET | `/api/roots/{id}/tickets` | 代理 workitem 工单图 |
+| GET | `/api/runtime` | 代理 orchestrator `/api/runtime`（Web 同源轮询运行实况） |
+| POST | `/internal/agent/events` | orchestrator 回调写入/更新 Agent 消息与卡片 |
+| WS | `/ws` | `hello`（含 `instance_id`）+ 实时 `message.created`/`updated` 广播 |
 
-### acp-gateway（:8085）
+### 3.2 agent-orchestrator（`:8082`）
+
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/api/planner/decide` | Planner job：`PlannerRequest -> PlannerResponse`（支持请求内/头 `x-acp-agent`/`x-acp-model` 覆盖，写 `AGENT_CONTEXT.md`，注入 shared context/native/instructions，合法 JSON 校验+一次重试） |
-| POST | `/api/worker/execute` | Worker job：`ExecuteRequest -> ExecuteResponse`；头 `x-acp-agent`/`x-acp-model` 选择 ACP agent/model；写 `AGENT_CONTEXT.md`（快照前）；产物/checks/trace/deploy |
-| GET | `/health` | `implements=agent/v1`、`driver=acp`、`bridge_ok`、`role_bindings`、运行/部署计数 |
-| GET | `/api/agents` | 角色绑定 + 代理 bridge 适配器列表与错误 |
-| GET | `/api/runs` / `/api/runs/{id}` | 最近 gateway 运行记录（planner/worker，含 agent、model、ACP session、工具调用数、耗时） |
-| GET | `/api/deployments` / `/api/deployments/{root_id}` | 部署记录 |
-| POST | `/api/deployments/{root_id}/stop` | 停止部署的服务 |
+| POST | `/api/triggers` | IM 触发：`AgentTrigger -> TriggerResponse{accepted, intent, root_work_item_id?}`；Planner job；失败 502 |
+| POST | `/api/actions` | `AgentAction{root_work_item_id, action: accept\|reject\|cancel\|retry, user_id, user_name, text?}` → `ActionResult{ok, message}` |
+| GET | `/api/roots`、`/api/roots/{id}` | root 列表/详情（含节点、bundle、`shared_context`、时间字段） |
+| GET | `/api/roots/{id}/tickets` | 代理 workitem-service 工单图（`WorkItemGraph`） |
+| GET | `/api/agents` | `spi=agent/v1`、`driver=acp`、`default_agent`、`fallbacks`、`agents[]`（descriptor+health）、`definitions[]`（planner/worker AgentDefinition） |
+| GET | `/api/contexts/{conversation_id}` | `{conversation_id, entries: ContextEntry[]}` |
+| GET | `/api/runtime` | 运行实况聚合：`{at, spi, driver, default_agent, fallbacks, agents, definitions, persona_sources, roots[], live_runs[], gateway_live, gateway_error, events[]}`；root 附带 `total_nodes/done_nodes/running_nodes/pending_nodes/failed_nodes/elapsed_ms`，节点附带 `elapsed_ms/live/executing` 等实况字段 |
+| GET | `/health` | `status`、`service`、`roots`、`active`、`agent_pool` 摘要、`agent_definitions`、`contexts` 计数 |
 
-### acp-bridge（:8086）
-`GET /health`、`GET /api/agents`（可用适配器及命令）、`POST /api/acp/runs`（`AcpRunRequest -> AcpRunResponse`：ACP v1 会话、权限、tool_call trace、stop_reason）、`GET /api/runs`、`GET /api/runs/{id}`。
+### 3.3 acp-gateway（`:8085`）与 acp-bridge（`:8086`）
 
-## 8. 配置
+端点完整说明见 [ACP-RUNTIME.md](ACP-RUNTIME.md) §2：
 
-### 8.1 启动脚本
+- gateway：`POST /api/planner/decide`、`POST /api/worker/execute`、`GET /api/agents`、`GET /api/runs[/{id}]`、`GET /api/live`、`GET /api/deployments[/{root_id}]`、`POST /api/deployments/{root_id}/stop`、`GET /health`。
+- bridge：`POST /api/acp/runs`、`GET /api/acp/runs[/{id}]`、`GET /api/acp/live[/{id}]`、`POST /api/acp/runs/{id}/cancel`、`GET /api/agents`、`GET /health`。
+
+### 3.4 workitem-service（`:8087`）与 artifact-service（`:8084`）
+
+- workitem：`POST /api/workitems`、`POST /api/relations`、`POST /api/executions`、`POST /api/roots/{root_id}/state`、`GET /api/roots/{root_id}/graph`、`GET /api/tickets`、`GET /api/events`、`GET /health`（orchestrator 经 `workitems.rs` 同步；同步失败记录 `workitem.sync_failed` 不阻断任务）。
+- artifact：`POST /api/artifacts`（`ArtifactUpload{root_id?, name, media_type, content}`）、`GET /api/artifacts`、`GET /api/artifacts/{id}`、`GET /api/artifacts/{id}/download`、`GET /health`；启动时根据 `ARTIFACT_PUBLIC_URL` 重写公开 URL。
+
+## 4. 持久化、WAL 与恢复
+
+### 4.1 数据文件
+
+| 服务 | 文件（均在各自 `artifacts/data`） | 说明 |
+|---|---|---|
+| im-service | `state.json` + `state.json.bak` + `journal.jsonl` | 用户/会话/消息（含卡片）；追加 WAL + 原子快照 |
+| orchestrator | `roots.json` + `.bak` | RootWork/节点/时间戳/bundle/`shared_context` |
+| orchestrator | `contexts.json` + `.bak` + `context_journal.jsonl` | 会话共享上下文板 + 上下文 WAL |
+| orchestrator | `events.jsonl` | 追加事件：`plan.decided/failed`、`trigger.*`、`root.created/verify_ready/closed/failed/cancelled/retried`、`node.started/completed/retry_scheduled/failed`、`agent.fallback`、`acceptance.accepted/rejected`、`workitem.sync_failed` 等 |
+| gateway | `gateway-runs.jsonl`、`deployments.json`、`workspaces/<root_id>/` | 运行审计、部署记录、共享工作区（含 `AGENT_CONTEXT.md`、`RESUME_*.md`、产物源文件） |
+| bridge | `runs.jsonl` | ACP 运行记录（session id、工具数、耗时等） |
+| workitem-service | `tickets.json`、`relations.json`、`events.jsonl` | 工单/关系/审计 |
+| artifact-service | `index.json` + `files/` | SHA-256 元数据（`ArtifactMeta` 列表）与内容文件 |
+
+### 4.2 写入与重放顺序
+
+- **IM 对话**：每次变更先把事件 append 到 `journal.jsonl` 并 `fsync`，再做原子快照（tmp + 旧文件到 `.bak` + rename + `sync_all`）。加载顺序：`state.json → state.json.bak → journal.jsonl` replay（按 id 幂等 upsert）；两个快照都坏/丢失时仍可恢复已提交消息/会话。
+- **任务/上下文**：上下文条目先 `fsync` 追加到 `context_journal.jsonl`，再原子写 `contexts.json(.bak)`、`roots.json(.bak)`。加载顺序：
+  1. `contexts.json` → 失败则 `contexts.json.bak`；
+  2. `roots.json` → 失败则 `roots.json.bak`；
+  3. `context_journal.jsonl` 逐行 replay，按 `(at, kind, text)` 去重补全会话上下文并保留最近 40 条；
+  4. `recover_contexts()` 从已加载的任务记录/root `shared_context` 补齐缺失条目（按 `(kind,text)` 合并、时间排序、保留 40 条）并回写快照。
+- **Planner history 恢复**：`on_trigger` 在写入本轮 request 前读取 `conversation_journal(conversation_id)`，把 IM `history` 中缺失的持久化条目按文本去重补入（最多 15 条，总 ≤45）。即使 IM 历史丢失，Planner 仍能从 orchestrator journal 看到此前对话/任务上下文。
+- **重启修复**：加载 roots 时回退 Running 节点、归终态残留节点、补齐时间戳（规则见 §2.3）；`context_journal` replay 后重新物化 `contexts.json`。
+- **前端一致性**：im-service 每次启动生成新的 `instance_id` 放在 `/api/bootstrap` 与 WS `hello`；Web 检测到变化自动重拉 bootstrap，避免展示旧实例消息。
+- **原生会话**（opencode/codex/dsh）不被 orchestrator 写入；gateway 自动链路只读；显式导入通过 `ContextBridge::inject_session` 写入指定目标目录，详见 [CONTEXT-LAYER.md](CONTEXT-LAYER.md)。
+
+### 4.3 备份与恢复
+
+- `start-all.ps1 -Fresh`：清理前把各服务 `artifacts/data`（以及 gateway workspaces）复制到 `.run/backups/<timestamp>/...`，不再静默清空。
+- `pwsh scripts/start-all.ps1 -RestoreBackup latest` 或 `-RestoreBackup <目录>`：启动前从备份恢复全部数据目录，再启动服务。
+- 普通重启（不带 `-Fresh`）：原样加载所有数据，Planner 上下文不丢。
+
+## 5. 配置
+
+### 5.1 启动脚本
 
 ```powershell
-# 默认：真实 opencode ACP planner + worker
-pwsh scripts/start-all.ps1
-pwsh scripts/start-all.ps1 -Fresh
+pwsh scripts/start-all.ps1 [-Fresh] [-NoBuild] [-Deterministic] [-StepDelayMs 60]
+pwsh scripts/stop-all.ps1 [-Quiet]
+pwsh scripts/start-all.ps1 -Fresh -RestoreBackup latest
+```
 
-# 确定性模式：mock ACP agent，仍走真实 orchestrator->AcpAgent->gateway->bridge->ACP stdio
-pwsh scripts/start-all.ps1 -Fresh -Deterministic -StepDelayMs 60
+- `-Fresh`：备份后清理数据与 workspace；`-NoBuild`：跳过 `cargo build`；`-Deterministic`：mock ACP agent（不调用模型，仍走真实 Agent/ACP 链路，见下）。
+- 启动自动探测局域网 IP（优先 `192.168.*`，可用 `SUPER_AGENT_LAN_IP` 覆盖）；`im-service` 与 `artifact-service` 默认绑定 `0.0.0.0:8081/8084`，其他内部服务保持 `127.0.0.1`；启动日志打印本机与 LAN Web 地址、产物公开地址。
+
+### 5.2 环境变量
+
+| 作用域 | 变量 | 默认 | 说明 |
+|---|---|---|---|
+| orchestrator | `ACP_GATEWAY_URL` | `http://127.0.0.1:8085` | ACP gateway；空/`off`/`none`/`0` 时无 Agent 可执行 |
+| orchestrator | `PLANNER_AGENT` / `WORKER_AGENT` | `opencode` | Planner/Worker 内置绑定 ACP 适配器 id |
+| orchestrator | `ACP_PLANNER_MODEL` / `ACP_WORKER_MODEL` | 未设 | AgentDefinition 模型覆盖 |
+| orchestrator | `PLANNER_INSTRUCTIONS` / `WORKER_INSTRUCTIONS` | 未设 | 覆盖默认 Persona 的全局 instructions |
+| orchestrator | `AGENT_DEFAULT` / `AGENT_FALLBACKS` | 派生 `acp:<WORKER_AGENT>` / 未设 | 默认 Agent 执行绑定 / 有序回退链（`off/none/-` 关闭） |
+| orchestrator | `ACP_AGENTS_CONFIG` | 未设 | 追加/特化 ACP Agent 绑定 JSON（示例 `scripts/examples/orchestrator-agents.json`） |
+| orchestrator | `ORCH_MAX_ATTEMPTS` / `ORCH_RETRY_DELAY_MS` / `ORCH_SWEEP_MS` | `3` / `400` / `1000` | 节点自动重试次数、退避、waker 扫描 |
+| orchestrator | `ORCH_DATA_DIR` / `IM_URL` / `ARTIFACT_URL` / `WORKITEM_URL` | `projects/agent-orchestrator/artifacts/data` / `:8081` / `:8084` / `:8087` | 数据目录与依赖服务 |
+| gateway | `ACP_BRIDGE_URL` / `GATEWAY_BIND` | `http://127.0.0.1:8086` / `127.0.0.1:8085` | bridge 地址与监听 |
+| gateway | `PLANNER_AGENT` / `WORKER_AGENT` / `ACP_PLANNER_MODEL` / `ACP_WORKER_MODEL` | `opencode` / `opencode` / 未设 / 未设 | 角色默认绑定与模型（请求/头优先） |
+| gateway | `GATEWAY_WORKSPACE_ROOT` / `GATEWAY_DATA_DIR` | `projects/acp-gateway/artifacts/workspaces` / `.../data` | 工作区根、运行/部署数据 |
+| gateway | `GATEWAY_PLANNER_TIMEOUT_MS` | `120000`（5s–600s） | planner 单次 ACP 超时 |
+| gateway | `GATEWAY_WORKER_TIMEOUT_MS` / `GATEWAY_WORKER_IDLE_TIMEOUT_MS` | `1800000` / `180000` | worker 绝对安全网 / 无进展空闲超时 |
+| gateway | `GATEWAY_WORKER_BUDGET_MS` / `GATEWAY_WORKER_HARD_CAP_MS` | `1800000` / `14400000` | 软预算（80% 告警，不杀）/ 硬上限（0=不限） |
+| gateway | `GATEWAY_PLANNER_MAX_ATTEMPTS` / `GATEWAY_MAX_WORKER_RUNS` | `2`（1–3）/ `4`（1–16） | planner 非法输出重试 / 并发 worker 上限 |
+| gateway | `GATEWAY_DEPLOY_HEALTH_TIMEOUT_MS` | `20000` | 部署健康检查窗口 |
+| bridge | `BRIDGE_BIND` / `BRIDGE_DATA_DIR` / `BRIDGE_DEFAULT_AGENT` | `127.0.0.1:8086` / `projects/acp-bridge/artifacts/data` / `opencode` | 监听、数据、默认适配器 |
+| bridge | `BRIDGE_AGENTS_CONFIG` | 未设（内置 opencode） | 追加 ACP 适配器 JSON（`scripts/examples/agents.json` / `mock-agents.json`） |
+| bridge | `BRIDGE_DEFAULT_TIMEOUT_MS` / `BRIDGE_MAX_TIMEOUT_MS` | `3600000` / `86400000` | ACP run 默认超时 / 上限（1s–24h） |
+| bridge | `ACP_OPENCODE_COMMAND` / `ACP_OPENCODE_ARGS` | 自动解析 / `acp` | opencode 启动覆盖 |
+| bridge | `MOCK_AGENT_DELAY_MS` | `0` | mock ACP agent 执行前延迟 |
+| context | `OPENCODE_STORAGE_DIR` / `CODEX_SESSIONS_DIR` / `DSH_SESSIONS_DIR` / `MOCK_CONTEXT_DIR` | 各 agent 默认 / 临时目录 | 原生会话根覆盖 |
+| im | `IM_BIND` / `IM_DATA_DIR` / `ORCHESTRATOR_URL` / `IM_TRIGGER_TIMEOUT_MS` | start-all 设 `0.0.0.0:8081` / `projects/im-service/artifacts/data` / `http://127.0.0.1:8082`；触发超时代码默认 `120000`（start-all 设 `180000`） | 监听、数据、编排器地址、触发超时 |
+| artifact | `ARTIFACT_BIND` / `ARTIFACT_DATA_DIR` / `ARTIFACT_PUBLIC_URL` | start-all 设 `0.0.0.0:8084` / `projects/artifact-service/artifacts/data` / `http://<LAN-IP>:8084` | 监听、数据、公开下载地址 |
+| LAN | `SUPER_AGENT_LAN_IP` | 自动检测 | 指定 start-all 使用的 LAN IP |
+
+**确定性模式**：`-Deterministic` 设置 `BRIDGE_AGENTS_CONFIG=scripts/examples/mock-agents.json`、`BRIDGE_DEFAULT_AGENT=PLANNER_AGENT=WORKER_AGENT=mock`、`AGENT_DEFAULT=acp:mock`、`AGENT_FALLBACKS=off`、`MOCK_AGENT_DELAY_MS=<StepDelayMs>`，无需模型 key。
+
+## 6. 运行与常用命令
+
+```powershell
+# 启动/停止（真实 opencode）
+pwsh scripts/start-all.ps1 -Fresh
 pwsh scripts/stop-all.ps1
 
-# 验证
+# 常用查询
+Invoke-RestMethod http://127.0.0.1:8082/api/agents
+Invoke-RestMethod http://127.0.0.1:8082/api/contexts/c_agent
+Invoke-RestMethod http://127.0.0.1:8082/api/runtime
+Invoke-RestMethod http://127.0.0.1:8086/api/acp/live
+
+# 确定性栈
+pwsh scripts/start-all.ps1 -Fresh -Deterministic -StepDelayMs 60
 pwsh scripts/e2e-smoke.ps1
 pwsh scripts/verify-interactions.ps1 -NoBuild
 node scripts/ui-check.mjs
 node scripts/ws-check.mjs
+
+# 真实 ACP 回归
 pwsh scripts/verify-opencode.ps1 -NoBuild
-pwsh scripts/verify-todolist.ps1 -NoBuild
+pwsh scripts/verify-todolist.ps1 -NoBuild     # 约 21 分钟，含自动部署 + SQLite CRUD
+
+# 备份恢复
+pwsh scripts/start-all.ps1 -RestoreBackup latest
 ```
 
-### 8.2 环境变量
+## 7. 验证与证据
 
-| 作用域 | 变量 | 默认 | 说明 |
-|---|---|---|---|
-| bridge | `BRIDGE_AGENTS_CONFIG` | 内置 `opencode` | 追加/覆盖 ACP 适配器 JSON（示例 `scripts/examples/agents.json` / `mock-agents.json`） |
-| bridge | `BRIDGE_DEFAULT_AGENT` / `BRIDGE_BIND` / `BRIDGE_DATA_DIR` | `opencode` / `127.0.0.1:8086` / `projects/acp-bridge/artifacts/data` | 默认适配器、监听、运行日志目录 |
-| bridge | `ACP_OPENCODE_COMMAND` / `ACP_OPENCODE_ARGS` | 自动解析 | opencode 启动命令/参数覆盖 |
-| bridge | `MOCK_AGENT_DELAY_MS` | `0` | mock ACP agent 执行前延迟（测试观察 running/pending 窗口） |
-| gateway | `PLANNER_AGENT` / `WORKER_AGENT` | `opencode` | 默认角色绑定适配器 |
-| gateway | `ACP_PLANNER_MODEL` / `ACP_WORKER_MODEL` | 未设 | 默认模型覆盖（请求/头优先） |
-| gateway | `GATEWAY_PLANNER_TIMEOUT_MS` / `GATEWAY_WORKER_TIMEOUT_MS` | `120000` / `600000` | 角色超时 |
-| gateway | `GATEWAY_PLANNER_MAX_ATTEMPTS` / `GATEWAY_MAX_WORKER_RUNS` | `2` / `4` | planner 校验重试次数 / 并发 worker 闸门 |
-| gateway | `GATEWAY_WORKSPACE_ROOT` / `GATEWAY_DATA_DIR` / `GATEWAY_DEPLOY_HEALTH_TIMEOUT_MS` | `projects/acp-gateway/artifacts/workspaces` / `.../data` / `20000` | 工作区根、运行/部署数据、部署健康检查等待 |
-| gateway | `ACP_BRIDGE_URL` / `GATEWAY_BIND` | `http://127.0.0.1:8086` / `127.0.0.1:8085` | bridge 地址、监听 |
-| orchestrator | `ACP_GATEWAY_URL` / `AGENT_DEFAULT` / `AGENT_FALLBACKS` | `http://127.0.0.1:8085` / 派生 `acp:<WORKER_AGENT>` / 未设 | Agent 池网关、默认绑定、回退链 |
-| orchestrator | `PLANNER_AGENT` / `WORKER_AGENT` | `opencode` | 内置 Agent 绑定适配器 |
-| orchestrator | `ACP_PLANNER_MODEL` / `ACP_WORKER_MODEL` | 未设 | Planner/Worker AgentDefinition 模型 |
-| orchestrator | `PLANNER_INSTRUCTIONS` / `WORKER_INSTRUCTIONS` | 未设 | AgentDefinition 附加指令（注入 prompt） |
-| orchestrator | `ACP_AGENTS_CONFIG` | 未设 | 追加/特化 ACP Agent 绑定 JSON（示例 `scripts/examples/orchestrator-agents.json`） |
-| orchestrator | `ORCH_MAX_ATTEMPTS` / `ORCH_RETRY_DELAY_MS` / `ORCH_SWEEP_MS` | `3` / `400` / `1000` | 节点重试次数、重试退避、waker 扫描间隔 |
-| orchestrator | `ORCH_DATA_DIR` / `IM_URL` / `ARTIFACT_URL` / `WORKITEM_URL` | `projects/agent-orchestrator/artifacts/data` / `:8081` / `:8084` / `:8087` | 数据目录与依赖服务 |
-| context | `OPENCODE_STORAGE_DIR` / `CODEX_SESSIONS_DIR` / `DSH_SESSIONS_DIR` / `MOCK_CONTEXT_DIR` | 各 agent 用户目录 / 临时目录 | 覆盖 `agent-context` 原生会话存储根（测试/隔离） |
-| im | `IM_DATA_DIR` / `ORCHESTRATOR_URL` / `IM_TRIGGER_TIMEOUT_MS` | `projects/im-service/artifacts/data` / `http://127.0.0.1:8082` / `180000` | IM 数据、编排器地址、触发超时 |
+> 单测/静态检查为当前工作树最新结果（2026-12-27）；端到端数字为 2026-12-26 基线实测（主链路覆盖）；新增的 WAL/恢复、运行实况、空闲超时/cancel/RESUME 由本轮新增单测及针对性实测覆盖。完整日志在 `.run/`（不入库）。
 
-`start-all.ps1 -Deterministic` 会设置 `BRIDGE_AGENTS_CONFIG=scripts/examples/mock-agents.json`、`BRIDGE_DEFAULT_AGENT=PLANNER_AGENT=WORKER_AGENT=mock`、`AGENT_DEFAULT=acp:mock`、`AGENT_FALLBACKS=off`，不需要任何模型 key。
+### 7.1 单元/集成与静态检查
 
-## 9. 持久化与恢复
-
-| 服务 | 文件 | 说明 |
-|---|---|---|
-| orchestrator | `roots.json` | root 列表（含节点、bundle、`shared_context`）；重启时把遗留 running 节点回退为 pending 以便重新调度 |
-| orchestrator | `contexts.json` | 会话共享上下文板（最近 40 条/会话） |
-| orchestrator | `events.jsonl` | 追加式审计事件：`plan.decided`、`plan.failed`、`root.created`、`node.started`、`node.completed`、`node.retry_scheduled`、`node.failed`、`agent.fallback`、`root.verify_ready`、`root.closed`、`root.failed`、`root.cancelled`、`acceptance.accepted/rejected`、`workitem.sync_failed` 等 |
-| gateway | `runs.jsonl`、`gateway-runs.jsonl`、`deployments.json`、`workspaces/<root_id>/` | 运行审计、部署记录、每-root 共享工作区与 `AGENT_CONTEXT.md` |
-| bridge | `runs.jsonl` | ACP 运行记录与 session id |
-| artifact | `artifacts.json` + 内容文件 | SHA-256 存储 |
-| workitem | `tickets.json`、`relations.json`、`events.jsonl` | 工单/关系与审计 |
-| im | `state.json` | 会话、消息、seed 数据 |
-
-`start-all.ps1 -Fresh` 清理各服务 `artifacts/data` 与 gateway `artifacts/workspaces`（清理失败只告警，不阻断）。
-
-## 10. 验证与证据
-
-> 最近一次更新：2026-12-26。以下结果均来自本次 Agent 抽象 + 上下文层重构后的实际运行；完整日志在 `.run/`（不入库）。
-
-### 10.1 单测与静态检查
-
-- `cargo test --workspace`：**63 passed / 0 failed**（`projects/agent` 4、`agent-context` 5、`acp-agent` 3、`acp-gateway` 19、`acp-bridge` 5、`agent-orchestrator` 12、workitem 5、im 4、artifact 2、contracts 2、web-client 1、super-agent 1）。
+- `cargo test --workspace`：**70 passed / 0 failed**。
+  - `agent-orchestrator` 15（含 `/api/runtime` 聚合、任务记录重建、context journal replay、DAG/ready、planner job）
+  - `acp-gateway` 20（含 `/api/live`、空闲超时/取消后 RESUME、上下文注入/产物/checks/deploy）
+  - `acp-bridge` 6（含 live/cancel、真实 stdio mock 会话/权限/工具、超时终止、PATH/.cmd）
+  - `im-service` 6（含 WAL 重放、快照备份、卡片 history）
+  - `agent-context` 5、`acp-agent` 3、`agent` 4、`workitem` 5、`artifact` 2、`contracts` 2、`web-client` 1、`super-agent` 1
 - `cargo clippy --workspace --all-targets`：**0 warnings**。
 
-### 10.2 确定性端到端（mock ACP agent，真实 Agent/Context/ACP 链路）
+### 7.2 确定性端到端（mock ACP agent，真实 gateway/bridge/ACP 链路）
 
 | 命令 | 覆盖 | 结果 |
 |---|---|---|
-| `pwsh scripts/start-all.ps1 -Fresh -NoBuild -Deterministic -StepDelayMs 60` | 启动 6 服务；`/api/agents` 暴露 `acp:mock`、planner + worker 两个 AgentDefinition | 启动成功（`Agent pool default: acp:mock`、`registered ACP agents: acp:mock`） |
-| `pwsh scripts/e2e-smoke.ps1` | 健康 + `/api/agents`（`agent/v1`、planner/worker 定义）+ bridge 适配器；reply/confirm/plan；4 节点 DAG 产物/工单关系/trace；人工驳回→返工→接受；群聊规则；共享上下文板（request/plan/node_result/rejection/acceptance；`AGENT_CONTEXT.md`）；事件/工单审计 | **76 checks PASS**（`.run/final-e2e-smoke.log`，exit 0；同轮 UI 28 checks、WS PASS，interactions 56 checks） |
-| `pwsh scripts/verify-interactions.ps1 -NoBuild` | 交互矩阵：单聊/群聊/@触发；reply/confirm/plan；auto/rule/human 验收；pending→rejected→pending→accepted；cancel；共享上下文板含 request/reply/confirm/plan/node_result/rejection/acceptance/cancel；root 快照；`AGENT_CONTEXT.md`；事件/工单审计 | **Interactions E2E PASSED: 56 checks** |
-| `node scripts/ui-check.mjs` | Web UI 首页/工作台/DAG/交付/卡片/历史；截图写入 `docs/assets/ui-*.png` | **28 checks PASSED**，6 张截图 |
+| `start-all.ps1 -Fresh -NoBuild -Deterministic -StepDelayMs 60` | 6 服务健康；`/api/agents` 暴露 `acp:mock` + planner/worker AgentDefinition | 启动成功 |
+| `scripts/e2e-smoke.ps1` | `/api/agents`、reply/confirm/plan、4 节点 DAG/产物/工单关系/trace、人工驳回→返工→接受、群聊、共享上下文板、`AGENT_CONTEXT.md`、事件/审计 | **76 checks PASS** |
+| `scripts/verify-interactions.ps1 -NoBuild` | 单聊/群聊/@触发、自动/规则/人工验收、pending→rejected→pending→accepted、cancel、上下文 board 全 kind、root 快照、`AGENT_CONTEXT.md`、审计 | **56 checks PASS** |
+| `node scripts/ui-check.mjs` | Web 首页/工作台/交互式 DAG/卡片/**运行实况** overlays；截图写入 `docs/assets/` | **PASS**（7 张截图，新增 `ui-07-runtime.png`） |
 | `node scripts/ws-check.mjs` | WebSocket hello + 用户 `message.created` + Agent 回复广播 | **PASS** |
 
-> 说明：本轮为修复 `e2e-smoke.ps1` 的上下文断言后重新启动确定性栈运行的结果，日志以 `E2E API smoke passed` 结束（exit=0）。
+### 7.3 真实 opencode 基线
 
-### 10.3 真实 opencode 端到端
-
-`pwsh scripts/verify-opencode.ps1 -NoBuild`（opencode v2.6.7，真实 `opencode acp` planner + worker，结果见 `.run/final-verify-opencode.log`，root `wi_be42495c7cbe`）：
+`verify-opencode.ps1 -NoBuild`（opencode v2.6.7，真实 `opencode acp` planner + worker，root `wi_be42495c7cbe`）：
 
 - **opencode E2E PASSED: 62 checks**；
-- `/api/agents`：`spi=agent/v1`、`default_agent=acp:opencode`、仅注册 `acp:opencode` 且健康、无 fallback；definitions 含 `planner:opencode[planner]` + `worker:opencode[worker]`（`shared_context=true`）；
-- planner 由真实 opencode 在约 **10.9s** 创建 root，root 约 **43.4s** 关闭；2 节点动态 DAG，7 次真实工具调用，7 项 worker checks 全部通过，2 个产物（`hello.js`、`README.md`）与工作区文件一致；
-- 3 次 gateway 运行（1 planner + 2 worker）全部 `done`，acp-bridge 记录 3 个真实 `ses_...` ACP 会话；
-- 无 `agent.fallback`；共享上下文：root `shared_context` 含 request/plan/node_result，`/api/contexts/c_agent` 含 planner + worker 条目，工作区 `AGENT_CONTEXT.md` 已物化且注入 worker；
-- 工单：root + 2 task 工单、2 parent + 1 blocks 关系、ready 为空；IM Work/Delivery 卡片与审计事件完整。
+- `/api/agents`：`agent/v1`、默认 `acp:opencode`、仅注册并健康 `acp:opencode`、无 fallback；definitions `planner:opencode[planner]` + `worker:opencode[worker]`，`shared_context=true`；
+- planner 约 **10.9s** 创建 root，root 约 **43.4s** 关闭；2 节点动态 DAG，**7 次真实工具调用**，**7 项 worker checks** 通过，2 个产物（`hello.js`、`README.md`）与下载/工作区一致；
+- 3 次 gateway 运行（1 planner + 2 worker）`done`，bridge 3 个真实 `ses_...` ACP 会话；无 `agent.fallback`；
+- root `shared_context` 含 request/plan/node_result，`/api/contexts/c_agent` 含 planner+worker 条目，工作区 `AGENT_CONTEXT.md` 已物化并注入 worker；
+- 工单：root + 2 task、2 parent + 1 blocks、ready 空；IM Work/Delivery 卡与审计完整。
 
-### 10.4 TodoList 全栈验收（基线记录）
+### 7.4 TodoList 全栈（基线记录，未在最新分支重跑）
 
-ACP-only 基线（commit `4156be4`，当时尚未引入 Agent/Context 分层）上，`pwsh scripts/verify-todolist.ps1 -NoBuild` 使用真实 opencode 通过 **69 checks**：群聊 `@超级助手` 提出 TodoList 全栈需求 → 7 节点动态 DAG（design_spec, backend_build, frontend_build, tests, deploy, deploy_verify, docs）→ 108 次工具调用 / 13 个交付物 / 11 个 ACP 会话 / 无 fallback → gateway 自动部署 `http://127.0.0.1:18420`（`/api/health` 健康）、SQLite `data/todos.db` 持久化、CRUD/前端/删除验证通过、工单/关系/卡片/审计通过。
+commit `4156be4` 的 ACP-only 基线上，`verify-todolist.ps1 -NoBuild` 使用真实 opencode 通过 **69 checks**：群聊 `@超级助手` 提出 TodoList 全栈需求 → 7 节点动态 DAG → 108 次工具调用 / 13 个产物 / 11 个 ACP 会话 / 无 fallback → 自动部署 `http://127.0.0.1:18420`（`/api/health` 健康）→ SQLite `data/todos.db` 持久化、REST CRUD、前端页面、删除校验、工单/关系/卡片/审计全部通过。当前脚本已同步新契约/上下文断言；完整重跑约 21 分钟，尚未在最新工作树执行。
 
-本次重构后已同步更新 `todolist-e2e.mjs`（`/api/agents`、AgentDefinition、共享上下文 + `AGENT_CONTEXT.md` 断言）与 `verify-todolist.ps1`；由于完整运行约 21 分钟，本次未重新执行该最长用例。Agent/Context 路径已由确定性 E2E、interactions 与真实 opencode E2E 覆盖。
-
-### 10.5 UI 截图
+### 7.5 界面截图
 
 | 首页 | 交付工作台 | 待验收 |
 |---|---|---|
@@ -327,16 +274,15 @@ ACP-only 基线（commit `4156be4`，当时尚未引入 Agent/Context 分层）�
 |---|---|---|
 | ![驳回返工](assets/ui-04-reworked.png) | ![接受交付](assets/ui-05-accepted.png) | ![群聊](assets/ui-06-group.png) |
 
-## 11. 边界与后续工作
+运行实况（Agent 池/Persona、实时运行、可点击 DAG、耗时）：
 
-1. **多 ACP agent 真实 E2E**：dsh / Codex ACP adapter / kode 适配器只做了协议握手 smoke（受本机 provider 凭证/模型配置限制），单元测试覆盖适配器注册、模型路由与错误分类；需要凭证就绪后补真实 E2E。
-2. **原生会话导入**：`ContextBridge::inject_session` 已支持 opencode/codex/dsh/mock 跨格式导入并有单测（含 `.zst/.zstd` 解码）；gateway 自动链路只做可选原生读取 + 共享上下文注入，不自动把会话写进用户真实存储（避免意外污染用户 profile）。
-3. **TodoList 全栈复跑**：见 §10.4，脚本已更新，待需要时用真实 opencode 重跑 21 分钟全链路取证。
-4. **可观测性/部署**：当前为本地单机多进程；生产化需要远端 ACP transport、共享工作区存储、鉴权与持久化数据库。
-5. **上下文长度**：共享上下文板按会话/root 各保留最近 40 条并受 12000 字符预算限制；更长的项目记忆可接入摘要/向量检索。
+![运行实况](assets/ui-07-runtime.png)
 
-## 12. 参考
+## 8. 边界与后续工作
 
-- [AGENT-ARCHITECTURE.md](AGENT-ARCHITECTURE.md) · [CONTEXT-LAYER.md](CONTEXT-LAYER.md) · [ACP-RUNTIME.md](ACP-RUNTIME.md)
-- [ARCHITECTURE-DIAGRAM.md](ARCHITECTURE-DIAGRAM.md) · [SEQUENCE.md](SEQUENCE.md) · [WORKER-DESIGN.md](WORKER-DESIGN.md)
-- [ARCHITECTURE.md](ARCHITECTURE.md) · [CONVENTIONS.md](CONVENTIONS.md) · [projects/README.md](../projects/README.md)
+1. **长任务续跑**：已实现 idle/budget/hard-cap 监督、bridge cancel、部分产物回收、`RESUME_<key>.md` 检查点与下一 attempt prompt 续跑；未实现 ACP `session/load` 会话级续跑、bridge 异步 202 run、失败自动拆子节点。
+2. **多 ACP agent 真实 E2E**：dsh / codex-acp / kode 已具备适配器注册与握手验证；真实任务需本机凭证/模型配置。
+3. **TodoList 全栈复跑**：脚本已更新，待以真实 opencode 全链路重跑取证。
+4. **原生会话**：`inject_session` 支持 opencode/codex/dsh/mock 跨格式导入与 `.zst/.zstd` 解码；自动链路只读不写入用户真实存储。
+5. **生产化**：当前是本地单机多进程；分布式需要远端 ACP transport、共享工作区存储、鉴权、数据库与可观测性后端。
+6. **上下文预算**：上下文板每会话/root 最近 40 条、渲染 12,000 字符上限；更长记忆可接摘要/向量检索。

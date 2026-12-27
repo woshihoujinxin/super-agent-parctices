@@ -15,7 +15,7 @@
 - `2026-12-24-worker-v8-a2a-and-completion-design-zh.md`（v8）— planner ↔ worker 通信、A2A 结论、完成感知
 - `2026-12-24-worker-v9-parallelism-capacity-design-zh.md`（v9）— 并行度与容量控制
 
-> 结论沉淀与仓库映射见 [docs/WORKER-DESIGN.md](../docs/WORKER-DESIGN.md)。
+> 结论沉淀与仓库映射见 [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) 与 [docs/SYSTEM-DESIGN.md](../docs/SYSTEM-DESIGN.md)。
 
 ## 官方参考项目：dsh-superagent-prototype
 

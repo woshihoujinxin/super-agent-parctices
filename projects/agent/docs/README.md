@@ -1,23 +1,22 @@
 # agent（Agent 抽象层）
 
-`projects/agent`（crate `super-agent-agent`）是整个系统的**中心抽象**：Planner 和 Worker 都只是 `AgentJob` 的 role，不是两套 runtime。
+`projects/agent`（`super-agent-agent`）定义系统的中心抽象：**Agent**。Planner 和 Worker 不是两套运行时，而是 `AgentJob` 的两种 role。
 
-## 职责
+## 对外 API
 
-- `trait Agent`：`descriptor()` / `health()` / `execute(&AgentJob) -> AgentOutcome`；
-- `AgentJob::{Planner(PlannerRequest), Worker(ExecuteRequest)}` 与 `AgentOutcome::{Planner(PlannerResponse), Worker(ExecuteResponse)}`，Registry 强制 outcome 与 job role 一致；
-- `AgentDescriptor` / `AgentHealth` / `AgentStatus`：发现与探活；
-- `AgentError { kind: Unavailable|Timeout|Transport|Protocol|Rejected|UnknownAgent|NotConfigured }`：通道失败分类；
-- `AgentRegistry`：注册、默认、hint、有序 fallback、attempts 记录、并发探活、`execute(hint, job)`。
+- `trait Agent { descriptor(); health(); execute(&AgentJob) -> AgentOutcome }`
+- `AgentJob::{Planner(PlannerRequest), Worker(ExecuteRequest)}`
+- `AgentOutcome::{Planner(PlannerResponse), Worker(ExecuteResponse)}`（Registry 强制 outcome.role == job.role）
+- `AgentDescriptor { id: "acp:<agent>", kind, name, description, endpoint?, agent, model? }`
+- `AgentHealth`、`AgentError { kind: Unavailable|Timeout|Transport|Protocol|Rejected|UnknownAgent|NotConfigured }`
+- `AgentRegistry`：注册、`set_default`、`set_fallbacks`、`resolve_chain(hint)`、`execute(hint, &job)`、`statuses()`
 
-## 依赖约束
+## 边界
 
-仅依赖 `super-agent-contracts`（job/outcome DTO）、`serde`、`futures-util`。**不依赖** ACP、HTTP、文件系统或任何具体 agent 工具。ACP 实现位于 [`projects/acp-agent`](../../acp-agent/docs/README.md)。
+- 只依赖 `contracts`、`serde`、`futures-util`；**不依赖** ACP/HTTP/文件系统/上下文存储。
+- 回退语义：只有 `execute` 返回 `Err`（或 outcome role 不匹配）才切到 fallback 链；`Ok(ExecuteResponse)` 的质量失败由应用层重试/返工处理。
+- 本实现（`projects/acp-agent`）见 [acp-agent docs](../../acp-agent/docs/README.md)；选择/回退规则与 `AgentRegistry` 在产品中的位置见 [docs/ARCHITECTURE.md](../../../docs/ARCHITECTURE.md) §7。
 
-## 关键语义
+## 测试
 
-- `execute` 只在 Agent 返回 `Err`（或返回了 role 不匹配的 outcome）时按 fallback 链切换；正常返回的 `ExecuteResponse` 即使 `status!=done`/checks 失败也不回退（由应用层质量闸重试/返工）。
-- 没有默认 Agent/未注册 hint 时返回 `NotConfigured`/`UnknownAgent`；全部失败聚合每个 attempt 的错误。
-- 单测 4 项：默认/hint/fallback 解析、Planner+Worker job 执行、错误与 role 不匹配回退、全部失败聚合与状态探活。
-
-完整设计见 [docs/AGENT-ARCHITECTURE.md](../../../docs/AGENT-ARCHITECTURE.md)。
+`cargo test -p super-agent-agent`（4）：默认/hint/fallback 解析、Planner/Worker job、错误/role 不匹配回退、全失败聚合与探活。

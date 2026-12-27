@@ -20,25 +20,15 @@ projects/web-client/code/
 
 ## 功能
 
-- 三栏布局：会话列表（快捷发起群聊/单聊、未读点、最近消息预览）、聊天流（气泡 + 三类 Agent 卡片）、右侧工作台（DAG、交付摘要、交付物下载、自检结果、**工单组件面板**）。
-- 卡片渲染与操作：
-  - Work DAG 卡：kicker 显示验收策略 + planner 来源（`Agent planner · opencode` / `Agent planner · mock`，`source=acp:*`）、状态 pill、进度条、
-    节点状态/依赖/尝试次数/摘要、**工单号徽标**（根工单/节点 `WO-xxxx`）、**工具 trace chips**（最近 6 步，失败红色高亮，多步折叠为 `+N 步`）、节点工具步数、进行中可取消；
-  - Delivery 卡：摘要、交付物（大小 + SHA-256 前 12 位 + 下载链接）、自检清单、验收策略；
-    待人工验收时出现「接受交付 / 驳回并返工」（驳回用 `prompt` 收集修订意见）；
-  - Confirm 卡：问题 + 可点击提示（点击填入输入框）。
-- 工作台：选中任务的节点列表同样显示 trace chips 与工单号，并展示 planner rationale 说明条、交付摘要/交付物/自检结果；
-  「工单组件 · WorkItem + blocks DAG」面板通过 `GET /api/roots/{id}/tickets`（im-service 代理）加载：root/task 工单、`WO-xxxx`、状态、blocks 前驱、blocks 依赖边与 ready 集合。
-- 快捷指令：根据当前会话是 Agent 单聊 / 含 Agent 群聊 / 普通会话切换；
-  工作台空状态给出流程说明与示例指令（可一键切到 Agent 单聊发送）。
-- 实时：`GET /api/bootstrap` 初始加载 + WebSocket 增量事件按消息 id 幂等 upsert，断线自动重连。
+- 三栏布局：会话列表（快捷发起群聊/单聊、未读点、最近消息预览）、聊天流（气泡 + 三类 Agent 卡片）、右侧工作台（可点击 DAG 图与节点详情、交付摘要/下载、自检结果、工单组件面板、共享上下文/耗时）。
+- **运行实况**：顶部「运行实况」overlay + 工作台实时刷新（每 1.2s 轮询 `/api/runtime`）：Agent 池与 Persona、进行中的 Planner/Worker、实时活动/思考/输出片段/工具调用、任务与节点耗时/预计剩余、可点击 DAG、共享上下文与审计事件；节点详情展示 instruction/Agent/产物/checks/trace。
+- 卡片与操作：Work DAG 卡（来源、进度、节点/尝试/工单号/工具 trace、进行中可取消）；Delivery 卡（产物 SHA-256 前 12 位与下载、自检、接受/驳回返工）；Confirm 卡（问题 + 可点击建议）。失败 root 支持手动重试。
+- 一致性/实时：`/api/bootstrap` 初始加载（带 `instance_id` 检测后端重启并重拉）+ WebSocket 增量事件按消息 id 幂等 upsert。
 - 安全：动态内容统一 `escapeHtml`。
 
 ## 测试
 
 ```powershell
-cargo test -p web-client
+cargo test -p web-client                 # 1 项：三个内嵌资源存在且含关键标记
+node scripts/ui-check.mjs                # 真实浏览器 UI 流程（含运行实况/DAG/卡片），生成 docs/assets/ui-*.png（需全局 Playwright + 本机 Chrome）
 ```
-
-断言三个资源均存在且包含关键标记（页面标题、`.messages` 样式、`/api/bootstrap` 调用）。
-真实浏览器验证脚本：`node scripts/ui-check.mjs`（见根文档，需要全局 Playwright 与本机 Chrome）。

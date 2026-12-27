@@ -4,7 +4,7 @@
 
 **IM 网关 + Web 客户端托管 + 实时广播**（见 [IM 选型](../../../docs/IM-CLIENT-OPTIONS.md)）：
 维护用户/会话/消息，识别哪些消息该唤起 Agent，把 Agent 的进度/交付卡片实时推到前端。
-它是「可替换的 IM 适配器参考实现」，Agent 能力在 orchestrator/runtime，不在这里。
+它是「可替换的 IM 适配器参考实现」，Agent 编排/ACP 执行/共享上下文在 orchestrator、acp-gateway、acp-bridge，不在这里。
 
 ## 接口（默认 `http://127.0.0.1:8081`）
 
@@ -12,15 +12,16 @@
 |------------|------|
 | `GET /`、`/styles.css`、`/app.js` | 内嵌 Web SPA（来自 `web-client` crate） |
 | `GET /health` | 健康检查（用户/会话/消息数、WS 订阅数） |
-| `GET /api/bootstrap` | 种子数据：`me`、`agent_id`、`users`、`conversations`、各会话最近 80 条 `recent_messages` |
+| `GET /api/bootstrap` | 种子数据：`me`、`agent_id`、`instance_id`、`users`、`conversations`、各会话最近 80 条 `recent_messages` |
 | `GET /api/users` | 用户列表 |
 | `POST /api/conversations` | `{kind:"direct"|"group", title, member_ids}`；自动补 `u_me`；单聊按成员集合去重 |
 | `GET /api/conversations/{id}/messages` | 会话消息 |
-| `POST /api/conversations/{id}/messages` | `{sender_id, content}` → 落库、广播 `message.created`、按规则异步触发 Agent；触发时附带最近 10 条 `history: HistoryTurn[]` 供 planner agent 理解上下文 |
+| `POST /api/conversations/{id}/messages` | `{sender_id, content}` → 落库（WAL journal fsync + 快照）、广播 `message.created`、按规则异步触发 Agent；触发时附带最近 30 条 `history: HistoryTurn[]`，卡片消息展开为问题/hints、任务节点状态、交付摘要供 planner 理解上下文 |
 | `POST /api/agent/actions` | 代理到 orchestrator `POST /api/actions`，透传状态码与响应体 |
 | `GET /api/roots/{id}/tickets` | 代理 orchestrator（再代理 workitem-service）的工单 + DAG 图，供 Web 工作台「工单组件」面板使用 |
+| `GET /api/runtime` | 代理 orchestrator `/api/runtime` 运行实况聚合，供 Web 同源轮询 |
 | `POST /internal/agent/events` | 接收 `AgentFeedback`：新建 Agent 消息或原地更新消息（`message_id` 存在时）并广播 |
-| `GET /ws` | WebSocket：`hello`、`message.created`、`message.updated`、`conversation.created` |
+| `GET /ws` | WebSocket：`hello`（含 `instance_id`，前端据此发现服务端重启/重置并重新 bootstrap）、`message.created`、`message.updated`、`conversation.created` |
 
 ## Agent 触发规则
 
@@ -38,8 +39,8 @@
 
 | 变量 | 默认 | 说明 |
 |------|------|------|
-| `IM_BIND` | `127.0.0.1:8081` | 监听地址 |
-| `IM_DATA_DIR` | `projects/im-service/artifacts/data` | `state.json` 持久化目录 |
+| `IM_BIND` | `127.0.0.1:8081`（`start-all.ps1` 默认设为 `0.0.0.0:8081` 供局域网访问） | 监听地址 |
+| `IM_DATA_DIR` | `projects/im-service/artifacts/data` | 持久化目录：`state.json`（+`.bak`，原子写+sync）、`journal.jsonl`（追加式 WAL，先 fsync 再写快照；加载按 snapshot→bak→journal replay 恢复） |
 | `ORCHESTRATOR_URL` | `http://127.0.0.1:8082` | 触发与动作转发目标 |
 | `IM_TRIGGER_TIMEOUT_MS` | `120000` | 触发请求超时（planner agent 首次调用可能 10–30s）；失败时向会话补一条 Agent 错误消息 |
 
@@ -50,5 +51,4 @@ cargo run -p im-service
 cargo test -p im-service
 ```
 
-单测覆盖：bootstrap 种子数据 + `/` 返回 SPA；触发规则（单聊/群聊提及/普通会话/Agent 自身）；
-Feedback 新建与原地更新；单聊去重。
+6 个单测：bootstrap 种子数据 + `/` 返回 SPA；触发规则；Feedback 新建与原地更新；单聊去重；卡片详情 history 渲染；持久化/备份回退/删除快照后 `journal.jsonl` 重放恢复消息。
