@@ -1738,3 +1738,64 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .modal { overflow-y: auto; }
   .mention-popup { left: 4px; right: 4px; }
 }
+
+/* ==========================================================================
+   Agent settings (persona), bulk people import, mobile refinement
+   ========================================================================== */
+
+.member-row-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex: 0 0 auto; margin-left: auto; flex-wrap: wrap; }
+.member-row-actions .member-action { min-width: 58px; }
+
+.import-box { margin-top: 4px; border-top: 1px dashed var(--line); padding-top: 7px; }
+.import-box summary { cursor: pointer; font-size: 11.5px; font-weight: 600; color: var(--accent-deep); }
+.import-box[open] summary { margin-bottom: 6px; }
+.import-textarea {
+  width: 100%;
+  resize: vertical;
+  font-family: var(--mono) !important;
+  font-size: 11.5px !important;
+  line-height: 1.5;
+  margin-bottom: 6px;
+  min-height: 84px;
+}
+.import-result { font-size: 11px; color: var(--ink-soft); margin-top: 6px; line-height: 1.5; word-break: break-word; }
+.import-result:empty { display: none; }
+
+.modal-agent { width: min(560px, 100%); max-height: min(92vh, 860px); display: flex; flex-direction: column; }
+.modal-agent .modal-body { overflow-y: auto; }
+.agent-settings-meta { font-size: 11px; color: var(--ink-faint); font-family: var(--mono); margin-bottom: 2px; word-break: break-all; }
+.agent-settings-body .text-input { width: 100%; }
+.agent-persona-input { resize: vertical; min-height: 132px; line-height: 1.55; font-size: 12.5px; }
+.agent-settings-note {
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--ink-faint);
+  background: var(--panel-soft);
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  padding: 7px 9px;
+  margin-top: 8px;
+}
+
+@media (max-width: 900px) {
+  .chat-header { gap: 7px; }
+  .chat-header-actions { gap: 0; }
+  .chat-header-actions .header-action { padding: 0 7px; min-width: 34px; justify-content: center; }
+  .mention-trigger { width: 30px; height: 30px; }
+  #send-btn { padding: 8px 11px; }
+}
+
+@media (max-width: 620px) {
+  .member-row { flex-wrap: wrap; row-gap: 7px; }
+  .member-row-actions { width: 100%; padding-left: 39px; justify-content: flex-end; }
+  .member-row-actions .member-action { min-width: 64px; }
+  .agent-settings-body .field-label { margin-top: 9px; }
+}
+
+@media (max-width: 620px) {
+  .member-row { flex-wrap: nowrap; }
+  .member-row-actions { width: auto; padding-left: 0; flex-wrap: nowrap; gap: 5px; }
+  .member-row-actions .member-action { min-width: 0; padding: 5px 8px; font-size: 11.5px; white-space: nowrap; }
+  .member-row-main { min-width: 0; }
+  .member-row-name, .member-row-title { overflow-wrap: anywhere; }
+}

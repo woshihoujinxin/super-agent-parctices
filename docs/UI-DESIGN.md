@@ -102,19 +102,23 @@
 | `projects/web-client/code/web/index.html` | 语义化三栏外壳、抽屉按钮/遮罩、图标 SVG、全屏 sheet 的 dialog 语义、成员/添加 Agent 弹窗、@ 成员弹层 |
 | `projects/web-client/code/web/styles.css` | 统一 token + 基础组件 + 响应式抽屉 + 运行实况/DAG/回放样式 + 成员/提及样式 |
 | `projects/web-client/code/web/app.js` | 分组会话、卡片 SVG 图标、日期分隔、外壳状态机、保留工作台滚动位置、@ 自动补全、成员/Agent 注册、多 Agent 展示 |
-| `projects/im-service/code/src/lib.rs` | 用户/Agent 注册、群成员增删、`@` 解析与多 Agent 触发、`AgentFeedback.agent_user_id` 归属 |
-| `projects/agent-orchestrator/code/src/engine.rs` | `RootWork.agent_user_id` 贯通所有进度/交付/错误反馈 |
+| `projects/im-service/code/src/lib.rs` | 用户/Agent 注册、批量导入、`PATCH /api/agents/{id}`（人设/绑定）、群成员增删、`@` 解析与多 Agent 触发、`AgentFeedback.agent_user_id` 归属 |
+| `projects/agent-orchestrator/code/src/engine.rs` | `RootWork.agent_user_id` 反馈归属、`RootWork.agent_instructions` 人设注入 Planner/Worker prompt |
 | `projects/feishu-h5/code/web/styles.css` | 对齐统一 token（`#3370ff` / 中性色 / 圆角 / 语义色） |
 | `scripts/ui-check.mjs` | 原有端到端 UI 流程（卡片/验收/群聊/运行实况） |
 | `scripts/ui-layout-check.mjs` | 桌面三栏折叠、平板抽屉、移动端抽屉与全屏运行实况、运行实况三视图切换、无横向溢出、无 console error |
-| `scripts/ui-collab-check.mjs` | 添加同事/Agent、群成员增删、@ 弹层筛选与选择、@ 人类不触发、@ 多 Agent 各自触发、自定义 Agent 单聊 |
+| `scripts/ui-collab-check.mjs` | 添加同事/Agent、CSV 批量导入、Agent 人设设置、群成员增删、@ 弹层筛选与选择、@ 人类不触发、@ 多 Agent 各自触发、自定义 Agent 单聊、390px 手机端弹窗/人设/@ 回归 |
+| `scripts/import-people.ps1` + `scripts/examples/people.csv` | 从 CSV（`name,title`）批量导入人类成员，调用 `POST /api/users/import` |
 
 ```powershell
 # 确定性栈（全新数据）
 pwsh scripts/start-all.ps1 -Fresh -Deterministic -StepDelayMs 60
-node scripts/ui-collab-check.mjs    # 3 张截图：ui-17..ui-19（需在全新栈上先跑）
+node scripts/ui-collab-check.mjs    # 7 张截图：ui-17..ui-23（需在全新栈上先跑）
 node scripts/ui-check.mjs           # 7 张截图：ui-01..ui-07
 node scripts/ui-layout-check.mjs    # 6 张截图：ui-11..ui-16
+
+# 批量导入同事（人类成员）
+pwsh scripts/import-people.ps1 -Csv scripts/examples/people.csv
 ```
 
 | 截图 | 说明 |
@@ -130,6 +134,10 @@ node scripts/ui-layout-check.mjs    # 6 张截图：ui-11..ui-16
 | `docs/assets/ui-17-members-modal.png` | 群成员弹窗：当前成员 / 添加已有成员 / 创建同事与 Agent |
 | `docs/assets/ui-18-mention-popup.png` | 输入 `@` 弹出成员列表（Agent 优先，含人类与自定义 Agent） |
 | `docs/assets/ui-19-multi-agent.png` | 一条消息 `@` 两个 Agent 后各自生成任务，卡片按 Agent 身份归属 |
+| `docs/assets/ui-20-agent-settings.png` | Agent 设置弹窗：名字 / 职责 / ACP 执行后端 / 人设 Persona |
+| `docs/assets/ui-21-mobile-members.png` | 390px 手机：群成员弹窗（成员、设置人设、移除/添加） |
+| `docs/assets/ui-22-mobile-mention.png` | 390px 手机：`@` 成员弹层与输入区 |
+| `docs/assets/ui-23-mobile-agent-settings.png` | 390px 手机：Agent 设置 / 人设弹窗 |
 
 ## 7. 协作能力：成员、Agent 与 @
 
@@ -137,13 +145,16 @@ node scripts/ui-layout-check.mjs    # 6 张截图：ui-11..ui-16
 
 - 侧栏「添加 Agent / 同事」打开全局创建弹窗：
   - **添加同事**：`POST /api/users {name, title?}` 创建人类成员（名字唯一、不含空格/@、≤24 字）。
-  - **添加 Agent**：`POST /api/agents {name, title?, acp_agent?}` 创建独立 Agent 身份；`acp_agent` 从 `/api/runtime` 的已注册 ACP 适配器里选（`mock` / `opencode` / `codex` / `dsh` ...），留空则跟随默认执行后端。
-- 创建后立刻广播 `user.created`，后续在「发起群聊 / 发起单聊」弹窗里即可选到；`JournalEvent::User` 会写入 WAL journal 并在重启后恢复。
+  - **批量导入同事（CSV）**：在「添加同事」卡片里展开，粘贴每行 `姓名,职位`（自动跳过表头/空行），前端调用 `POST /api/users/import {users:[{name,title?}]}`；返回 `{created, skipped[{name,error}]}` 并显示成功/跳过原因。命令行可用 `pwsh scripts/import-people.ps1 -Csv .\people.csv`。
+  - **添加 Agent**：`POST /api/agents {name, title?, acp_agent?, instructions?}` 创建独立 Agent 身份；`acp_agent` 从 `/api/runtime` 的已注册 ACP 适配器里选（`mock` / `opencode` / `codex` / `dsh` ...），留空则跟随默认执行后端。
+- 创建后立刻广播 `user.created` / `user.updated`，后续在「发起群聊 / 发起单聊」弹窗里即可选到；`JournalEvent::User` 会写入 WAL journal 并在重启后恢复。
+- 全局「添加 Agent / 同事」弹窗还会列出**已有 Agent 目录**，每个 Agent 都有「设置人设」入口。
 - 群头部「成员」按钮打开群成员面板：
-  - 查看当前成员（人类/Agent 及其角色、绑定）；
+  - 查看当前成员（人类/Agent 及其角色、绑定、是否已设人设）；
   - 从已有成员一键「添加到群聊」（`POST /api/conversations/{id}/members`）；
   - 移除成员（`DELETE /api/conversations/{id}/members/{user_id}`；不能移除自己，至少保留 2 人）；
-  - 在面板内直接创建同事/Agent 时自动加入当前群。
+  - 对 Agent 成员点「设置」直接打开 Agent 设置弹窗；
+  - 在面板内直接创建同事/Agent 或批量导入同事时自动加入当前群（批量导入后也可在上方「添加已有成员」逐个加入）。
 - 成员变化广播 `conversation.updated`，侧栏会话、头部标题/成员数/Agent 数、消息与工作台同步刷新。仅群聊支持成员增删；单聊保持恰好 2 人且按成员去重。
 
 ### 7.2 @ 提及
@@ -163,11 +174,31 @@ node scripts/ui-layout-check.mjs    # 6 张截图：ui-11..ui-16
 - `AgentTrigger.agent_user_id` 标识发起来源的 IM Agent 身份；orchestrator 把它保存到 `RootWork.agent_user_id`，并在所有 `AgentFeedback`（reply/confirm/progress/delivery/error/validate 更新）上回传；im-service 用该 Agent 的 id/name 发消息与卡片，因此 Work/Delivery 卡右上角、消息头像、侧栏预览都能看出是哪个 Agent 的产出。
 - 旧数据（无 `acp_agent`）、旧触发/反馈（无 `agent_user_id`）和内置 `u_agent` 全部回退到默认后端与「超级助手」身份。
 
+### 7.4 Agent 人设配置（Persona）
+
+人设是「各类 Agent」的核心配置：每个 IM Agent 身份（包括内置「超级助手」和自定义 Agent）都可以有自己的 `instructions`。
+
+- **入口**：
+  - 侧栏「添加 Agent / 同事」→「已有 Agent」列表 → 每个 Agent 的「设置人设」；
+  - 群「成员」面板 → Agent 行「设置」；
+  - 与 Agent 的单聊头部 →「人设」按钮。
+- **字段**：名字、职责、ACP 执行后端、人设 / Persona（多行 textarea，最多 8000 字；留空 = 使用内置默认人设）。
+- **接口**：`PATCH /api/agents/{id}`（body 可选 `name/title/acp_agent/instructions`，空 `acp_agent`/`instructions` 表示清空；不在 `u_agent`/人类上返回 400/404）；更新后写入 `JournalEvent::User` 并广播 `user.updated`。
+- **注入链路**：
+  1. `User.instructions` → `AgentTrigger.agent_instructions`（该 Agent 触发的每个任务）；
+  2. orchestrator 把它保存到 `RootWork.agent_instructions`；
+  3. Planner：`combine_instructions(planner_def.instructions, persona)` → `PlannerRequest.instructions` → gateway prompt 的 `## AgentDefinition 扩展指令` 段；
+  4. Worker：`combine_instructions(worker_def.instructions, persona)` → `ExecuteRequest.instructions` → worker prompt 的 `## AgentDefinition 扩展指令` 段；
+  5. 多段规则用 `## IM Agent 人设` 小标题拼接，**不会替换**内置的 Planner/Worker 系统规则，只是追加该 Agent 的人设补充。
+- **可见反馈**：成员列表会标注「已设人设 / 使用默认人设」；`/api/runtime` 的 root 上可直接看到 `agent_instructions` 用于核对。
+- **隔离**：`RootWork.agent_instructions` 按任务保存，不同 Agent 并发触发时互不串人设；旧任务缺省为空，行为不变。
+
 ## 8. 已知边界
 
 - WebUI 仍是原型级单用户（写死 `u_me`），没有登录、多租户、主题切换；token 已变量化，后续可加暗色/自定义主题。
 - `@` 人类成员目前只做 mention 记录与高亮；跨用户通知/未读提醒需要登录与多用户会话，尚未实现（当前只有「你」一个登录身份）。
-- 自定义 Agent 目前按 ACP 后端绑定路由，尚未提供每个 Agent 单独的 persona/instructions 编辑（需要额外 AgentDefinition 能力，可在后续补）。
+- Agent 目前可配置名字/职责/ACP 绑定/人设，但还没有：模型/温度覆盖、头像上传、工具权限、启用/停用/删除 Agent、人类成员的编辑/删除/禁用。
+- 批量导入目前只支持人类成员（CSV `name,title`），不支持导入 Agent 或同步 LDAP/飞书通讯录；`-Fresh` 启动会清空数据，需要重新导入或 `-RestoreBackup latest`。
 - WebUI 消息区是混合模式（用户气泡 + Agent 卡片），没有照搬 Mattermost 的完全平铺 post；卡片内容服务于 DAG/验收语义。
 - H5 与 WebUI 是两套独立静态资源（`im-service` embed vs Bridge 同源静态目录），没有共享构建管线；统一依靠本文 token/组件规则，改动时需两边同步。
 - 飞书客户端真实内置 UI（聊天列表、卡片渲染）不可定制；H5 仅作为卡片外跳的独立网页应用。

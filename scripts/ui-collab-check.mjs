@@ -57,6 +57,8 @@ async function waitFor(fn, { timeout = 20_000, interval = 250, label = "conditio
   throw new Error(`timeout waiting for ${label}${lastErr ? `: ${lastErr.message}` : ""}`);
 }
 
+const DOC_PERSONA = "你是一名严谨的技术文档工程师。先给结论，再列要点；输出使用 Markdown。";
+
 const browser = await chromium.launch({ channel: "chrome", headless: true });
 const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
 const page = await context.newPage();
@@ -99,6 +101,41 @@ try {
   }, { label: "created agent 文档助手" });
   check(agent.kind === "agent" && agent.title === "文档与规范整理", "POST /api/agents creates independent Agent 文档助手");
   if (bindingOptions.includes("mock")) check(agent.acp_agent === "mock", "custom Agent stores ACP binding acp_agent=mock");
+
+  console.log("== Collab 1b. bulk import colleagues from CSV + set Agent persona ==");
+  await page.locator(".import-box summary").click();
+  await page.locator("#import-people").fill("name,title\n孙悦,数据分析师\n周航,运维工程师\n林晓,重复用户");
+  await page.locator("#btn-import-people").click();
+  await waitFor(async () => (await page.locator("#import-result").innerText()).includes("成功导入 2 位同事"), {
+    label: "CSV import result",
+  });
+  const importText = await page.locator("#import-result").innerText();
+  check(importText.includes("跳过 1 行") && importText.includes("林晓"), "CSV import creates valid rows and reports duplicates");
+  const afterImport = (await getJson("/api/users")).users;
+  check(
+    afterImport.some((u) => u.name === "孙悦") && afterImport.some((u) => u.name === "周航"),
+    "imported colleagues exist in /api/users",
+  );
+  check((await page.locator("#members-agents .member-row").count()) >= 2, "global modal lists existing Agents (built-in + custom)");
+  await page.waitForSelector("#toast", { state: "hidden", timeout: 5000 }).catch(() => {});
+  await page.locator('#members-agents .member-row:has-text("文档助手") [data-agent-edit]').click();
+  await page.waitForSelector("#agent-settings-backdrop:not(.hidden)");
+  check((await page.locator("#agent-settings-heading").innerText()).includes("文档助手"), "Agent settings modal opens for 文档助手");
+  await page.locator("#agent-settings-instructions").fill(DOC_PERSONA);
+  await page.waitForTimeout(200);
+  await shot(page, "ui-20-agent-settings.png");
+  await page.locator("#agent-settings-save").click();
+  await page.waitForSelector("#agent-settings-backdrop", { state: "hidden" });
+  const agentWithPersona = await waitFor(async () => {
+    const { users } = await getJson("/api/users");
+    const user = users.find((x) => x.id === agent.id);
+    return user && user.instructions === DOC_PERSONA ? user : null;
+  }, { label: "agent persona saved" });
+  check(agentWithPersona.instructions === DOC_PERSONA, "PATCH /api/agents/{id} persists persona instructions");
+  check(
+    (await page.locator('#members-agents .member-row:has-text("文档助手")').innerText()).includes("已设人设"),
+    "Agent directory reflects 已设人设 after save",
+  );
   await page.locator("#members-close").click();
   await page.waitForSelector("#members-backdrop", { state: "hidden" });
 
@@ -160,6 +197,12 @@ try {
   }, { timeout: 45_000, label: "custom Agent work + delivery cards" });
   check(customTask.userMsg.mentions.includes(agent.id), "message.mentions records the mentioned custom Agent id");
   check(customTask.work.sender_name === "文档助手" && customTask.delivery.sender_name === "文档助手", "work/delivery feedback is owned by 文档助手");
+  const runtimeAfterCustom = await getJson("/api/runtime");
+  const customRoot = (runtimeAfterCustom.roots || []).find((r) => r.id === customTask.work.card.root_id);
+  check(
+    Boolean(customRoot && customRoot.agent_instructions === DOC_PERSONA),
+    "RootWork stores the IM Agent persona (agent_instructions) for the task",
+  );
   await page.waitForSelector('#messages .card-msg:has(.card-kicker:has-text("文档助手")):has(.card-icon.delivery)', { timeout: 15_000 });
   check((await page.locator('#messages .card-msg:has(.card-kicker:has-text("文档助手"))').count()) >= 2, "chat renders work + delivery cards from 文档助手");
   await page.waitForSelector('#messages .msg-row.mine .mention');
@@ -223,6 +266,16 @@ try {
   await page.locator("#modal-submit").click();
   await page.waitForFunction(() => document.getElementById("chat-title")?.textContent === "文档助手", null, { timeout: 10_000 });
   check((await page.locator("#header-badge").innerText()).includes("单聊 · Agent"), "direct chat with custom Agent shows 单聊 · Agent");
+  await page.waitForSelector("#btn-agent-settings:not(.hidden)");
+  check(await page.locator("#btn-agent-settings").isVisible(), "direct Agent chat header exposes Agent 设置 button");
+  await page.locator("#btn-agent-settings").click();
+  await page.waitForSelector("#agent-settings-backdrop:not(.hidden)");
+  check(
+    (await page.locator("#agent-settings-instructions").inputValue()) === DOC_PERSONA,
+    "direct-chat Agent settings loads the saved persona",
+  );
+  await page.locator("#agent-settings-cancel").click();
+  await page.waitForSelector("#agent-settings-backdrop", { state: "hidden" });
   const boot = await getJson("/api/bootstrap");
   const dm = boot.conversations.find((c) => c.kind === "direct" && c.member_ids.includes(agent.id));
   const dmBefore = (await getMessages(dm.id)).length;
@@ -236,7 +289,73 @@ try {
   await page.waitForSelector('#messages .card-msg:has(.card-kicker:has-text("文档助手"))', { timeout: 10_000 });
   check(true, "direct chat renders cards owned by 文档助手");
 
-  console.log("== Collab 8. no browser console errors ==");
+  console.log("== Collab 8. mobile 390px: Agent settings, members modal, @ popup ==");
+  const mobileContext = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    deviceScaleFactor: 2,
+    isMobile: true,
+    hasTouch: true,
+  });
+  const mpage = await mobileContext.newPage();
+  mpage.on("console", (msg) => {
+    if (msg.type() === "error" && !msg.text().includes("favicon")) consoleErrors.push(`mobile: ${msg.text()}`);
+  });
+  mpage.on("pageerror", (err) => consoleErrors.push(`mobile: pageerror ${err.message}`));
+  await mpage.goto(BASE, { waitUntil: "domcontentloaded" });
+  await mpage.waitForSelector("#messages .agent-text");
+  check((await mpage.evaluate(() => document.documentElement.scrollWidth)) <= 390, "mobile page has no horizontal overflow");
+  await mpage.waitForSelector("#btn-agent-settings:not(.hidden)");
+  check(await mpage.locator("#btn-agent-settings").isVisible(), "mobile direct Agent chat shows 人设 button");
+  await mpage.locator("#btn-agent-settings").click();
+  await mpage.waitForSelector("#agent-settings-backdrop:not(.hidden)");
+  const agentModalBox = await mpage.locator("#agent-settings-backdrop .modal").boundingBox();
+  check(
+    agentModalBox.x >= 0 && agentModalBox.x + agentModalBox.width <= 390 && agentModalBox.height <= 844,
+    `mobile Agent settings modal fits viewport (${Math.round(agentModalBox.width)}×${Math.round(agentModalBox.height)})`,
+  );
+  await mpage.waitForTimeout(300);
+  await shot(mpage, "ui-23-mobile-agent-settings.png");
+  await mpage.locator("#agent-settings-close").click();
+  await mpage.waitForSelector("#agent-settings-backdrop", { state: "hidden" });
+
+  await mpage.locator("#btn-sidebar-toggle").click();
+  await mpage.waitForSelector(".sidebar", { state: "visible" });
+  await mpage.locator('#conv-list [data-conv="c_group"]').click();
+  await mpage.waitForFunction(() => document.getElementById("chat-title")?.textContent === "研发协作群");
+  await mpage.waitForTimeout(350);
+  await mpage.locator("#btn-members").click();
+  await mpage.waitForSelector("#members-backdrop:not(.hidden)");
+  const membersBox = await mpage.locator("#members-backdrop .modal").boundingBox();
+  check(
+    membersBox.x >= 0 && membersBox.x + membersBox.width <= 390 && membersBox.height <= 844,
+    `mobile members modal fits viewport (${Math.round(membersBox.width)}×${Math.round(membersBox.height)})`,
+  );
+  check(
+    await mpage.locator("#members-backdrop").evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+    "mobile members modal has no horizontal overflow",
+  );
+  await mpage.waitForTimeout(300);
+  await shot(mpage, "ui-21-mobile-members.png");
+  await mpage.locator("#members-close").click();
+  await mpage.waitForSelector("#members-backdrop", { state: "hidden" });
+
+  const minput = mpage.locator("#composer-input");
+  await minput.click();
+  await mpage.keyboard.type("@");
+  await mpage.waitForSelector("#mention-popup:not(.hidden)");
+  const popupBox = await mpage.locator("#mention-popup").boundingBox();
+  check(
+    popupBox.x >= 0 && popupBox.x + popupBox.width <= 390 && popupBox.y >= 0,
+    `mobile @ popup fits viewport (${Math.round(popupBox.width)}px wide)`,
+  );
+  check((await mpage.locator("#mention-popup .mention-item").count()) >= 4, "mobile @ popup lists conversation members");
+  await mpage.waitForTimeout(300);
+  await shot(mpage, "ui-22-mobile-mention.png");
+  await mpage.keyboard.press("Escape");
+  check(await mpage.locator("#mention-popup").isHidden(), "mobile @ popup closes with Escape");
+  await mobileContext.close();
+
+  console.log("== Collab 9. no browser console errors ==");
   check(consoleErrors.length === 0, `no browser console errors (${consoleErrors.length})`);
   if (consoleErrors.length) console.error(consoleErrors.join("\n"));
 } catch (err) {

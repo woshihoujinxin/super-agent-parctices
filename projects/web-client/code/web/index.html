@@ -63,6 +63,10 @@
           <div class="chat-subtitle" id="chat-subtitle"></div>
         </div>
         <div class="chat-header-actions">
+          <button id="btn-agent-settings" class="header-action hidden" type="button" title="Agent 设置（人设 / 执行后端）" aria-label="Agent 设置">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></svg>
+            <span class="header-action-label">人设</span>
+          </button>
           <button id="btn-members" class="header-action hidden" type="button" title="查看群成员、添加同事或 Agent" aria-label="群成员">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
             <span class="header-action-label">成员</span>
@@ -170,6 +174,13 @@
             <div id="members-candidates" class="member-list"></div>
           </div>
         </div>
+        <div id="members-agent-directory" class="members-section hidden">
+          <div class="members-section-head">
+            <span class="section-label">已有 Agent</span>
+            <span class="members-hint">点击设置人设 / 执行后端</span>
+          </div>
+          <div id="members-agents" class="member-list"></div>
+        </div>
         <div class="members-create-grid">
           <section class="create-card">
             <div class="create-title">添加同事</div>
@@ -177,16 +188,47 @@
             <input id="new-human-name" class="text-input" placeholder="姓名，例如：赵敏" maxlength="24" autocomplete="off" />
             <input id="new-human-title" class="text-input" placeholder="职位，例如：运营（可选）" maxlength="80" autocomplete="off" />
             <button id="btn-create-human" class="small-btn primary create-btn" type="button">创建同事</button>
+            <details class="import-box">
+              <summary>批量导入同事（CSV）</summary>
+              <textarea id="import-people" class="text-input import-textarea" rows="4" placeholder="name,title&#10;赵敏,运营&#10;李雷,测试工程师" aria-label="批量导入同事 CSV"></textarea>
+              <button id="btn-import-people" class="small-btn primary create-btn" type="button">批量导入同事</button>
+              <div id="import-result" class="import-result"></div>
+            </details>
           </section>
           <section class="create-card">
             <div class="create-title">添加 Agent</div>
-            <div class="create-desc">创建独立 Agent 身份；在群里 @ 它即可路由到所选 ACP 后端。</div>
+            <div class="create-desc">创建独立 Agent 身份；在群里 @ 它即可路由到所选 ACP 后端。创建后可在列表里点「设置」写人设。</div>
             <input id="new-agent-name" class="text-input" placeholder="名字，例如：文档助手" maxlength="24" autocomplete="off" />
             <input id="new-agent-title" class="text-input" placeholder="职责，例如：README / 规范整理" maxlength="80" autocomplete="off" />
             <select id="new-agent-binding" class="text-input" aria-label="ACP 执行后端"></select>
             <button id="btn-create-agent" class="small-btn primary create-btn" type="button">创建 Agent</button>
           </section>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="agent-settings-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="agent-settings-heading">
+    <div class="modal modal-agent">
+      <div class="modal-head">
+        <div class="modal-title" id="agent-settings-heading">Agent 设置</div>
+        <button id="agent-settings-close" class="icon-btn" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body agent-settings-body">
+        <div class="agent-settings-meta" id="agent-settings-meta"></div>
+        <label class="field-label" for="agent-settings-name">名字（群聊里 @ 时使用）</label>
+        <input id="agent-settings-name" class="text-input" maxlength="24" autocomplete="off" />
+        <label class="field-label" for="agent-settings-role">职责</label>
+        <input id="agent-settings-role" class="text-input" maxlength="80" autocomplete="off" />
+        <label class="field-label" for="agent-settings-binding">ACP 执行后端</label>
+        <select id="agent-settings-binding" class="text-input"></select>
+        <label class="field-label" for="agent-settings-instructions">人设 / Persona（注入 Planner 与 Worker prompt）</label>
+        <textarea id="agent-settings-instructions" class="text-input agent-persona-input" rows="7" maxlength="8000" placeholder="例如：你是一名严谨的技术文档工程师。先给结论，再列依据；输出 Markdown，避免空话。&#10;留空则使用系统默认人设。"></textarea>
+        <div class="agent-settings-note">人设会作为 AgentDefinition 扩展指令，追加到该 Agent 触发的 Planner 和 Worker prompt；不会替换系统角色规则。留空 = 使用内置默认人设。</div>
+      </div>
+      <div class="modal-foot">
+        <button id="agent-settings-cancel" class="ghost-btn" type="button">取消</button>
+        <button id="agent-settings-save" class="primary-btn" type="button">保存设置</button>
       </div>
     </div>
   </div>

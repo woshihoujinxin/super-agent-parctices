@@ -27,7 +27,7 @@
 | **AgentRegistry** | 持有 `Arc<dyn Agent>`；`execute(hint, job)` 解析 default/hint/fallback 链、记录 attempts、并发探活 | 不是独立网络服务 |
 | **AcpAgent（Rust 类型）** | `projects/acp-agent` 中 `impl Agent for AcpAgent`：Planner job → `/api/planner/decide`，Worker job → `/api/worker/execute`（HTTP） | 是 Agent 的一种实现；不包含 ACP 协议细节 |
 | **ACP driver** | `acp-gateway`（:8085）+ `acp-bridge`（:8086）的合称：角色通道、prompt/产物/checks/部署、ACP 会话/权限/工具事件 | 不是后端抽象；可以替换成别的 `impl Agent` |
-| **ACP 适配器进程** | 由 bridge 启动的外部 ACP 工具进程：`opencode acp`（默认）、`dsh acp`、Codex ACP adapter、`kode-acp`、`mock-acp-agent.mjs`（按 job 角色称 planner / worker 适配器进程） | 不是本系统的 `Agent` 抽象，也不是 `AcpAgent` 类型；配置文件里的 `agent` 字段是它的适配器 id |
+| **ACP 适配器进程** | 由 bridge 启动的外部 ACP 工具进程：`opencode acp`（默认）、`dsh` wrapper、Codex ACP adapter、Pi ACP adapter、ZCode ACP adapter、WorkBuddy/CodeBuddy（`codebuddy --acp`）、Claude Code adapter（`claude-agent-acp`）、`mock-acp-agent.mjs`（按 job 角色称 planner / worker 适配器进程） | 不是本系统的 `Agent` 抽象，也不是 `AcpAgent` 类型；配置文件里的 `agent` 字段是它的适配器 id |
 | **SharedContext** | orchestrator 维护的上下文板：会话级 `contexts.json` + root 级 `RootWork.shared_context`；元素 `ContextEntry` | 不是 ACP 会话共享；不是 `AGENT_CONTEXT.md` 文件本身 |
 | **ContextAdapter / ContextBridge** | `projects/agent-context` 的上下文 SPI 与组合入口：读取原生会话（opencode/codex/dsh/mock）、格式转换、`inject_session`、渲染 `AGENT_CONTEXT.md` | 抽象层负责“读取/转换/注入”，不拥有权威上下文板 |
 | **RootWork / WorkNode** | 一次需求的执行记录与 DAG 节点（`status/attempt/result/started_at/finished_at/duration_ms` 等） | root≠工单；工单由 workitem-service 单独保存并同步 |
@@ -37,7 +37,7 @@
 
 > **术语约定（严格区分）**：
 > - **`AcpAgent`** 只指 `projects/acp-agent` 里的 Rust 类型（`impl Agent`）。
-> - **`ACP 适配器进程`** 只指外部工具进程（opencode/dsh/codex-acp/kode-acp/mock）；按 job 角色可简称 planner / worker 适配器进程。
+> - **`ACP 适配器进程`** 只指外部工具进程（opencode/dsh/codex-acp/pi-acp/zcode-acp/codebuddy/claude-agent-acp/mock）；按 job 角色可简称 planner / worker 适配器进程。
 > - 代码/配置字段里的 `agent`（如 `AgentDefinition.agent`、`BRIDGE_AGENTS_CONFIG` 条目、`x-acp-agent`）表示 ACP 适配器 id；不要把它和外部进程的中文称呼混用。
 > - `projects/acp-agent` 是 crate 目录名，`acp-bridge` 的适配器注册表管理 ACP 适配器命令；不存在用大小写变体表示不同概念的写法。
 
@@ -73,7 +73,7 @@ flowchart TB
 
     subgraph L0["L0 ACP 适配器进程"]
         OC["opencode acp（默认）"]
-        OT["dsh acp / codex-acp / kode-acp / mock"]
+        OT["dsh / codex-acp / pi-acp / zcode-acp / codebuddy / claude-agent-acp / mock"]
     end
 
     REG -.->|"依赖抽象"| AG
@@ -192,12 +192,17 @@ flowchart LR
        trigger_id, source:"im", conversation_id, conversation_kind,
        message_id, requester_id, requester_name,
        text: trigger_text, created_at, history: HistoryTurn[],
+       instructions?    // 内置系统角色规则之外的人设补充（Planner/Worker prompt）
        agent?,          // 该 IM Agent 绑定的 ACP 适配器（User.acp_agent）
-       agent_user_id?   // 该 IM Agent 用户 id，用于反馈归属
+       agent_user_id?,  // 该 IM Agent 用户 id，用于反馈归属
+       agent_instructions? // 该 IM Agent 的人设 Persona（User.instructions）
      }
 
 3) agent-orchestrator::on_trigger
    - 若 trigger.agent 指定且已注册：固定 planner/worker 到该 ACP 适配器
+   - 合并人设：combine_instructions(AgentDefinition.instructions, trigger.agent_instructions)
+     得到 PlannerRequest.instructions；同一人设保存到 RootWork.agent_instructions，
+     后续每个 Worker 的 ExecuteRequest.instructions 同样追加「## IM Agent 人设」
    - 把本轮请求写入共享上下文：human [request] = "{requester_name}: {text}"
    - RootWork.agent_user_id 保存反馈归属；该 root 的所有 AgentFeedback 回传
      agent_user_id，im-service 用对应 Agent 身份发消息/卡片（缺省 u_agent）

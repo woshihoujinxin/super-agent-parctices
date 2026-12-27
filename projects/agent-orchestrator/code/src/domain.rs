@@ -335,6 +335,10 @@ pub struct RootWork {
     /// IM Agent user id that owns this task's feedback messages (None = built-in agent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_user_id: Option<String>,
+    /// Optional IM Agent persona/instructions applied to this task's planner
+    /// and worker prompts (in addition to AgentDefinition instructions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_instructions: Option<String>,
     pub trigger_message_id: String,
     pub state: RootState,
     pub acceptance: AcceptancePolicy,
@@ -697,6 +701,7 @@ mod tests {
             requester_id: "u_me".into(),
             requester_name: "你".into(),
             agent_user_id: None,
+            agent_instructions: None,
             trigger_message_id: "m1".into(),
             state: RootState::Running,
             acceptance: plan.acceptance,

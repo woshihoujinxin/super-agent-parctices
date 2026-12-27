@@ -48,6 +48,10 @@ pub struct User {
     /// `None` follows the orchestrator's default planner/worker binding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_agent: Option<String>,
+    /// For Agent users: persona / extra instructions injected into the
+    /// Planner and Worker prompts for tasks triggered by this Agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -237,6 +241,10 @@ pub struct AgentTrigger {
     /// own the feedback messages/cards produced for this trigger.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_user_id: Option<String>,
+    /// Optional IM Agent persona/instructions, injected as extra AgentDefinition
+    /// instructions for the planner and all workers of this trigger's task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_instructions: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

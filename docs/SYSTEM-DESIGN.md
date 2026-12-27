@@ -87,7 +87,9 @@
 | GET | `/`、`/app.js`、`/styles.css` | Web 客户端静态资源 |
 | GET | `/health`、`/api/bootstrap` | 健康/初始化数据（用户、会话、`instance_id`） |
 | GET / POST | `/api/users` | 用户列表 / 创建人类成员 `{name, title?}`（广播 `user.created`） |
-| POST | `/api/agents` | 注册独立 Agent 身份 `{name, title?, acp_agent?}`（`acp_agent` 为 ACP 绑定，留空跟随默认） |
+| POST | `/api/users/import` | CSV/名单批量导入人类成员 `{users:[{name,title?}]}` → `{created, skipped[{name,error}]}`（≤500 条，逐行校验，跳过重复/非法） |
+| POST | `/api/agents` | 注册独立 Agent 身份 `{name, title?, acp_agent?, instructions?}`（`acp_agent` 为 ACP 绑定，留空跟随默认；`instructions` 为人设） |
+| PATCH | `/api/agents/{id}` | 更新 Agent 的 `name/title/acp_agent/instructions`（空值清空绑定/人设）；广播 `user.updated` |
 | POST | `/api/conversations` | 创建单聊/群聊（单聊按成员去重，自动补 `u_me`） |
 | GET / POST | `/api/conversations/{id}/messages` | 读取消息 / 发送消息（解析 `@` mentions；与 Agent 单聊每条触发，群聊只触发被 @ 的 Agent，可多个；`@` 人类不触发） |
 | POST / DELETE | `/api/conversations/{id}/members[/{user_id}]` | 群聊添加/移除成员（不能移除自己、至少 2 人；广播 `conversation.updated`） |
@@ -95,7 +97,7 @@
 | GET | `/api/roots/{id}/tickets` | 代理 workitem 工单图 |
 | GET | `/api/runtime` | 代理 orchestrator `/api/runtime`（Web 同源轮询运行实况） |
 | POST | `/internal/agent/events` | orchestrator 回调写入/更新 Agent 消息与卡片；`agent_user_id` 决定发送身份的 Agent（缺省 `u_agent`） |
-| WS | `/ws` | `hello`（含 `instance_id`）+ 实时 `user.created` / `conversation.created` / `conversation.updated` / `message.created` / `message.updated` 广播 |
+| WS | `/ws` | `hello`（含 `instance_id`）+ 实时 `user.created` / `user.updated` / `conversation.created` / `conversation.updated` / `message.created` / `message.updated` 广播 |
 
 ### 3.2 agent-orchestrator（`:8082`）
 
@@ -149,7 +151,7 @@
 - **Planner history 恢复**：`on_trigger` 在写入本轮 request 前读取 `conversation_journal(conversation_id)`，把 IM `history` 中缺失的持久化条目按文本去重补入（最多 15 条，总 ≤45）。即使 IM 历史丢失，Planner 仍能从 orchestrator journal 看到此前对话/任务上下文。
 - **重启修复**：加载 roots 时回退 Running 节点、归终态残留节点、补齐时间戳（规则见 §2.3）；`context_journal` replay 后重新物化 `contexts.json`。
 - **前端一致性**：im-service 每次启动生成新的 `instance_id` 放在 `/api/bootstrap` 与 WS `hello`；Web 检测到变化自动重拉 bootstrap，避免展示旧实例消息。
-- **原生会话**（opencode/codex/dsh）不被 orchestrator 写入；gateway 自动链路只读；显式导入通过 `ContextBridge::inject_session` 写入指定目标目录，详见 [CONTEXT-LAYER.md](CONTEXT-LAYER.md)。
+- **原生会话**（opencode/codex/dsh；pi 默认隔离在 `.run/im-poc/pi-agent/sessions`，zcode 走 `~/.zcode/cli/db/db.sqlite`，claudecode 复用 Claude Code 会话）不被 orchestrator 写入；gateway 自动链路只读；显式导入通过 `ContextBridge::inject_session` 写入指定目标目录，详见 [CONTEXT-LAYER.md](CONTEXT-LAYER.md)。
 
 ### 4.3 备份与恢复
 
@@ -179,7 +181,7 @@ pwsh scripts/start-all.ps1 -Fresh -RestoreBackup latest
 | orchestrator | `ACP_PLANNER_MODEL` / `ACP_WORKER_MODEL` | 未设 | AgentDefinition 模型覆盖 |
 | orchestrator | `PLANNER_INSTRUCTIONS` / `WORKER_INSTRUCTIONS` | 未设 | 覆盖默认 Persona 的全局 instructions |
 | orchestrator | `AGENT_DEFAULT` / `AGENT_FALLBACKS` | 派生 `acp:<WORKER_AGENT>` / 未设 | 默认 Agent 执行绑定 / 有序回退链（`off/none/-` 关闭） |
-| orchestrator | `ACP_AGENTS_CONFIG` | 未设 | 追加/特化 ACP 适配器进程绑定 JSON（示例 `scripts/examples/orchestrator-agents.json`） |
+| orchestrator | `ACP_AGENTS_CONFIG` | start-all 默认 `scripts/examples/orchestrator-agents.json`（未设时仅内置 opencode） | 追加/特化 ACP 适配器进程绑定 JSON |
 | orchestrator | `ORCH_MAX_ATTEMPTS` / `ORCH_RETRY_DELAY_MS` / `ORCH_SWEEP_MS` | `3` / `400` / `1000` | 节点自动重试次数、退避、waker 扫描 |
 | orchestrator | `ORCH_DATA_DIR` / `IM_URL` / `ARTIFACT_URL` / `WORKITEM_URL` | `projects/agent-orchestrator/artifacts/data` / `:8081` / `:8084` / `:8087` | 数据目录与依赖服务 |
 | gateway | `ACP_BRIDGE_URL` / `GATEWAY_BIND` | `http://127.0.0.1:8086` / `127.0.0.1:8085` | bridge 地址与监听 |
@@ -191,7 +193,7 @@ pwsh scripts/start-all.ps1 -Fresh -RestoreBackup latest
 | gateway | `GATEWAY_PLANNER_MAX_ATTEMPTS` / `GATEWAY_MAX_WORKER_RUNS` | `2`（1–3）/ `4`（1–16） | planner 非法输出重试 / 并发 worker 上限 |
 | gateway | `GATEWAY_DEPLOY_HEALTH_TIMEOUT_MS` | `20000` | 部署健康检查窗口 |
 | bridge | `BRIDGE_BIND` / `BRIDGE_DATA_DIR` / `BRIDGE_DEFAULT_AGENT` | `127.0.0.1:8086` / `projects/acp-bridge/artifacts/data` / `opencode` | 监听、数据、默认适配器 |
-| bridge | `BRIDGE_AGENTS_CONFIG` | 未设（内置 opencode） | 追加 ACP 适配器 JSON（`scripts/examples/agents.json` / `mock-agents.json`） |
+| bridge | `BRIDGE_AGENTS_CONFIG` | start-all 默认 `scripts/examples/agents.json`（未设时仅内置 opencode） | 追加 ACP 适配器 JSON（`scripts/examples/agents.json` / `mock-agents.json`） |
 | bridge | `BRIDGE_DEFAULT_TIMEOUT_MS` / `BRIDGE_MAX_TIMEOUT_MS` | `3600000` / `86400000` | ACP run 默认超时 / 上限（1s–24h） |
 | bridge | `ACP_OPENCODE_COMMAND` / `ACP_OPENCODE_ARGS` | 自动解析 / `acp` | opencode 启动覆盖 |
 | bridge | `MOCK_AGENT_DELAY_MS` | `0` | mock ACP 适配器进程执行前延迟 |
@@ -236,11 +238,11 @@ pwsh scripts/start-all.ps1 -RestoreBackup latest
 
 ### 7.1 单元/集成与静态检查
 
-- `cargo test --workspace`：**83 passed / 0 failed**。
-  - `agent-orchestrator` 19（含 `/api/runtime` 聚合、`/api/roots/{id}/history` 回放数据、`plan_parallel_width` 与 `max_parallel` 提升、`act` 快速通道映射为单节点 direct/act、任务记录重建、context journal replay、DAG/ready、planner job）
+- `cargo test --workspace`：**85 passed / 0 failed**。
+  - `agent-orchestrator` 20（含 `/api/runtime` 聚合、`/api/roots/{id}/history` 回放数据、`plan_parallel_width` 与 `max_parallel` 提升、`act` 快速通道映射为单节点 direct/act、任务记录重建、context journal replay、DAG/ready、planner job、Agent 人设与基础 instructions 合并）
   - `acp-gateway` 24（含 `/api/live`、启动从 `gateway-runs.jsonl` 恢复历史 live、空闲超时/取消后 RESUME、planner 四档决策与依赖完整性校验/自动修复、`act` prompt 与免产物检查、上下文注入/产物/checks/deploy）
   - `acp-bridge` 9（含 live/cancel、真实 stdio mock 会话/权限/工具、超时终止、PATH/.cmd、ACP 会话 resume/load）
-  - `im-service` 8（含 WAL 重放、快照备份、卡片 history；注册人类/Agent、群成员增删、自定义 Agent 反馈归属、多 Agent mention 路由）
+  - `im-service` 9（含 WAL 重放、快照备份、卡片 history；注册人类/Agent、群成员增删、自定义 Agent 反馈归属、多 Agent mention 路由、Agent 人设 PATCH、CSV 批量导入）
   - `agent-context` 5、`acp-agent` 3、`agent` 4、`workitem` 5、`artifact` 2、`contracts` 2、`web-client` 1、`super-agent` 1
 - `cargo clippy --workspace --all-targets`：**0 warnings**。
 
@@ -251,7 +253,7 @@ pwsh scripts/start-all.ps1 -RestoreBackup latest
 | `start-all.ps1 -Fresh -NoBuild -Deterministic -StepDelayMs 60` | 6 服务健康；`/api/agents` 暴露 `acp:mock` + planner/worker AgentDefinition | 启动成功 |
 | `scripts/e2e-smoke.ps1` | `/api/agents`、reply/confirm/plan、4 节点 DAG/产物/工单关系/trace、人工驳回→返工→接受、群聊、共享上下文板、`AGENT_CONTEXT.md`、事件/审计 | **76 checks PASS** |
 | `scripts/verify-interactions.ps1 -NoBuild` | 单聊/群聊/@触发、自动/规则/人工验收、pending→rejected→pending→accepted、cancel、上下文 board 全 kind、root 快照、`AGENT_CONTEXT.md`、审计 | **56 checks PASS** |
-| `node scripts/ui-collab-check.mjs`（全新确定性栈） | 添加同事/Agent、群成员增删、`@` 成员弹层过滤与键盘选择、`@` 人类不触发、`@` 多 Agent 各自派发与身份归属、自定义 Agent 单聊；截图 `ui-17..19`（见 [UI-DESIGN.md](UI-DESIGN.md) §7） | **PASS**（32 checks，3 张截图） |
+| `node scripts/ui-collab-check.mjs`（全新确定性栈） | 添加同事/Agent、CSV 批量导入、Agent 人设弹窗（`PATCH /api/agents/{id}` 并写入 `RootWork.agent_instructions`）、群成员增删、`@` 成员弹层过滤与键盘选择、`@` 人类不触发、`@` 多 Agent 各自派发与身份归属、自定义 Agent 单聊、390px 手机端回归；截图 `ui-17..23`（见 [UI-DESIGN.md](UI-DESIGN.md) §7） | **PASS**（49 checks，7 张截图） |
 | `node scripts/ui-check.mjs` | Web 首页/工作台/交互式 DAG/卡片/**运行实况** overlays；截图写入 `docs/assets/` | **PASS**（39 checks，7 张截图 `ui-01..07`） |
 | `node scripts/ui-layout-check.mjs` | 响应式外壳：桌面三栏折叠、1100px 平板工作台抽屉、390px 手机会话/工作台抽屉与全屏运行实况、三视图分段 Tab；截图 `ui-11..16`（见 [UI-DESIGN.md](UI-DESIGN.md)） | **PASS**（25 checks，6 张截图） |
 | `node scripts/ws-check.mjs` | WebSocket hello + 用户 `message.created` + Agent 回复广播 | **PASS** |
@@ -276,9 +278,15 @@ pwsh scripts/start-all.ps1 -RestoreBackup latest
 - 脚本默认保留服务与已部署应用并打印访问链接（`-StopAfter` 才清理）。已知可优化点：worker 批次调度按整波等待，`automated_tests`/`deploy_config` 串行使墙钟偏长，后续可改增量派发。
 - 对照案例：同一天 SSH 连通性探测任务（WO-0008）被过度拆成 4 节点、耗时 492s，而真实 ssh 命令仅 2.6s；据此引入 `act` 快速通道与路由红线，复盘见 [BEST-PRACTICES.md](BEST-PRACTICES.md) §5.1。
 
-### 7.5 界面截图
+### 7.5 多 Agent 与 H5 思考过程（2026-12-27）
 
-> 2026-12-27 起 WebUI 按 [UI-DESIGN.md](UI-DESIGN.md) 统一为 Mattermost × 飞书 H5 风格：`ui-01..07`、`ui-11..16` 与协作能力 `ui-17..19` 为新界面截图；`ui-08..10` 为运行回放/真实部署专项在主题刷新前的历史抓图（功能与数据仍有效，仅配色较旧）。
+- **真实 ACP 端到端**（planner+worker 固定同一 Agent，均在工作区产出文件）：`opencode`、`dsh`、`codex`、`pi`、`zcode` 通过；`workbuddy`（`codebuddy --acp` + 本地 CCR `custom-local` 模型）对话返回 `WORKBUDDY_OK` 且同 session resume 成功；`dsh` 原生 CLI 可用 `dsh --profile headless --patch ... --session-id <sid>` 恢复 ACP 会话（`DSH_NATIVE_VISIBLE_OK`）；`claudecode`（`claude-agent-acp@0.120.1`）通过单轮（`CLAUDE_ACP_OK`，返回 301 字思考文本）和同 session resume（`CLAUDE_RESUME_OK`，`resume_mode=resume`）。
+- **自然语言 Agent 路由**：IM Bridge 支持“用 dsh 帮我创建文件 a.txt”“让 codex 看看项目”“接下来都用 pi”“恢复默认”，并继续兼容 `/agent` 斜杠命令；`AgentTrigger.agent` 会把 planner 与全部 worker 节点固定到指定 Agent。
+- **思考过程展示**：`acp-bridge` 将 `agent_thought_chunk` 汇总为 `thought_text`（尾部最多 32K 字符），gateway 透传到 `live.acp.thought_text` 与 `output.thought_text`；H5 节点详情以「模型思考过程」`<details>` 折叠区展示，2 秒轮询不重置展开状态（实测 root `wi_592694f11392`，dsh 返回 2400 字思考文本）。zcode 为 headless `-p` 模式无思考流，不显示该折叠区；历史老任务不会补写思考内容。
+
+### 7.6 界面截图
+
+> 2026-12-27 起 WebUI 按 [UI-DESIGN.md](UI-DESIGN.md) 统一为 Mattermost × 飞书 H5 风格：`ui-01..07`、`ui-11..16` 与协作/人设能力 `ui-17..23` 为新界面截图；`ui-08..10` 为运行回放/真实部署专项在主题刷新前的历史抓图（功能与数据仍有效，仅配色较旧）。
 
 | 首页 | 交付工作台 | 待验收 |
 |---|---|---|
@@ -306,10 +314,10 @@ pwsh scripts/start-all.ps1 -RestoreBackup latest
 
 ## 8. 边界与后续工作
 
-1. **长任务续跑**：已实现 idle/budget/hard-cap 监督、bridge cancel、部分产物回收、`RESUME_<key>.md` 检查点与下一 attempt prompt 续跑；未实现 ACP `session/load` 会话级续跑、bridge 异步 202 run、失败自动拆子节点。
-2. **多 ACP 适配器进程 真实 E2E**：dsh / codex-acp / kode 已具备适配器注册与握手验证；真实任务需本机凭证/模型配置。
+1. **长任务续跑**：已实现 idle/budget/hard-cap 监督、bridge cancel、部分产物回收、`RESUME_<key>.md` 检查点与下一 attempt prompt 续跑，以及 ACP `session/resume`/`session/load` 会话级续跑（bridge 支持 `session/list`，gateway planner 自动续接、worker 按节点续接）；未实现 bridge 异步 202 run、失败自动拆子节点。
+2. **多 ACP 适配器进程 真实 E2E**：opencode / dsh / codex / pi / zcode 已完成 planner+worker 真实端到端验证（均产出工作区文件）；workbuddy（`codebuddy --acp` + 本地 CCR 模型）ACP 对话与同 session resume 通过；claudecode（`claude-agent-acp@0.120.1`）单轮 ACP（`CLAUDE_ACP_OK`，301 字思考文本）与同 session resume（`CLAUDE_RESUME_OK`，`resume_mode=resume`）通过；原 trae 因 TRAE CLI 需要企业版/会员资格且本机无登录态已移除。
 3. **TodoList 全栈复跑**：2026-12-27 已真实 opencode 重跑通过（76 checks，见 §7.4）；后续可把 worker 批次调度改为增量派发（当前整波等待，墙钟时间偏长）。
-4. **原生会话**：`inject_session` 支持 opencode/codex/dsh/mock 跨格式导入与 `.zst/.zstd` 解码；自动链路只读不写入用户真实存储。
+4. **原生会话**：`inject_session` 支持 opencode/codex/dsh/mock 跨格式导入与 `.zst/.zstd` 解码；自动链路只读不写入用户真实存储；dsh ACP 会话可用原生 `dsh --session-id <sid>` 恢复；pi 会话默认在隔离目录，默认 Pi 客户端不可见。
 5. **生产化**：当前是本地单机多进程；分布式需要远端 ACP transport、共享工作区存储、鉴权、数据库与可观测性后端。
 6. **上下文预算**：上下文板每会话/root 最近 40 条、渲染 12,000 字符上限；更长记忆可接摘要/向量检索。
 7. **最佳实践路线**：`act` 快速通道与路由规则已落地（P0）；评估集/golden set、过度拆分自动折叠、上下文注入调试视图、`act` 升级转 `plan` 见 [BEST-PRACTICES.md](BEST-PRACTICES.md) §6（P1/P2）。

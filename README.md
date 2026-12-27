@@ -62,11 +62,14 @@ pwsh scripts/start-all.ps1 -RestoreBackup latest
 ```powershell
 pwsh scripts/start-all.ps1 -Fresh -Deterministic -StepDelayMs 60
 pwsh scripts/e2e-smoke.ps1
-node scripts/ui-collab-check.mjs   # 全新确定性栈先跑：成员 / Agent 注册 / @ 多 Agent 路由
+node scripts/ui-collab-check.mjs
 node scripts/ui-check.mjs
 node scripts/ui-layout-check.mjs
 node scripts/ws-check.mjs
 pwsh scripts/verify-interactions.ps1 -NoBuild
+
+# 批量导入同事（人类成员）：CSV 列 name,title
+pwsh scripts/import-people.ps1 -Csv scripts/examples/people.csv
 ```
 
 真实 ACP 端到端：
@@ -75,6 +78,31 @@ pwsh scripts/verify-interactions.ps1 -NoBuild
 pwsh scripts/verify-opencode.ps1 -NoBuild      # 真实 opencode planner + worker
 pwsh scripts/verify-todolist.ps1 -NoBuild      # 群聊 TodoList 全栈（真实 opencode；跑完保留服务与已部署应用并打印访问链接；加 -StopAfter 才清理）
 ```
+
+### 多 Agent 与自然语言路由
+
+默认 `scripts/start-all.ps1 -NoBuild` 会加载 `scripts/examples/agents.json` 与 `scripts/examples/orchestrator-agents.json`，可用 Agent：
+
+| id | 适配器 | 本机接入方式 |
+|---|---|---|
+| `opencode` | `opencode acp` | 内置默认；本机已登录 opencode |
+| `dsh` | `node projects/acp-bridge/code/adapters/dsh-acp.mjs` | 读取 `~/.dsh/.credentials.yaml` 与 `dsh-acp.patch.yml`，经本地 CCR（CUS provider） |
+| `codex` | `codex-acp` | `@agentclientprotocol/codex-acp`，经本地 CCR |
+| `pi` | `node projects/acp-bridge/code/adapters/pi-acp.mjs` | 隔离 `PI_CODING_AGENT_DIR=.run/im-poc/pi-agent`，经 CCR；会话不写默认 `~/.pi/agent` |
+| `zcode` | `node projects/acp-bridge/code/adapters/zcode-acp.mjs` | headless `zcode -p/-c`；从 `~/.zcode/cli/db/db.sqlite` 读取/恢复会话；无思考流 |
+| `workbuddy` | `codebuddy --acp --model custom-local:zhipu-anthropic/glm-5.3-flash` | 使用 `~/.codebuddy/models.json` 中的 CCR 自定义模型，无需腾讯登录 |
+| `claudecode` | `claude-agent-acp` | `@agentclientprotocol/claude-agent-acp@0.120.1`，复用 `~/.claude/settings.json` 的 Claude Code / CCR 配置 |
+
+> 原 `trae`（`traecli acp serve`）已移除：本机没有 TRAE CLI 登录态，且 TRAE CLI 需要企业版或 Lite/Pro/Pro+/Ultra 会员资格；改由 `claudecode` 替代。
+
+在 IM 里可以直接用自然语言指定 Agent（不必记斜杠命令）：
+
+- `用 dsh 帮我创建文件 a.txt` / `让 codex 看看项目`：仅本次任务使用指定 Agent，planner 与全部 worker 节点都固定为它。
+- `接下来都用 pi` / `换成 claudecode 吧`：把当前 IM 会话的默认 Agent 设为指定 Agent，后续消息沿用。
+- `恢复默认`：清除会话级偏好，回到平台默认 Agent。
+- 旧命令保持兼容：`/agents`、`/agent <id> [任务]`、`/agent <id>`、`/agent auto`。
+
+ACP 会话复用：`acp-bridge` 支持 `session/list`（`GET /api/acp/sessions`）、`session/resume`、`session/load`；gateway 的 planner 按会话工作区自动续接，worker 重试时按 `.superagent/sessions.json` 续接同一节点会话。运行中的思考文本（`thought_text`）经 bridge → gateway 透传到 H5，在任务节点详情的「模型思考过程」折叠区展示，2 秒轮询不会重置展开状态。
 
 ### 切换/追加 ACP 适配器进程
 
@@ -87,6 +115,8 @@ $env:AGENT_DEFAULT = "acp:dsh"        # 默认执行绑定（省略则 acp:<WORK
 $env:AGENT_FALLBACKS = "acp:opencode" # 可选有序回退
 pwsh scripts/start-all.ps1 -Fresh
 ```
+
+默认启动会加载多 Agent 配置；只有需要覆盖默认绑定或关闭多 Agent 时，才显式设置上面的环境变量（`-Deterministic` 仍强制使用 mock 适配器）。
 
 完整环境变量见 [docs/SYSTEM-DESIGN.md](docs/SYSTEM-DESIGN.md) §5。
 
@@ -111,17 +141,18 @@ pwsh scripts/start-all.ps1 -Fresh
 
 | 检查 | 最近结果 |
 |---|---|
-| `cargo test --workspace` | **83 passed / 0 failed** |
+| `cargo test --workspace` | **85 passed / 0 failed** |
 | `cargo clippy --workspace --all-targets` | **0 warnings** |
 | `scripts/verify-opencode.ps1 -NoBuild`（真实 opencode 基线） | **62 checks PASS**（root `wi_be42495c7cbe`：planner 10.9s、root 43.4s、2 节点、7 工具调用、7 checks、2 产物；共享上下文与 `AGENT_CONTEXT.md` 通过） |
 | `scripts/e2e-smoke.ps1`（确定性 mock ACP） | **76 checks PASS** |
 | `scripts/verify-interactions.ps1 -NoBuild` | **56 checks PASS** |
-| `node scripts/ui-collab-check.mjs`（全新确定性栈） | **32 checks PASS**（添加同事/Agent、群成员增删、`@` 成员弹层与过滤、`@` 人类不触发、`@` 多 Agent 各自派发与身份归属、自定义 Agent 单聊；截图 `ui-17..19`） |
+| `node scripts/ui-collab-check.mjs`（全新确定性栈） | **49 checks PASS**（添加同事/Agent、CSV 批量导入、**Agent 人设设置并写入 `RootWork.agent_instructions`**、群成员增删、`@` 成员弹层与过滤、`@` 人类不触发、`@` 多 Agent 各自派发与身份归属、自定义 Agent 单聊、390px 手机端人设/成员/@ 回归；截图 `ui-17..23`） |
 | `node scripts/ui-check.mjs` + `node scripts/ui-layout-check.mjs` | **39 + 25 checks PASS**（截图 `docs/assets/ui-01..07`、`ui-11..16`；覆盖运行实况三视图/回放、DAG 缩放拖拽与节点详情、桌面三栏折叠、平板抽屉、手机抽屉与全屏运行实况、无横向溢出/无 console error）；旧 `ui-08..10` 为专项检查/真实 opencode 运行截图 |
 | `node scripts/ws-check.mjs` | **PASS** |
 | `scripts/verify-todolist.ps1 -NoBuild`（真实 opencode，2026-12-27） | **76 checks PASS**（root `wi_99c4a76287a5`：6 节点 / 11 条依赖边 / 638s / 11 产物 / 自动部署 `http://127.0.0.1:18420/` 健康；Delivery 卡片带可点击部署链接；详见 [docs/SYSTEM-DESIGN.md](docs/SYSTEM-DESIGN.md) §7.4） |
+| 多 Agent 真实 ACP 端到端（2026-12-27） | **opencode / dsh / codex / pi / zcode PASS**（planner+worker 固定同 Agent，均产出工作区文件）；**workbuddy PASS**（`WORKBUDDY_OK` + 同 session resume）；**claudecode PASS**（`claude-agent-acp@0.120.1`：`CLAUDE_ACP_OK` 单轮 + 同 session `CLAUDE_RESUME_OK`，`resume_mode=resume`，返回 301 字思考文本）；详见 [docs/SYSTEM-DESIGN.md](docs/SYSTEM-DESIGN.md) §7.5 |
 
-> 说明：83 个单测/静态检查是当前工作树最新结果（覆盖 WAL/重放、持久化恢复、运行实况三视图/重启历史恢复/运行回放、DAG 缩放/拖拽、Planner 四档决策 `reply/confirm/act/plan` 与 `act` 快速通道、依赖完整性校验/自动修复与 `max_parallel` 并行宽度提升、长任务超时取消续跑、`/api/runtime` 与 `/api/roots/{id}/history` 聚合、ACP 会话恢复、IM 成员/Agent 注册与 @ 多 Agent 路由等）；端到端数字来自 2026-12-26 的基线运行，另有新一轮运行实况专项 UI 检查、响应式布局检查、协作能力检查与真实 opencode 实测；完整日志在 `.run/`（不入库）。
+> 说明：85 个单测/静态检查是当前工作树最新结果（覆盖 WAL/重放、持久化恢复、运行实况三视图/重启历史恢复/运行回放、DAG 缩放/拖拽、Planner 四档决策 `reply/confirm/act/plan` 与 `act` 快速通道、依赖完整性校验/自动修复与 `max_parallel` 并行宽度提升、长任务超时取消续跑、`/api/runtime` 与 `/api/roots/{id}/history` 聚合、ACP 会话恢复、IM 成员/Agent 注册、CSV 批量导入、Agent 人设 PATCH 与 prompt 合并、@ 多 Agent 路由等）；端到端数字来自 2026-12-26 的基线运行，另有新一轮运行实况专项 UI 检查、响应式布局检查、协作能力/Agent 人设检查与真实 opencode 实测；完整日志在 `.run/`（不入库）。
 
 ## 仓库结构
 

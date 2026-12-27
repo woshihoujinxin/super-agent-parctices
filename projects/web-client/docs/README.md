@@ -28,6 +28,9 @@ projects/web-client/code/
 - **成员 / Agent / @ 协作**：
   - 侧栏「添加 Agent / 同事」创建人类成员或独立 Agent 身份（可选 ACP 绑定：默认 / mock / opencode / ...）；新成员可在发起群聊/单聊时选择；
   - 群头部「成员」打开群成员面板：查看/移除当前成员、添加已有成员、创建同事/Agent 并自动入群；
+  - **CSV 批量导入同事**：弹窗「添加同事」卡片展开后粘贴 `姓名,职位` 行，调用 `POST /api/users/import` 并显示成功/跳过原因；命令行 `scripts/import-people.ps1 -Csv .\people.csv`；
+  - **Agent 设置 / 人设**：全局弹窗「已有 Agent」目录、群成员面板的 Agent「设置」、与 Agent 单聊头部的「人设」按钮打开设置弹窗，可改名字/职责/ACP 绑定/人设 Persona（`PATCH /api/agents/{id}`）；人设注入该 Agent 的 Planner 与 Worker prompt；
+  - 手机端（390px）同样支持成员弹窗、Agent 设置弹窗与 `@` 成员弹层（见 `ui-21..23`）；
   - 输入 `@` 或点击 `@` 按钮弹出会话成员列表（Agent 优先、可输入过滤、↑/↓ + Enter/Tab/Esc），选中插入 `@名字 `；消息气泡高亮 mention；
   - 群聊中 `@` 哪个/哪些 Agent 就逐个触发，`@` 人类只高亮不触发；自定义 Agent 单聊无需 @；卡片 kicker 显示归属 Agent。
 - **细节**：消息日期分隔、用户蓝色气泡、卡片内联 SVG 图标、工单/交付/节点状态与 DAG 统一配色；`renderInspector()` 轮询刷新时保留滚动位置与 `<details>` 展开态。

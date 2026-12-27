@@ -21,7 +21,7 @@ use axum::{
     },
     http::{StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post},
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -82,7 +82,12 @@ fn pick_color(kind: &UserKind, users: &[User]) -> String {
     palette[count % palette.len()].to_string()
 }
 
-fn validate_member_name(name: &str, users: &[User], _kind: &UserKind) -> Result<String, String> {
+fn validate_member_name(
+    name: &str,
+    users: &[User],
+    _kind: &UserKind,
+    except_id: Option<&str>,
+) -> Result<String, String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("name is required".into());
@@ -99,7 +104,10 @@ fn validate_member_name(name: &str, users: &[User], _kind: &UserKind) -> Result<
     {
         return Err("name is reserved for the built-in agent alias".into());
     }
-    if users.iter().any(|u| u.name.eq_ignore_ascii_case(name)) {
+    if users
+        .iter()
+        .any(|u| except_id != Some(u.id.as_str()) && u.name.eq_ignore_ascii_case(name))
+    {
         return Err(format!("name already exists: {name}"));
     }
     Ok(name.to_string())
@@ -109,6 +117,34 @@ fn clean_title(raw: Option<&str>, default_title: &str) -> String {
     let title = raw.unwrap_or("").trim();
     let title = if title.is_empty() { default_title } else { title };
     title.chars().take(80).collect()
+}
+
+fn clean_binding(raw: Option<&str>) -> Result<Option<String>, String> {
+    let binding = raw
+        .map(str::trim)
+        .map(|v| v.strip_prefix("acp:").unwrap_or(v))
+        .filter(|v| !v.is_empty())
+        .map(|v| v.to_ascii_lowercase());
+    if let Some(binding) = binding.as_deref()
+        && (binding.len() > 40
+            || !binding
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+    {
+        return Err("invalid acp_agent binding".into());
+    }
+    Ok(binding)
+}
+
+fn clean_instructions(raw: Option<&str>) -> Result<Option<String>, String> {
+    let text = raw.unwrap_or("").trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if text.chars().count() > 8000 {
+        return Err("instructions is too long (max 8000 chars)".into());
+    }
+    Ok(Some(text.to_string()))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,6 +165,7 @@ impl PersistedState {
                 title: "需求人 · 提需求与验收".into(),
                 color: "#d9d3c7".into(),
                 acp_agent: None,
+                instructions: None,
             },
             User {
                 id: "u_lin".into(),
@@ -137,6 +174,7 @@ impl PersistedState {
                 title: "产品经理".into(),
                 color: "#f3c7a2".into(),
                 acp_agent: None,
+                instructions: None,
             },
             User {
                 id: "u_chen".into(),
@@ -145,6 +183,7 @@ impl PersistedState {
                 title: "后端工程师".into(),
                 color: "#a7c7c2".into(),
                 acp_agent: None,
+                instructions: None,
             },
             User {
                 id: AGENT_USER_ID.into(),
@@ -153,6 +192,7 @@ impl PersistedState {
                 title: "AI 协作助手 · 拆解 / 执行 / 交付".into(),
                 color: "#f59e0b".into(),
                 acp_agent: None,
+                instructions: None,
             },
         ];
         let conversations = vec![
@@ -299,6 +339,7 @@ impl AppState {
                 title: "AI 协作助手 · 拆解 / 执行 / 交付".into(),
                 color: "#f59e0b".into(),
                 acp_agent: None,
+                instructions: None,
             });
         }
         let fresh_or_recovered = state.conversations.is_empty() || restored_from_backup;
@@ -491,7 +532,9 @@ pub fn app(state: AppState) -> Router {
         .route("/ws", get(ws_upgrade))
         .route("/api/bootstrap", get(bootstrap))
         .route("/api/users", get(list_users).post(create_user))
+        .route("/api/users/import", post(import_users))
         .route("/api/agents", post(register_agent))
+        .route("/api/agents/{id}", patch(update_agent))
         .route("/api/conversations", post(create_conversation))
         .route(
             "/api/conversations/{id}/messages",
@@ -604,7 +647,8 @@ async fn create_user(
     let user = {
         let mut inner = state.inner.write().await;
         let name =
-            validate_member_name(&body.name, &inner.users, &UserKind::Human).map_err(bad_request)?;
+            validate_member_name(&body.name, &inner.users, &UserKind::Human, None)
+                .map_err(bad_request)?;
         let user = User {
             id: new_id("u"),
             name,
@@ -612,6 +656,7 @@ async fn create_user(
             title: clean_title(body.title.as_deref(), "团队成员"),
             color: pick_color(&UserKind::Human, &inner.users),
             acp_agent: None,
+            instructions: None,
         };
         inner.users.push(user.clone());
         user
@@ -633,10 +678,14 @@ struct RegisterAgentBody {
     /// ACP adapter binding (`opencode`, `mock`, ...). Empty = default binding.
     #[serde(default)]
     acp_agent: Option<String>,
+    /// Optional persona / extra instructions for this Agent.
+    #[serde(default)]
+    instructions: Option<String>,
 }
 
 /// Register a custom Agent IM identity. Mentioning `@<name>` in a group (or
-/// starting a direct chat) routes the request to `acp_agent` (or the default).
+/// starting a direct chat) routes the request to `acp_agent` (or the default)
+/// and injects `instructions` as the Agent persona.
 async fn register_agent(
     State(state): State<AppState>,
     Json(body): Json<RegisterAgentBody>,
@@ -644,22 +693,10 @@ async fn register_agent(
     let user = {
         let mut inner = state.inner.write().await;
         let name =
-            validate_member_name(&body.name, &inner.users, &UserKind::Agent).map_err(bad_request)?;
-        let binding = body
-            .acp_agent
-            .as_deref()
-            .map(str::trim)
-            .map(|v| v.strip_prefix("acp:").unwrap_or(v))
-            .filter(|v| !v.is_empty())
-            .map(|v| v.to_ascii_lowercase());
-        if let Some(binding) = binding.as_deref()
-            && (binding.len() > 40
-                || !binding
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-        {
-            return Err(bad_request("invalid acp_agent binding"));
-        }
+            validate_member_name(&body.name, &inner.users, &UserKind::Agent, None)
+                .map_err(bad_request)?;
+        let binding = clean_binding(body.acp_agent.as_deref()).map_err(bad_request)?;
+        let instructions = clean_instructions(body.instructions.as_deref()).map_err(bad_request)?;
         let user = User {
             id: new_id("u_agent"),
             name,
@@ -667,6 +704,7 @@ async fn register_agent(
             title: clean_title(body.title.as_deref(), "AI 协作助手"),
             color: pick_color(&UserKind::Agent, &inner.users),
             acp_agent: binding,
+            instructions,
         };
         inner.users.push(user.clone());
         user
@@ -678,6 +716,121 @@ async fn register_agent(
         .await;
     state.broadcast("user.created", json!(user));
     Ok(Json(user))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateAgentBody {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    acp_agent: Option<String>,
+    #[serde(default)]
+    instructions: Option<String>,
+}
+
+/// Update an Agent identity: name, title, ACP binding and/or persona.
+/// Only provided fields change; an empty `acp_agent`/`instructions` clears it.
+async fn update_agent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateAgentBody>,
+) -> Result<Json<User>, (StatusCode, Json<Value>)> {
+    let updated = {
+        let mut inner = state.inner.write().await;
+        let Some(index) = inner.users.iter().position(|u| u.id == id) else {
+            return Err(not_found("agent not found"));
+        };
+        if inner.users[index].kind != UserKind::Agent {
+            return Err(bad_request("user is not an agent"));
+        }
+        let mut user = inner.users[index].clone();
+        if let Some(raw_name) = body.name.as_deref() {
+            user.name = validate_member_name(raw_name, &inner.users, &UserKind::Agent, Some(&id))
+                .map_err(bad_request)?;
+        }
+        if let Some(raw_title) = body.title.as_deref() {
+            user.title = clean_title(Some(raw_title), "AI 协作助手");
+        }
+        if let Some(raw_binding) = body.acp_agent.as_deref() {
+            user.acp_agent = clean_binding(Some(raw_binding)).map_err(bad_request)?;
+        }
+        if let Some(raw_instructions) = body.instructions.as_deref() {
+            user.instructions = clean_instructions(Some(raw_instructions)).map_err(bad_request)?;
+        }
+        inner.users[index] = user.clone();
+        user
+    };
+    state
+        .record(JournalEvent::User {
+            user: updated.clone(),
+        })
+        .await;
+    state.broadcast("user.updated", json!(updated));
+    Ok(Json(updated))
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportUsersBody {
+    users: Vec<ImportUserRow>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportUserRow {
+    name: String,
+    #[serde(default)]
+    title: Option<String>,
+}
+
+/// Bulk-import human members (CSV/people directory import). Invalid or duplicate
+/// rows are skipped and reported; valid rows are created and broadcast.
+async fn import_users(
+    State(state): State<AppState>,
+    Json(body): Json<ImportUsersBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if body.users.len() > 500 {
+        return Err(bad_request("too many users in one import (max 500)"));
+    }
+    let mut created: Vec<User> = Vec::new();
+    let mut skipped: Vec<Value> = Vec::new();
+    for row in body.users {
+        let raw_name = row.name.clone();
+        let outcome = {
+            let mut inner = state.inner.write().await;
+            let parsed = validate_member_name(&row.name, &inner.users, &UserKind::Human, None)
+                .map_err(|err| err.to_string());
+            match parsed {
+                Ok(name) => {
+                    let user = User {
+                        id: new_id("u"),
+                        name,
+                        kind: UserKind::Human,
+                        title: clean_title(row.title.as_deref(), "团队成员"),
+                        color: pick_color(&UserKind::Human, &inner.users),
+                        acp_agent: None,
+                        instructions: None,
+                    };
+                    inner.users.push(user.clone());
+                    Ok(user)
+                }
+                Err(err) => Err(err),
+            }
+        };
+        match outcome {
+            Ok(user) => {
+                state
+                    .record(JournalEvent::User {
+                        user: user.clone(),
+                    })
+                    .await;
+                state.broadcast("user.created", json!(user));
+                created.push(user);
+            }
+            Err(error) => skipped.push(json!({ "name": raw_name, "error": error })),
+        }
+    }
+    Ok(Json(json!({ "created": created, "skipped": skipped })))
 }
 
 async fn list_messages(
@@ -970,6 +1123,7 @@ async fn post_message(
             history: history.clone(),
             agent: target.acp_agent.clone(),
             agent_user_id: Some(target.agent_user_id.clone()),
+            agent_instructions: target.instructions.clone(),
         };
         tokio::spawn(async move {
             dispatch_trigger(state, trigger).await;
@@ -1052,6 +1206,7 @@ pub fn strip_mentions(content: &str) -> String {
 pub struct TriggerTarget {
     pub agent_user_id: String,
     pub acp_agent: Option<String>,
+    pub instructions: Option<String>,
     pub text: String,
 }
 
@@ -1124,6 +1279,7 @@ pub fn trigger_targets_for(
     let target = |user: &User| TriggerTarget {
         agent_user_id: user.id.clone(),
         acp_agent: user.acp_agent.clone(),
+        instructions: user.instructions.clone(),
         text: cleaned_text.to_string(),
     };
     match conv.kind {
@@ -1834,6 +1990,7 @@ mod tests {
             title: "文档".into(),
             color: "#60a5fa".into(),
             acp_agent: Some("mock".into()),
+            instructions: Some("你是严谨的文档工程师，先给结论。".into()),
         });
         inner.users.push(User {
             id: "u_zhao".into(),
@@ -1842,6 +1999,7 @@ mod tests {
             title: "运营".into(),
             color: "#c4b5fd".into(),
             acp_agent: None,
+            instructions: None,
         });
         {
             let group = inner
@@ -1872,6 +2030,10 @@ mod tests {
         assert_eq!(targets[0].acp_agent, None);
         assert_eq!(targets[1].agent_user_id, "u_doc_agent");
         assert_eq!(targets[1].acp_agent.as_deref(), Some("mock"));
+        assert_eq!(
+            targets[1].instructions.as_deref(),
+            Some("你是严谨的文档工程师，先给结论。")
+        );
         assert!(targets.iter().all(|t| t.text == cleaned));
 
         let human_only = "@赵敏 看一下这个";
@@ -1909,5 +2071,114 @@ mod tests {
         assert!(
             trigger_targets_for(&group, &inner.users, &doc_agent, "@超级助手 hi", "hi").is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn agent_settings_persona_and_people_import() {
+        let state = test_state();
+        let app = app(state.clone());
+        let post_json = |uri: &str, payload: Value| {
+            Request::post(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap()
+        };
+        let patch_json = |uri: &str, payload: Value| {
+            Request::builder()
+                .method("PATCH")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap()
+        };
+
+        let resp = app
+            .clone()
+            .oneshot(post_json(
+                "/api/agents",
+                json!({"name": "文档助手", "title": "文档整理", "acp_agent": "mock", "instructions": "初始人设"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let agent = body_json(resp).await;
+        assert_eq!(agent["instructions"], "初始人设");
+        let agent_id = agent["id"].as_str().unwrap().to_string();
+
+        let resp = app
+            .clone()
+            .oneshot(patch_json(
+                &format!("/api/agents/{agent_id}"),
+                json!({"title": "文档与规范", "acp_agent": "", "instructions": "先列目录，再写正文；结论先行。"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let updated = body_json(resp).await;
+        assert_eq!(updated["title"], "文档与规范");
+        assert!(updated["acp_agent"].is_null());
+        assert_eq!(updated["instructions"], "先列目录，再写正文；结论先行。");
+
+        let resp = app
+            .clone()
+            .oneshot(patch_json(
+                "/api/agents/u_agent",
+                json!({"instructions": "你是一个耐心的超级助手。"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let builtin = body_json(resp).await;
+        assert_eq!(builtin["instructions"], "你是一个耐心的超级助手。");
+
+        let resp = app
+            .clone()
+            .oneshot(patch_json(
+                &format!("/api/agents/{agent_id}"),
+                json!({"name": "林晓"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let resp = app
+            .clone()
+            .oneshot(patch_json("/api/agents/u_lin", json!({"title": "x"})))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let resp = app
+            .clone()
+            .oneshot(patch_json(
+                &format!("/api/agents/{agent_id}"),
+                json!({"instructions": ""}),
+            ))
+            .await
+            .unwrap();
+        let cleared = body_json(resp).await;
+        assert!(cleared["instructions"].is_null());
+
+        let resp = app
+            .clone()
+            .oneshot(post_json(
+                "/api/users/import",
+                json!({"users": [
+                    {"name": "李雷", "title": "测试工程师"},
+                    {"name": "林晓", "title": "产品经理"},
+                    {"name": "", "title": "无效"},
+                    {"name": "韩梅梅", "title": "UI 设计师"}
+                ]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let report = body_json(resp).await;
+        assert_eq!(report["created"].as_array().unwrap().len(), 2);
+        assert_eq!(report["skipped"].as_array().unwrap().len(), 2);
+        let inner = state.inner.read().await;
+        assert!(inner.users.iter().any(|u| u.name == "李雷" && u.kind == UserKind::Human));
+        assert!(inner.users.iter().any(|u| u.name == "韩梅梅" && u.kind == UserKind::Human));
+        let stored = inner.users.iter().find(|u| u.id == agent_id).unwrap();
+        assert!(stored.instructions.is_none());
     }
 }

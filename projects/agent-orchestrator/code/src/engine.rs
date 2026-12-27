@@ -27,6 +27,19 @@ use crate::record_event;
 // Public entry points
 // ---------------------------------------------------------------------------
 
+/// Merge base AgentDefinition instructions with an IM Agent persona. Empty
+/// parts are ignored; the persona is appended under a clear heading.
+pub fn combine_instructions(base: Option<&str>, persona: Option<&str>) -> Option<String> {
+    let base = base.map(str::trim).filter(|s| !s.is_empty());
+    let persona = persona.map(str::trim).filter(|s| !s.is_empty());
+    match (base, persona) {
+        (Some(base), Some(persona)) => Some(format!("{base}\n\n## IM Agent 人设\n{persona}")),
+        (Some(base), None) => Some(base.to_string()),
+        (None, Some(persona)) => Some(persona.to_string()),
+        (None, None) => None,
+    }
+}
+
 pub async fn on_trigger(
     state: &AppState,
     trigger: AgentTrigger,
@@ -41,6 +54,13 @@ pub async fn on_trigger(
     // IM Agent user that owns feedback for this trigger (custom Agent identity
     // or None for the built-in 超级助手).
     let agent_user_id = trigger.agent_user_id.clone();
+    // Optional persona of the IM Agent; appended to planner/worker instructions.
+    let agent_instructions = trigger
+        .agent_instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     // Make sure task records (roots.json) are reflected in the planner context
     // board before building this turn's PlannerRequest.
     state.recover_contexts().await;
@@ -161,8 +181,10 @@ pub async fn on_trigger(
         history: merged_history,
         agent: Some(planner_def.agent.clone()),
         model: planner_def.model.clone(),
-        instructions: (!planner_def.instructions.trim().is_empty())
-            .then(|| planner_def.instructions.clone()),
+        instructions: combine_instructions(
+            Some(planner_def.instructions.as_str()),
+            agent_instructions.as_deref(),
+        ),
         shared_context: shared_context.clone(),
         available_agents,
     };
@@ -422,6 +444,7 @@ pub async fn on_trigger(
                 requester_id: trigger.requester_id.clone(),
                 requester_name: trigger.requester_name.clone(),
                 agent_user_id: agent_user_id.clone(),
+                agent_instructions: agent_instructions.clone(),
                 trigger_message_id: trigger.message_id.clone(),
                 state: RootState::Running,
                 acceptance: plan.acceptance,
@@ -625,6 +648,7 @@ async fn run_root(state: &AppState, root_id: &str) -> Result<(), String> {
             if root.state != RootState::Running {
                 return Ok(());
             }
+            let root_agent_instructions = root.agent_instructions.clone();
             root.ensure_lifecycle_timestamps();
             for key in &dispatch {
                 let node = root
@@ -657,6 +681,10 @@ async fn run_root(state: &AppState, root_id: &str) -> Result<(), String> {
                     .and_then(|rt| state.catalog.worker_for_runtime(rt))
                     .and_then(|w| (!w.instructions.trim().is_empty()).then(|| w.instructions.clone()))
                     .or_else(|| default_worker_instructions.clone());
+                let node_instructions = combine_instructions(
+                    node_instructions.as_deref(),
+                    root_agent_instructions.as_deref(),
+                );
                 requests.push(ExecuteRequest {
                     work_item_id: node.id.clone(),
                     root_work_item_id: root.id.clone(),
@@ -1904,4 +1932,27 @@ async fn send_delivery(
 pub async fn root_snapshot(state: &AppState, root_id: &str) -> Option<RootWork> {
     let roots = state.roots.read().await;
     roots.get(root_id).cloned()
+}
+
+#[cfg(test)]
+mod persona_tests {
+    use super::combine_instructions;
+
+    #[test]
+    fn combines_base_instructions_and_im_agent_persona() {
+        assert_eq!(combine_instructions(None, None), None);
+        assert_eq!(combine_instructions(Some("  "), Some("")), None);
+        assert_eq!(
+            combine_instructions(Some("基础规则"), None).as_deref(),
+            Some("基础规则")
+        );
+        assert_eq!(
+            combine_instructions(None, Some("先给结论")).as_deref(),
+            Some("先给结论")
+        );
+        assert_eq!(
+            combine_instructions(Some("基础规则"), Some("先给结论")).as_deref(),
+            Some("基础规则\n\n## IM Agent 人设\n先给结论")
+        );
+    }
 }

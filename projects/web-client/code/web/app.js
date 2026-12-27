@@ -36,6 +36,7 @@
     replayNodeKey: null,
     // Member management modal: null = global "add member/agent" mode, else group conversation id.
     membersModalConvId: null,
+    agentSettingsId: null,
     // Composer @ mention autocomplete popup.
     mention: { open: false, items: [], index: 0, start: 0, end: 0, query: "" },
   };
@@ -325,7 +326,7 @@
       upsertConversation(evt.data);
       return;
     }
-    if (evt.type === "user.created") {
+    if (evt.type === "user.created" || evt.type === "user.updated") {
       upsertUser(evt.data);
       return;
     }
@@ -404,6 +405,7 @@
     renderQuickPrompts();
     renderInspector();
     if (mobileNavMode()) setSidebarOpen(false);
+    closeAgentSettings();
     const input = $("composer-input");
     if (input && !mobileNavMode()) input.focus();
   }
@@ -439,6 +441,14 @@
           : "单聊";
     const membersBtn = $("btn-members");
     if (membersBtn) membersBtn.classList.toggle("hidden", conv.kind !== "group");
+    const agentSettingsBtn = $("btn-agent-settings");
+    if (agentSettingsBtn) {
+      const otherId = conv.kind === "direct" ? conv.member_ids.find((id) => id !== state.me) : null;
+      const other = userById(otherId);
+      const directAgent = isAgentUser(other) ? other : null;
+      agentSettingsBtn.classList.toggle("hidden", !directAgent);
+      if (directAgent) agentSettingsBtn.setAttribute("data-agent-id", directAgent.id);
+    }
   }
 
   function convPreview(conv) {
@@ -2663,18 +2673,24 @@
     const color = user.color || "#d6d3cb";
     const isMe = user.id === state.me;
     const role = isAgentUser(user)
-      ? `Agent${user.acp_agent ? ` · acp:${user.acp_agent}` : " · 默认后端"}`
+      ? `Agent${user.acp_agent ? ` · acp:${user.acp_agent}` : " · 默认后端"}${user.instructions ? " · 已设人设" : ""}`
       : user.title || "成员";
-    const action = opts.remove
-      ? `<button class="small-btn danger member-action" type="button" data-member-remove="${escapeHtml(user.id)}"${isMe ? " disabled" : ""}>${isMe ? "我" : "移除"}</button>`
-      : `<button class="small-btn member-action" type="button" data-member-add="${escapeHtml(user.id)}">添加到群聊</button>`;
+    const editAction = isAgentUser(user)
+      ? `<button class="small-btn member-action" type="button" data-agent-edit="${escapeHtml(user.id)}">${opts.directory ? "设置人设" : "设置"}</button>`
+      : "";
+    let action = "";
+    if (!opts.directory) {
+      action = opts.remove
+        ? `<button class="small-btn danger member-action" type="button" data-member-remove="${escapeHtml(user.id)}"${isMe ? " disabled" : ""}>${isMe ? "我" : "移除"}</button>`
+        : `<button class="small-btn member-action" type="button" data-member-add="${escapeHtml(user.id)}">添加到群聊</button>`;
+    }
     return `<div class="member-row">
       <span class="mini-avatar" style="background:${escapeHtml(color)}">${escapeHtml(initials(user.name))}</span>
       <div class="member-row-main">
         <div class="member-row-name">${escapeHtml(user.name)}${isMe ? ' <span class="member-self">（我）</span>' : ""}</div>
         <div class="member-row-title">${escapeHtml(role)}</div>
       </div>
-      ${action}
+      <div class="member-row-actions">${editAction}${action}</div>
     </div>`;
   }
 
@@ -2713,6 +2729,17 @@
     if (title) title.textContent = conv ? `群成员 · ${conv.title}` : "添加 Agent / 同事";
     const groupSections = $("members-group-sections");
     if (groupSections) groupSections.classList.toggle("hidden", !conv);
+    const directory = $("members-agent-directory");
+    if (directory) {
+      const showDirectory = !conv;
+      directory.classList.toggle("hidden", !showDirectory);
+      if (showDirectory) {
+        const agents = state.users.filter((u) => isAgentUser(u));
+        $("members-agents").innerHTML = agents.length
+          ? agents.map((u) => memberRowHtml(u, { directory: true })).join("")
+          : `<div class="members-empty">还没有 Agent；在下方创建一个。</div>`;
+      }
+    }
     if (conv) {
       const current = conv.member_ids.map((id) => userById(id)).filter(Boolean);
       const currentIds = new Set(conv.member_ids);
@@ -2734,6 +2761,135 @@
     refreshRuntime().then(() => {
       if (!$("members-backdrop").classList.contains("hidden")) refreshAgentBindingSelect();
     });
+  }
+
+  // -------------------------------------------------------------------------
+  // Agent settings modal: persona / ACP binding (PATCH /api/agents/{id})
+  // -------------------------------------------------------------------------
+
+  function closeAgentSettings() {
+    state.agentSettingsId = null;
+    const backdrop = $("agent-settings-backdrop");
+    if (backdrop) backdrop.classList.add("hidden");
+  }
+
+  function openAgentSettings(agentId) {
+    const user = userById(agentId);
+    if (!isAgentUser(user)) {
+      toast("找不到这个 Agent");
+      return;
+    }
+    state.agentSettingsId = agentId;
+    $("agent-settings-heading").textContent = `Agent 设置 · ${user.name}`;
+    $("agent-settings-meta").textContent = `${user.id} · ${user.instructions ? "已配置专属人设" : "使用默认人设"}`;
+    $("agent-settings-name").value = user.name;
+    $("agent-settings-role").value = user.title || "";
+    const bindingSelect = $("agent-settings-binding");
+    bindingSelect.innerHTML = agentBindingOptions(user.acp_agent || "");
+    bindingSelect.value = user.acp_agent || "";
+    $("agent-settings-instructions").value = user.instructions || "";
+    $("agent-settings-backdrop").classList.remove("hidden");
+    refreshRuntime().then(() => {
+      if (state.agentSettingsId !== agentId || $("agent-settings-backdrop").classList.contains("hidden")) return;
+      const select = $("agent-settings-binding");
+      if (!select) return;
+      const prev = select.value;
+      select.innerHTML = agentBindingOptions(prev);
+      select.value = prev;
+    });
+    const nameInput = $("agent-settings-name");
+    if (nameInput && !mobileNavMode()) nameInput.focus();
+  }
+
+  async function saveAgentSettings() {
+    const agentId = state.agentSettingsId;
+    if (!agentId) return;
+    const name = $("agent-settings-name").value.trim();
+    const title = $("agent-settings-role").value.trim();
+    const binding = $("agent-settings-binding").value;
+    const instructions = $("agent-settings-instructions").value.trim();
+    if (!name) {
+      toast("请填写 Agent 名字");
+      $("agent-settings-name").focus();
+      return;
+    }
+    const button = $("agent-settings-save");
+    button.disabled = true;
+    try {
+      const updated = await api(`/api/agents/${encodeURIComponent(agentId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ name, title, acp_agent: binding, instructions }),
+      });
+      upsertUser(updated);
+      closeAgentSettings();
+      if (!$("members-backdrop").classList.contains("hidden")) renderMembersModal();
+      toast(`已保存 ${updated.name} 的 Agent 设置`);
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // CSV people import (POST /api/users/import)
+  // -------------------------------------------------------------------------
+
+  function parsePeopleCsv(text) {
+    const rows = [];
+    const lines = String(text || "")
+      .replace(/^\uFEFF/, "")
+      .split(/\r?\n/);
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line || line.startsWith("#")) continue;
+      const parts = line.split(/[,，\t]/).map((part) => part.trim());
+      const name = parts[0] || "";
+      const title = parts[1] || "";
+      if (!rows.length && /^(name|姓名)$/i.test(name) && /^(title|职位|职责)$/i.test(title)) continue;
+      if (!name && !title) continue;
+      rows.push({ name, title });
+    }
+    return rows;
+  }
+
+  async function importPeopleCsv() {
+    const textarea = $("import-people");
+    const button = $("btn-import-people");
+    const resultEl = $("import-result");
+    const rows = parsePeopleCsv(textarea.value);
+    if (!rows.length) {
+      toast("请粘贴 CSV 内容：每行 姓名,职位");
+      textarea.focus();
+      return;
+    }
+    button.disabled = true;
+    try {
+      const result = await api("/api/users/import", {
+        method: "POST",
+        body: JSON.stringify({ users: rows }),
+      });
+      const created = result.created || [];
+      const skipped = result.skipped || [];
+      for (const user of created) upsertUser(user);
+      const inGroup = Boolean(
+        state.membersModalConvId &&
+          state.conversations.some((c) => c.id === state.membersModalConvId && c.kind === "group"),
+      );
+      resultEl.textContent =
+        `成功导入 ${created.length} 位同事` +
+        (inGroup && created.length ? "，可在上方「添加已有成员」加入本群" : "") +
+        (skipped.length ? `；跳过 ${skipped.length} 行：${skipped.map((s) => `${s.name || "(空)"}（${s.error}）`).join("；")}` : "");
+      if (created.length) {
+        textarea.value = "";
+        renderMembersModal();
+      }
+      toast(`已导入 ${created.length} 位同事${skipped.length ? `，跳过 ${skipped.length} 行` : ""}`);
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      button.disabled = false;
+    }
   }
 
   async function addExistingMember(userId) {
@@ -3044,6 +3200,11 @@
       removeGroupMember(removeMemberEl.getAttribute("data-member-remove"));
       return;
     }
+    const agentEditEl = event.target.closest && event.target.closest("[data-agent-edit]");
+    if (agentEditEl) {
+      openAgentSettings(agentEditEl.getAttribute("data-agent-edit"));
+      return;
+    }
     const zoomBtn = event.target.closest && event.target.closest("[data-dag-zoom]");
     if (zoomBtn) {
       handleDagZoomClick(zoomBtn);
@@ -3224,6 +3385,27 @@
   if (createHumanBtn) createHumanBtn.addEventListener("click", () => createMemberFromForm("human"));
   const createAgentBtn = $("btn-create-agent");
   if (createAgentBtn) createAgentBtn.addEventListener("click", () => createMemberFromForm("agent"));
+  const importPeopleBtn = $("btn-import-people");
+  if (importPeopleBtn) importPeopleBtn.addEventListener("click", importPeopleCsv);
+  const agentSettingsBtn = $("btn-agent-settings");
+  if (agentSettingsBtn) {
+    agentSettingsBtn.addEventListener("click", () => {
+      const agentId = agentSettingsBtn.getAttribute("data-agent-id");
+      if (agentId) openAgentSettings(agentId);
+    });
+  }
+  const agentSettingsClose = $("agent-settings-close");
+  if (agentSettingsClose) agentSettingsClose.addEventListener("click", closeAgentSettings);
+  const agentSettingsCancel = $("agent-settings-cancel");
+  if (agentSettingsCancel) agentSettingsCancel.addEventListener("click", closeAgentSettings);
+  const agentSettingsSave = $("agent-settings-save");
+  if (agentSettingsSave) agentSettingsSave.addEventListener("click", saveAgentSettings);
+  const agentSettingsBackdrop = $("agent-settings-backdrop");
+  if (agentSettingsBackdrop) {
+    agentSettingsBackdrop.addEventListener("click", (event) => {
+      if (event.target === agentSettingsBackdrop) closeAgentSettings();
+    });
+  }
   $("modal-close").addEventListener("click", closeModal);
   $("modal-cancel").addEventListener("click", closeModal);
   $("modal-submit").addEventListener("click", submitModal);
@@ -3266,6 +3448,11 @@
     const modalBackdrop = $("modal-backdrop");
     if (modalBackdrop && !modalBackdrop.classList.contains("hidden")) {
       closeModal();
+      return;
+    }
+    const agentBackdrop = $("agent-settings-backdrop");
+    if (agentBackdrop && !agentBackdrop.classList.contains("hidden")) {
+      closeAgentSettings();
       return;
     }
     const membersBackdrop = $("members-backdrop");
