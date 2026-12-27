@@ -15,6 +15,7 @@ Super Agent IM 的可运行工程实践：人在 IM 里提需求、看交付、�
 | **[docs/BEST-PRACTICES.md](docs/BEST-PRACTICES.md)** | 什么算“最佳”？Planner 如何决定拆不拆/怎么拆？上下文有哪些类型与怎么载入？ | `reply/confirm/act/plan` 四档执行模式与路由规则、过度拆分红线、拆分质量护栏与评估集、11 类上下文与按角色 `ContextPack`、SSH 探测案例复盘、路线图 |
 
 - IM UI 对比 POC（Mattermost vs Zulip，保留旧 WebUI 并行测试）：[docs/IM-POC.md](docs/IM-POC.md)。
+- UI 设计统一方案（参考 Mattermost 与飞书 H5）：[docs/UI-DESIGN.md](docs/UI-DESIGN.md)；参考源码/观察素材在 [references/](references/README.md)。
 - 子项目分工与端口：[projects/README.md](projects/README.md)；每个子项目 `projects/<name>/docs/README.md` 只写自己的边界和入口。
 - 历史/背景资料：[docs/VISION.md](docs/VISION.md)、[docs/IM-CLIENT-OPTIONS.md](docs/IM-CLIENT-OPTIONS.md)、[docs/SUPERAGENT-COMPARE.md](docs/SUPERAGENT-COMPARE.md)、[docs/CONVENTIONS.md](docs/CONVENTIONS.md)。
 
@@ -62,6 +63,7 @@ pwsh scripts/start-all.ps1 -RestoreBackup latest
 pwsh scripts/start-all.ps1 -Fresh -Deterministic -StepDelayMs 60
 pwsh scripts/e2e-smoke.ps1
 node scripts/ui-check.mjs
+node scripts/ui-layout-check.mjs
 node scripts/ws-check.mjs
 pwsh scripts/verify-interactions.ps1 -NoBuild
 ```
@@ -108,16 +110,16 @@ pwsh scripts/start-all.ps1 -Fresh
 
 | 检查 | 最近结果 |
 |---|---|
-| `cargo test --workspace` | **78 passed / 0 failed** |
+| `cargo test --workspace` | **81 passed / 0 failed** |
 | `cargo clippy --workspace --all-targets` | **0 warnings** |
 | `scripts/verify-opencode.ps1 -NoBuild`（真实 opencode 基线） | **62 checks PASS**（root `wi_be42495c7cbe`：planner 10.9s、root 43.4s、2 节点、7 工具调用、7 checks、2 产物；共享上下文与 `AGENT_CONTEXT.md` 通过） |
 | `scripts/e2e-smoke.ps1`（确定性 mock ACP） | **76 checks PASS** |
 | `scripts/verify-interactions.ps1 -NoBuild` | **56 checks PASS** |
-| `node scripts/ui-check.mjs` + 运行实况专项检查 | **PASS**（截图在 `docs/assets/`，含运行实况 `ui-07-runtime.png`、运行回放 `ui-08-replay.png`）；覆盖任务视图 / Agent 视角 / 运行回放三视图、DAG 缩放/拖拽、节点详情 |
+| `node scripts/ui-check.mjs` + `node scripts/ui-layout-check.mjs` | **39 + 25 checks PASS**（截图 `docs/assets/ui-01..07`、`ui-11..16`；覆盖运行实况三视图/回放、DAG 缩放拖拽与节点详情、桌面三栏折叠、平板抽屉、手机抽屉与全屏运行实况、无横向溢出/无 console error）；旧 `ui-08..10` 为专项检查/真实 opencode 运行截图 |
 | `node scripts/ws-check.mjs` | **PASS** |
 | `scripts/verify-todolist.ps1 -NoBuild`（真实 opencode，2026-12-27） | **76 checks PASS**（root `wi_99c4a76287a5`：6 节点 / 11 条依赖边 / 638s / 11 产物 / 自动部署 `http://127.0.0.1:18420/` 健康；Delivery 卡片带可点击部署链接；详见 [docs/SYSTEM-DESIGN.md](docs/SYSTEM-DESIGN.md) §7.4） |
 
-> 说明：78 个单测/静态检查是当前工作树最新结果（覆盖 WAL/重放、持久化恢复、运行实况三视图/重启历史恢复/运行回放、DAG 缩放/拖拽、Planner 四档决策 `reply/confirm/act/plan` 与 `act` 快速通道、依赖完整性校验/自动修复与 `max_parallel` 并行宽度提升、长任务超时取消续跑、`/api/runtime` 与 `/api/roots/{id}/history` 聚合等）；端到端数字来自 2026-12-26 的基线运行，另有新一轮运行实况专项 UI 检查与真实 opencode 实测；完整日志在 `.run/`（不入库）。
+> 说明：81 个单测/静态检查是当前工作树最新结果（覆盖 WAL/重放、持久化恢复、运行实况三视图/重启历史恢复/运行回放、DAG 缩放/拖拽、Planner 四档决策 `reply/confirm/act/plan` 与 `act` 快速通道、依赖完整性校验/自动修复与 `max_parallel` 并行宽度提升、长任务超时取消续跑、`/api/runtime` 与 `/api/roots/{id}/history` 聚合、ACP 会话恢复等）；端到端数字来自 2026-12-26 的基线运行，另有新一轮运行实况专项 UI 检查、响应式布局检查与真实 opencode 实测；完整日志在 `.run/`（不入库）。
 
 ## 仓库结构
 

@@ -13,6 +13,7 @@
 - 交付物中心：类型筛选与搜索、Checks、单文件下载、**下载全部 ZIP**、Markdown 报告预览、代码文件树/文本预览、动态 renderer 沙箱 iframe 预览；
 - `<details>` 折叠区展开状态跨轮询保留；API 鉴权失败时提示从飞书任务卡重新打开；
 - 卡片链接只指向飞书 H5 面板，不指向 Mattermost / 旧 WebUI。
+- 视觉 token 与 WebUI 统一（主色 `#3370ff`、正文 `#1f2329`、次级 `#646a73`、边框 `#e4e7ec`、底色 `#f5f6f7`、圆角/语义色），见 [docs/UI-DESIGN.md](../../../docs/UI-DESIGN.md)；参考素材在 [references/](../../references/feishu-h5/README.md)。
 
 ## 截图
 

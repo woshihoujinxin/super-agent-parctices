@@ -91,6 +91,21 @@
     return text.slice(0, 1);
   }
 
+  const ICON_PATHS = {
+    layers:
+      '<path d="m12 2 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5"/><path d="m3 17 9 5 9-5"/>',
+    verify:
+      '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="m16 11 2 2 4-4"/>',
+    package:
+      '<path d="m7.5 4.27 9 5.15"/><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/>',
+    help:
+      '<circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/>',
+  };
+
+  function svgIcon(name, size = 16) {
+    return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON_PATHS[name] || ""}</svg>`;
+  }
+
   function isAgentDirect(conv) {
     return conv && conv.kind === "direct" && conv.member_ids.includes("u_agent");
   }
@@ -115,7 +130,7 @@
     return {
       title: other.name,
       subtitle: otherId === "u_agent" ? "AI 协作助手 · 拆解 / 执行 / 交付" : `${other.title || "成员"} · 单聊`,
-      avatar: initials(other.name),
+      avatar: otherId === "u_agent" ? "AI" : initials(other.name),
       avatarClass: otherId === "u_agent" ? "agent" : "human",
     };
   }
@@ -333,8 +348,9 @@
     renderMessages();
     renderQuickPrompts();
     renderInspector();
+    if (mobileNavMode()) setSidebarOpen(false);
     const input = $("composer-input");
-    if (input) input.focus();
+    if (input && !mobileNavMode()) input.focus();
   }
 
   function latestRootInConversation(convId) {
@@ -350,7 +366,11 @@
     const conv = activeConv();
     if (!conv) return;
     const display = convDisplay(conv);
-    $("chat-avatar").textContent = display.avatar;
+    const avatarEl = $("chat-avatar");
+    if (avatarEl) {
+      avatarEl.textContent = display.avatar;
+      avatarEl.className = `chat-avatar ${display.avatarClass}`;
+    }
     $("chat-title").textContent = display.title;
     $("chat-subtitle").textContent = display.subtitle;
     $("header-badge").textContent = conv.kind === "group" ? "群聊 · Agent" : "单聊 · Agent";
@@ -377,15 +397,14 @@
       const lb = lastTime(b.id);
       return lb.localeCompare(la);
     });
-    list.innerHTML = sorted
-      .map((conv) => {
-        const display = convDisplay(conv);
-        const msgs = messagesOf(conv.id);
-        const last = msgs[msgs.length - 1];
-        const active = conv.id === state.activeConvId ? " active" : "";
-        const unread = state.unread.has(conv.id) ? '<span class="conv-dot"></span>' : "";
-        const time = last ? fmtTime(last.created_at) : "";
-        return `<button class="conv-item${active}" data-conv="${escapeHtml(conv.id)}" type="button">
+    const itemHtml = (conv) => {
+      const display = convDisplay(conv);
+      const msgs = messagesOf(conv.id);
+      const last = msgs[msgs.length - 1];
+      const active = conv.id === state.activeConvId;
+      const unread = state.unread.has(conv.id) ? '<span class="conv-dot" title="未读"></span>' : "";
+      const time = last ? fmtTime(last.created_at) : "";
+      return `<button class="conv-item${active ? " active" : ""}" data-conv="${escapeHtml(conv.id)}" type="button" title="${escapeHtml(display.title)}"${active ? ' aria-current="page"' : ""}>
           <div class="conv-avatar ${display.avatarClass}">${escapeHtml(display.avatar)}</div>
           <div class="conv-main">
             <div class="conv-title-row">
@@ -396,7 +415,21 @@
           </div>
           ${unread}
         </button>`;
-      })
+    };
+    const sections = [
+      { key: "group", label: "群聊", items: sorted.filter((c) => c.kind === "group") },
+      { key: "direct", label: "私信", items: sorted.filter((c) => c.kind !== "group") },
+    ].filter((section) => section.items.length);
+    list.innerHTML = sections
+      .map(
+        (section) => `<div class="conv-section" data-section="${section.key}">
+          <div class="conv-section-head">
+            <span class="conv-section-label">${section.label}</span>
+            <span class="conv-section-count">${section.items.length}</span>
+          </div>
+          ${section.items.map(itemHtml).join("")}
+        </div>`,
+      )
       .join("");
   }
 
@@ -526,7 +559,7 @@
       : "";
     return `<div class="card-msg${selected}" data-root="${escapeHtml(card.root_id)}">
       <div class="card-top">
-        <div class="card-icon">⚙</div>
+        <div class="card-icon work">${svgIcon("layers")}</div>
         <div class="card-title-wrap">
           <div class="card-kicker">Work DAG · ${escapeHtml(POLICY_LABEL[card.acceptance_policy] || card.acceptance_policy)}${plannerLabel ? ` · ${escapeHtml(plannerLabel)}` : ""}</div>
           <div class="card-title">${rootTicket}${escapeHtml(card.title)}</div>
@@ -632,7 +665,7 @@
       : "";
     return `<div class="card-msg${selected}" data-root="${escapeHtml(card.root_id)}">
       <div class="card-top">
-        <div class="card-icon ${pending ? "verify" : "delivery"}">${pending ? "👤" : "📦"}</div>
+        <div class="card-icon ${pending ? "verify" : "delivery"}">${svgIcon(pending ? "verify" : "package")}</div>
         <div class="card-title-wrap">
           <div class="card-kicker">${pending ? "Verify Ready · 待人工验收" : "Delivery Bundle · 交付汇总"}</div>
           <div class="card-title">${escapeHtml(card.title)}</div>
@@ -665,7 +698,7 @@
       .join("");
     return `<div class="card-msg">
       <div class="card-top">
-        <div class="card-icon">❓</div>
+        <div class="card-icon confirm">${svgIcon("help")}</div>
         <div class="card-title-wrap">
           <div class="card-kicker">Confirm · 先确认再执行</div>
           <div class="card-title">需要补充信息</div>
@@ -693,19 +726,27 @@
       </div>`;
       return;
     }
-    container.innerHTML = list
-      .map((msg) => {
-        if (msg.card) {
-          if (msg.card.type === "work") return renderWorkCard(msg.card, msg);
-          if (msg.card.type === "delivery") return renderDeliveryCard(msg.card);
-          if (msg.card.type === "confirm") return renderConfirmCard(msg.card);
-        }
-        const mine = msg.sender_id === state.me;
-        const user = userById(msg.sender_id);
-        const avatarClass = mine ? "mine" : msg.sender_kind === "agent" ? "agent" : "human";
-        const agentText = msg.sender_kind === "agent" ? " agent-text" : "";
-        const avatar = mine ? "我" : initials(user ? user.name : msg.sender_name);
-        return `<div class="msg-row${mine ? " mine" : ""}">
+    const dayLabel = (date) => {
+      const now = new Date();
+      const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+      const target = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+      const diffDays = Math.round((today - target) / 86400000);
+      if (diffDays === 0) return "今天";
+      if (diffDays === 1) return "昨天";
+      return `${date.getMonth() + 1}月${date.getDate()}日`;
+    };
+    const renderOne = (msg) => {
+      if (msg.card) {
+        if (msg.card.type === "work") return renderWorkCard(msg.card, msg);
+        if (msg.card.type === "delivery") return renderDeliveryCard(msg.card);
+        if (msg.card.type === "confirm") return renderConfirmCard(msg.card);
+      }
+      const mine = msg.sender_id === state.me;
+      const user = userById(msg.sender_id);
+      const avatarClass = mine ? "mine" : msg.sender_kind === "agent" ? "agent" : "human";
+      const agentText = msg.sender_kind === "agent" ? " agent-text" : "";
+      const avatar = mine ? "我" : initials(user ? user.name : msg.sender_name);
+      return `<div class="msg-row${mine ? " mine" : ""}">
           <div class="msg-avatar ${avatarClass}">${escapeHtml(avatar)}</div>
           <div class="msg-body">
             <div class="msg-meta">
@@ -715,6 +756,20 @@
             <div class="bubble${agentText}">${nl2br(msg.content)}</div>
           </div>
         </div>`;
+    };
+    let lastDayKey = "";
+    container.innerHTML = list
+      .map((msg) => {
+        let divider = "";
+        const d = msg.created_at ? new Date(msg.created_at) : null;
+        if (d && !Number.isNaN(d.getTime())) {
+          const key = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+          if (key !== lastDayKey) {
+            lastDayKey = key;
+            divider = `<div class="day-divider"><span>${escapeHtml(dayLabel(d))}</span></div>`;
+          }
+        }
+        return divider + renderOne(msg);
       })
       .join("");
     container.scrollTop = container.scrollHeight;
@@ -739,8 +794,8 @@
         prompts
           .map((p) => `<button class="quick-chip" type="button" data-action="quick" data-text="${escapeHtml(p)}">${escapeHtml(p)}</button>`)
           .join("");
-      input.placeholder = "给超级助手发消息，Enter 发送，Shift+Enter 换行";
-      $("composer-hint").textContent = "超级助手会区分 reply / confirm / plan：需要产出物时才拆解 DAG 并执行。";
+      input.placeholder = "给超级助手发消息，Enter 发送";
+      $("composer-hint").textContent = "超级助手会区分 reply / confirm / plan：需要产出物时才拆解 DAG 并执行。Shift+Enter 换行。";
     } else if (conv.kind === "group" && hasAgent(conv)) {
       const prompts = [
         "@超级助手 帮我调研 Rust Web 框架并输出对比报告",
@@ -751,12 +806,12 @@
         prompts
           .map((p) => `<button class="quick-chip" type="button" data-action="quick" data-text="${escapeHtml(p)}">${escapeHtml(p)}</button>`)
           .join("");
-      input.placeholder = "发消息… 在群里 @超级助手 可召唤 Agent";
-      $("composer-hint").textContent = "群聊中只有 @超级助手 的消息会触发 Agent，其他消息作为普通协作消息。";
+      input.placeholder = "发消息… @超级助手 可召唤 Agent";
+      $("composer-hint").textContent = "群聊中只有 @超级助手 的消息会触发 Agent，其他消息作为普通协作消息。Shift+Enter 换行。";
     } else {
       wrap.innerHTML = "";
-      input.placeholder = "输入消息，Enter 发送，Shift+Enter 换行";
-      $("composer-hint").textContent = conv.kind === "group" ? "普通群聊：成员可以正常对话。" : "普通单聊。";
+      input.placeholder = "输入消息，Enter 发送";
+      $("composer-hint").textContent = conv.kind === "group" ? "普通群聊：成员可以正常对话。Shift+Enter 换行。" : "普通单聊。Shift+Enter 换行。";
     }
   }
 
@@ -1030,7 +1085,7 @@
           <svg class="dag-svg" xmlns="http://www.w3.org/2000/svg" width="${Math.round(width * zoom)}" height="${Math.round(height * zoom)}" viewBox="0 0 ${width} ${height}" style="--dag-base-w:${width}" role="img" aria-label="任务 DAG 运行图">
             <defs>
               <marker id="${markerId}" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-                <path d="M 0 0 L 10 5 L 0 10 z" fill="#b9b1a4"></path>
+                <path d="M 0 0 L 10 5 L 0 10 z" fill="#98a6bd"></path>
               </marker>
             </defs>
             ${edges.join("")}
@@ -1941,7 +1996,7 @@
     body.scrollTop = scrollTop;
     const sub = $("rt-sub");
     if (sub) {
-      sub.textContent = `每 1.2 秒刷新 · 最近刷新 ${new Date().toLocaleTimeString()} · 数据源 orchestrator /api/runtime + gateway /api/live + bridge /api/acp/live`;
+      sub.innerHTML = `每 1.2 秒刷新 · 最近刷新 ${escapeHtml(new Date().toLocaleTimeString())}<span class="rt-sub-detail"> · 数据源 orchestrator /api/runtime + gateway /api/live + bridge /api/acp/live</span>`;
     }
   }
 
@@ -2224,9 +2279,11 @@
     </div>`;
     html += `<hr class="insp-divider" />
       <div class="insp-empty" style="font-size:11.5px">任务状态实时同步自 orchestrator（每 1.2s 轮询 /api/runtime）；实时 Agent 执行来自 gateway /api/live 与 bridge /api/acp/live；工单来自 workitem-service；产物由 artifact-service 按 SHA-256 存储。</div>`;
+    const prevScroll = body.scrollTop;
     const openDetails = captureOpenDetails(body);
     body.innerHTML = html;
     restoreOpenDetails(body, openDetails);
+    body.scrollTop = prevScroll;
     ensureTicketGraph(rid);
   }
 
@@ -2465,6 +2522,70 @@
   }
 
   // -------------------------------------------------------------------------
+  // Responsive shell: sidebar drawer (<=900px) + workbench drawer (<=1280px)
+  // -------------------------------------------------------------------------
+
+  const INSPECTOR_DRAWER_MQ = window.matchMedia("(max-width: 1280px)");
+  const MOBILE_NAV_MQ = window.matchMedia("(max-width: 900px)");
+
+  function inspectorIsDrawer() {
+    return INSPECTOR_DRAWER_MQ.matches;
+  }
+
+  function mobileNavMode() {
+    return MOBILE_NAV_MQ.matches;
+  }
+
+  function isInspectorVisible() {
+    if (inspectorIsDrawer()) return document.body.classList.contains("inspector-open");
+    return !document.body.classList.contains("inspector-collapsed");
+  }
+
+  function setSidebarOpen(open) {
+    document.body.classList.toggle("sidebar-open", Boolean(open));
+    syncShellUi();
+  }
+
+  function setInspectorOpen(open) {
+    if (inspectorIsDrawer()) {
+      document.body.classList.toggle("inspector-open", Boolean(open));
+      document.body.classList.remove("inspector-collapsed");
+    } else {
+      document.body.classList.toggle("inspector-collapsed", !open);
+      document.body.classList.remove("inspector-open");
+    }
+    syncShellUi();
+  }
+
+  function syncShellUi() {
+    const drawerOpen =
+      document.body.classList.contains("sidebar-open") || document.body.classList.contains("inspector-open");
+    const backdrop = $("shell-backdrop");
+    if (backdrop) backdrop.classList.toggle("is-visible", drawerOpen);
+    const workbenchBtn = $("btn-workbench");
+    if (workbenchBtn) workbenchBtn.setAttribute("aria-expanded", String(isInspectorVisible()));
+    const menuBtn = $("btn-sidebar-toggle");
+    if (menuBtn) menuBtn.setAttribute("aria-expanded", String(document.body.classList.contains("sidebar-open")));
+  }
+
+  function closeShellDrawers() {
+    document.body.classList.remove("sidebar-open", "inspector-open");
+    syncShellUi();
+  }
+
+  function handleViewportModeChange() {
+    if (!inspectorIsDrawer()) document.body.classList.remove("inspector-open");
+    if (!mobileNavMode()) document.body.classList.remove("sidebar-open");
+    syncShellUi();
+  }
+
+  if (typeof INSPECTOR_DRAWER_MQ.addEventListener === "function") {
+    INSPECTOR_DRAWER_MQ.addEventListener("change", handleViewportModeChange);
+    MOBILE_NAV_MQ.addEventListener("change", handleViewportModeChange);
+  }
+  window.addEventListener("resize", handleViewportModeChange);
+
+  // -------------------------------------------------------------------------
   // Event wiring
   // -------------------------------------------------------------------------
 
@@ -2509,6 +2630,7 @@
         state.followLatest = false;
         renderMessages();
         renderInspector();
+        if (inspectorIsDrawer()) setInspectorOpen(true);
       } else if (action === "open-runtime") {
         if (actionEl.getAttribute("data-root")) state.selectedRootId = actionEl.getAttribute("data-root");
         openRuntimeModal();
@@ -2520,6 +2642,7 @@
         closeRuntimeModal();
         renderMessages();
         renderInspector();
+        if (inspectorIsDrawer()) setInspectorOpen(true);
       } else if (action === "rt-view") {
         const nextView = actionEl.getAttribute("data-view") || "tasks";
         if (nextView !== "replay") stopReplay();
@@ -2605,6 +2728,16 @@
   $("modal-backdrop").addEventListener("click", (event) => {
     if (event.target === $("modal-backdrop")) closeModal();
   });
+  const sidebarToggle = $("btn-sidebar-toggle");
+  if (sidebarToggle) sidebarToggle.addEventListener("click", () => setSidebarOpen(true));
+  const sidebarClose = $("btn-sidebar-close");
+  if (sidebarClose) sidebarClose.addEventListener("click", () => setSidebarOpen(false));
+  const workbenchToggle = $("btn-workbench");
+  if (workbenchToggle) workbenchToggle.addEventListener("click", () => setInspectorOpen(!isInspectorVisible()));
+  const inspectorClose = $("btn-inspector-close");
+  if (inspectorClose) inspectorClose.addEventListener("click", () => setInspectorOpen(false));
+  const shellBackdrop = $("shell-backdrop");
+  if (shellBackdrop) shellBackdrop.addEventListener("click", closeShellDrawers);
   const runtimeBtn = $("btn-runtime");
   if (runtimeBtn) runtimeBtn.addEventListener("click", openRuntimeModal);
   const runtimeClose = $("rt-close");
@@ -2623,7 +2756,19 @@
     });
   }
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && state.runtimeModalOpen) closeRuntimeModal();
+    if (event.key !== "Escape") return;
+    if (state.runtimeModalOpen) {
+      closeRuntimeModal();
+      return;
+    }
+    const modalBackdrop = $("modal-backdrop");
+    if (modalBackdrop && !modalBackdrop.classList.contains("hidden")) {
+      closeModal();
+      return;
+    }
+    if (document.body.classList.contains("sidebar-open") || document.body.classList.contains("inspector-open")) {
+      closeShellDrawers();
+    }
   });
   document.addEventListener("change", (event) => {
     const el = event.target;
@@ -2692,5 +2837,6 @@
   document.addEventListener("pointerup", endDagDrag);
   document.addEventListener("pointercancel", endDagDrag);
 
+  syncShellUi();
   init();
 })();

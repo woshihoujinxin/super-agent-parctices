@@ -1,0 +1,56 @@
+@use "utils/variables";
+
+@use 'sass:color';
+
+a {
+    color: variables.$primary-color;
+    cursor: pointer;
+    text-decoration: none;
+    word-break: break-word;
+
+    &:hover,
+    &:focus {
+        color: variables.$primary-color--hover;
+        outline: 0;
+    }
+}
+
+// The System Console doesn't get the theme's link colour from the .app__body rules. :where() keeps the same
+// specificity as the rule above.
+:where(.console__body) a {
+    color: var(--link-color);
+
+    &:hover,
+    &:focus {
+        color: var(--link-color);
+    }
+
+    // The base rule removes the focus outline, so mark keyboard focus another way
+    &:focus-visible {
+        text-decoration: underline;
+    }
+}
+
+button.style--link {
+    padding: 0;
+    border: none;
+    background: none;
+    color: var(--link-color);
+    cursor: pointer;
+    line-height: normal;
+    word-break: break-word;
+
+    &:hover,
+    &:focus {
+        text-decoration: underline;
+    }
+}
+
+.text-danger {
+    color: color.adjust(variables.$red, $saturation: -20%);
+
+    &:hover,
+    &:focus {
+        color: color.adjust(variables.$red, $saturation: -20%);
+    }
+}

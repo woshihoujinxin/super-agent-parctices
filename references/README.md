@@ -17,6 +17,13 @@
 
 > 结论沉淀与仓库映射见 [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) 与 [docs/SYSTEM-DESIGN.md](../docs/SYSTEM-DESIGN.md)。
 
+## UI 参考：Mattermost 与飞书 H5（2026-12-27）
+
+- [`UI-REFERENCE.md`](UI-REFERENCE.md) — 两套界面源码/观察素材的模式对比，以及「统一 token 与组件配方、不强行统一布局」的结论
+- `mattermost/` — Mattermost `webapp/` UI 相关源码的稀疏快照（`mattermost/mattermost` @ `9af3ac39`，Apache-2.0；不含 `.git`）
+- `feishu-h5/` — 飞书官方 `larksuite/lark-samples` 快照（@ `de3d8b6d`，Apache-2.0）+ `m.feishu.cn` 移动端登录页观察截图与 token 摘要；说明见 `feishu-h5/README.md`
+- 落地文档：[docs/UI-DESIGN.md](../docs/UI-DESIGN.md)；实现：`projects/web-client/code/web/`、`projects/feishu-h5/code/web/`
+
 ## 官方参考项目：dsh-superagent-prototype
 
 - 来源：<https://github.com/deepseek-ai/dsh-superagent-prototype>
