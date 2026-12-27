@@ -162,6 +162,61 @@ flowchart LR
 
 ## 4. Planner Agent（role=planner）
 
+### 4.0 用户消息如何到达 gateway（先回答这个）
+
+**用户消息不会直接发给 `acp-gateway`；gateway 也不访问 IM 数据库、不调用 IM API。** gateway 看到的“用户消息”，来自 orchestrator 通过 `AcpAgent` 发给它的请求体。完整传播链：
+
+```text
+1) 浏览器/IM 客户端
+   POST im-service /api/conversations/{conversation_id}/messages
+   body: { sender_id, content }
+
+2) im-service::post_message
+   - 落库并广播 message.created（WAL + 快照）
+   - trigger_text_for() 判断是否触发：
+     * 与 Agent 单聊：每条人类消息都触发
+     * 含 Agent 的群聊：文本含 @超级助手/@agent/@super-agent 才触发
+     * Agent 自己发的消息、普通群聊：不触发
+     * 触发时剥离 @mention 得到 trigger_text
+   - history = 该会话触发前最近 30 条消息（旧→新；卡片展开成文本）
+   - 异步 POST orchestrator /api/triggers
+     body: AgentTrigger{
+       trigger_id, source:"im", conversation_id, conversation_kind,
+       message_id, requester_id, requester_name,
+       text: trigger_text, created_at, history: HistoryTurn[]
+     }
+
+3) agent-orchestrator::on_trigger
+   - 把本轮请求写入共享上下文：human [request] = "{requester_name}: {text}"
+   - 读取会话 shared_context 快照
+   - 取 Planner AgentDefinition（agent/model/instructions/runtime）
+   - 构造 PlannerRequest{
+       conversation_id, conversation_kind, trigger_id,
+       requester_id, requester_name,
+       text,                    // ← 用户消息正文（已剥离 mention）
+       history,                 // 最近 30 条对话
+       agent?, model?, instructions?,
+       shared_context           // 上下文板快照
+     }
+   - AgentRegistry.execute(planner.runtime, AgentJob::Planner(PlannerRequest))
+   - AcpAgent POST acp-gateway /api/planner/decide
+     headers: x-acp-agent / x-acp-model
+     body: PlannerRequest（JSON）
+
+4) acp-gateway::planner_decide
+   - 从请求体读 req.text、req.history、req.shared_context、req.instructions
+   - 写 planner/<conversation_id>/AGENT_CONTEXT.md
+   - 构造 prompt：
+       ## 最近对话历史      ← req.history
+       ## 共享上下文        ← req.shared_context
+       ## 会话              ← conversation_id / requester
+       ## 当前用户消息      ← req.text.trim()   ← gateway 真正读取用户消息的位置
+       ## 决策规则 / 输出契约
+   - 经 acp-bridge 调用 ACP planner agent
+```
+
+**Worker 也不是直接从 IM 拿用户消息**：orchestrator 把 root 的 `request_text`、plan 下发的节点 `instruction` 和 root `shared_context` 放进 `ExecuteRequest`；gateway 读 `req.request_text` 作为 worker prompt 的 `## 原始用户需求（背景数据）`，读 `req.instruction` 作为 `## 本节点任务`，`req.shared_context` 用于 `AGENT_CONTEXT.md` 与 prompt 的共享上下文段。用户在后续轮次的新消息只有再次触发 Planner 后，才会通过 planner 的 plan/instruction 或共享上下文进入 Worker。
+
 ### 4.1 组件数据流图
 
 ```mermaid

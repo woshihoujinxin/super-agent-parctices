@@ -19,10 +19,10 @@ ACP 是 `Agent` 抽象的一种实现后端；本文件只描述 ACP 后端自�
 |---|---|---|
 | GET | `/health` | `status`、`implements="agent/v1"`、`driver="acp"`、`bridge_ok`、`role_bindings{planner,worker}`、运行/部署计数 |
 | GET | `/api/agents` | `role_bindings` + 代理 bridge `/api/agents`（适配器可用性） |
-| POST | `/api/planner/decide` | `PlannerRequest -> PlannerResponse`。agent：请求 `agent` > `x-acp-agent` > `PLANNER_AGENT`；model：请求 `model` > `x-acp-model` > `ACP_PLANNER_MODEL`；`instructions` 仅来自请求（Planner AgentDefinition），不会被 Worker 绑定覆盖 |
+| POST | `/api/planner/decide` | `PlannerRequest -> PlannerResponse`。agent：请求 `agent` > `x-acp-agent` > `PLANNER_AGENT`；model：请求 `model` > `ACP_PLANNER_MODEL`（planner 端点不读取 `x-acp-model`；worker 才用 header）；`instructions` 仅来自请求（Planner AgentDefinition），不会被 Worker 绑定覆盖 |
 | POST | `/api/worker/execute` | `ExecuteRequest -> ExecuteResponse`。agent/model：`x-acp-agent`/`x-acp-model` > `WORKER_AGENT`/`ACP_WORKER_MODEL` |
 | GET | `/api/runs`、`/api/runs/{id}` | 最近运行审计（kind/agent/model/attempts/tool_calls/status/error/duration/session） |
-| GET | `/api/live` | 当前/最近 live 运行快照：kind、status、phase、root/node、agent/model、elapsed_ms、activity、output_chars、tool_count、acp_session_id、error 等 |
+| GET | `/api/live` | 当前/最近 live 运行快照：kind、status、phase、root/node、agent/model、elapsed_ms、activity、output_chars、tool_count、acp_session_id、error 等；gateway 启动时从 `gateway-runs.jsonl` 恢复最近 60 条历史记录（phase=done，保留 agent/model/session/耗时/工具数；流式细节与 tool_steps 不保留） |
 | GET | `/api/deployments`、`get /api/deployments/{root_id}` | 部署记录（`deployments.json`） |
 | POST | `/api/deployments/{root_id}/stop` | 停止已部署服务 |
 
@@ -80,7 +80,8 @@ sequenceDiagram
 
 ## 4. Planner 通道规则
 
-- Prompt：系统角色（planner，不执行文件/命令）+ 最近对话历史 + `SharedContext` + 可选原生会话 + AgentDefinition instructions + 会话信息 + 用户消息 + 决策/拆分规则 + 严格 JSON 输出契约。
+- **用户消息来源**：gateway 不直连 IM；用户消息由 `AgentTrigger.text` 经 orchestrator 转为 `PlannerRequest.text` 后随 `/api/planner/decide` 请求体传入（并附 `history`、`shared_context`、`instructions`）。完整传播链见 [ARCHITECTURE.md](ARCHITECTURE.md) §4.0。
+- Prompt：系统角色（planner，不执行文件/命令）+ 最近对话历史 + `SharedContext` + 可选原生会话 + AgentDefinition instructions + 会话信息 + `req.text`（`## 当前用户消息`）+ 决策/拆分规则 + 严格 JSON 输出契约。
 - 输出 `{decision: reply|confirm|plan, ...}`；`plan` 节点 1–8 个，`key/title/description/instruction/kind/deps`；`acceptance` 为 `auto|rule|human`。gateway 校验 JSON、key 唯一、未知依赖、环；非法输出带错误重试（`GATEWAY_PLANNER_MAX_ATTEMPTS`，默认 2，最大 3）。
 - 拆分规则（prompt + 默认 persona）：`reply` 闲聊/问答；`confirm` 缺关键信息（1 个问题 + 2–4 个建议）；`plan` 复杂工作，单节点只做一个可独立验收的交付物/文件/阶段，避免把“调研+对比+写报告”或“后端+前端+测试+部署”塞进一个节点；调研/对比按对象/维度并行拆 2–4 个资料节点 → 对比/汇总 → 报告；文档/报告按“收集 → 分析/对比 → 撰写 → 校验”；复杂软件按设计、后端、前端、测试、自动部署、部署验证、文档分阶段；单节点默认 1–3 个外部来源，预计超过 5–6 分钟或来源 >3 时继续拆分；每个调研对象一个 collect 节点（可并行，`max_parallel` 建议 2–4）。
 - 返回 `PlannerResponse{decision, reply/question/hints, rationale, assumptions, title, acceptance, max_parallel, nodes[], source="acp:<agent>", agent, acp_session_id, trace[]}`。
@@ -142,6 +143,6 @@ Node 运行后若工作区根 `deploy.json` 新增/修改，gateway 自动执行
 ## 8. 错误映射与验证
 
 - **`AcpAgent` 错误分类**：HTTP 4xx → `Rejected`；5xx/连接失败 → `Unavailable`；请求超时 → `Timeout`；其他传输错误 → `Transport`；非法响应 JSON/ROLE 不匹配 → `Protocol`；未注册 hint/未配置 → `UnknownAgent`/`NotConfigured`。只有 `Err` 触发 AgentRegistry 回退。
-- **单测**：`acp-gateway`（20 tests：prompt 注入、产物/checks/trace、headers、部署、live/runtime 聚合、持久化/恢复等）、`acp-bridge`（6 tests：真实 stdio mock 握手/权限/tool_call、超时终止、HTTP API 记录、PATH/.cmd 规范化、live/cancel）、`acp-agent`（3 tests）。
+- **单测**：`acp-gateway`（21 tests：prompt 注入、产物/checks/trace、headers、部署、live/runtime 聚合、启动从历史 `gateway-runs.jsonl` 恢复 live、持久化/恢复等）、`acp-bridge`（6 tests：真实 stdio mock 握手/权限/tool_call、超时终止、HTTP API 记录、PATH/.cmd 规范化、live/cancel）、`acp-agent`（3 tests）。
 - **真实 opencode 基线（2026-12-26）**：`verify-opencode.ps1 -NoBuild` → **62 checks PASS**（root `wi_be42495c7cbe`：planner 10.9s、root 43.4s、2 节点、7 次真实工具调用、7 项 checks、2 产物、3 次 ACP 会话、无 `agent.fallback`、共享上下文与 `AGENT_CONTEXT.md` 通过）。
 - **多 ACP agent**：dsh / codex-acp / kode-acp 已具备适配器注册与握手能力验证；真实任务需要本机凭证/模型配置，未做完整真实 E2E。
