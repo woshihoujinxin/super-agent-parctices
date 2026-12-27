@@ -44,6 +44,10 @@ pub struct User {
     pub kind: UserKind,
     pub title: String,
     pub color: String,
+    /// For Agent users: optional ACP adapter binding (e.g. `opencode`, `mock`).
+    /// `None` follows the orchestrator's default planner/worker binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_agent: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -192,6 +196,9 @@ pub struct ChatMessage {
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card: Option<Card>,
+    /// Ids of conversation members mentioned in `content` (humans or agents).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -222,6 +229,14 @@ pub struct AgentTrigger {
     /// Recent messages before this one (oldest first), for planner context.
     #[serde(default)]
     pub history: Vec<HistoryTurn>,
+    /// Optional ACP agent pinned by the IM command (e.g. `/agent dsh ...`).
+    /// When set the planner runs on this agent and nodes default to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// IM Agent user id (e.g. `u_agent` or a custom `u_agent_*`) that should
+    /// own the feedback messages/cards produced for this trigger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_user_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -265,6 +280,21 @@ pub struct PlannedNodeSpec {
     pub kind: String,
     #[serde(default)]
     pub deps: Vec<String>,
+    /// Optional ACP worker adapter chosen by the planner (e.g. `dsh`,
+    /// `codex`). `None` uses the orchestrator's default worker runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+}
+
+/// Worker agent option exposed to the planner so it can route nodes to a
+/// specific ACP adapter registered in acp-bridge.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentOption {
+    /// ACP adapter id, e.g. `opencode`, `dsh`, `codex`.
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
 }
 
 /// Role of an Agent in one job. Planner and worker are both Agents; the role
@@ -352,6 +382,9 @@ pub struct PlannerRequest {
     /// Shared context entries (human requests, prior plans, worker results).
     #[serde(default)]
     pub shared_context: Vec<ContextEntry>,
+    /// Worker agents available for this plan; the planner may set `nodes[].agent`.
+    #[serde(default)]
+    pub available_agents: Vec<AgentOption>,
 }
 
 /// Structured decision produced by a planner agent (or gateway error fallback).
@@ -410,6 +443,10 @@ pub struct AgentFeedback {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card: Option<Card>,
+    /// IM Agent user id that should appear as the sender of this feedback.
+    /// `None` keeps the built-in `u_agent` / 超级助手 identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_user_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

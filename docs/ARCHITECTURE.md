@@ -178,22 +178,29 @@ flowchart LR
    body: { sender_id, content }
 
 2) im-service::post_message
-   - 落库并广播 message.created（WAL + 快照）
-   - trigger_text_for() 判断是否触发：
-     * 与 Agent 单聊：每条人类消息都触发
-     * 含 Agent 的群聊：文本含 @超级助手/@agent/@super-agent 才触发
+   - 落库并广播 message.created（WAL + 快照）；ChatMessage.mentions 记录被 @ 的成员 id
+   - trigger_targets_for() 解析
+     * 与 Agent 单聊（内置或自定义 Agent）：每条人类消息都触发该 Agent（无需 @）
+     * 群聊：只触发被 @ 的 Agent（@<名字>；内置 u_agent 兼容 @agent/@super-agent）
+       - 一条消息 @ 多个 Agent → 逐个生成独立 trigger，各自建 root
+       - 只 @ 人类成员 → 仅记录 mention，不触发
      * Agent 自己发的消息、普通群聊：不触发
-     * 触发时剥离 @mention 得到 trigger_text
+     * 触发时剥离所有成员 mention 得到 trigger_text
    - history = 该会话触发前最近 30 条消息（旧→新；卡片展开成文本）
-   - 异步 POST orchestrator /api/triggers
+   - 每个目标 Agent 异步 POST orchestrator /api/triggers
      body: AgentTrigger{
        trigger_id, source:"im", conversation_id, conversation_kind,
        message_id, requester_id, requester_name,
-       text: trigger_text, created_at, history: HistoryTurn[]
+       text: trigger_text, created_at, history: HistoryTurn[],
+       agent?,          // 该 IM Agent 绑定的 ACP 适配器（User.acp_agent）
+       agent_user_id?   // 该 IM Agent 用户 id，用于反馈归属
      }
 
 3) agent-orchestrator::on_trigger
+   - 若 trigger.agent 指定且已注册：固定 planner/worker 到该 ACP 适配器
    - 把本轮请求写入共享上下文：human [request] = "{requester_name}: {text}"
+   - RootWork.agent_user_id 保存反馈归属；该 root 的所有 AgentFeedback 回传
+     agent_user_id，im-service 用对应 Agent 身份发消息/卡片（缺省 u_agent）
    - 读取会话 shared_context 快照
    - 取 Planner AgentDefinition（agent/model/instructions/runtime）
    - 构造 PlannerRequest{
@@ -275,8 +282,8 @@ sequenceDiagram
     participant BR as acp-bridge
     participant P as planner 适配器进程
 
-    U->>IM: 发消息（直接会话或群聊 @agent）
-    IM->>O: POST /api/triggers（AgentTrigger + history）
+    U->>IM: 发消息（Agent 单聊或群聊 @ 指定 Agent，可 @ 多个）
+    IM->>O: POST /api/triggers（每个被 @ 的 Agent 一条：AgentTrigger + history + agent 绑定 + agent_user_id）
     O->>B: append human [request]
     O->>B: 读取会话上下文快照 shared_context
     O->>R: execute(hint=planner.runtime, AgentJob::Planner(PlannerRequest))

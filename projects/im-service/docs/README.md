@@ -13,28 +13,35 @@
 | `GET /`、`/styles.css`、`/app.js` | 内嵌 Web SPA（来自 `web-client` crate） |
 | `GET /health` | 健康检查（用户/会话/消息数、WS 订阅数） |
 | `GET /api/bootstrap` | 种子数据：`me`、`agent_id`、`instance_id`、`users`、`conversations`、各会话最近 80 条 `recent_messages` |
-| `GET /api/users` | 用户列表 |
+| `GET /api/users` | 用户列表（人类 + 内置/自定义 Agent） |
+| `POST /api/users` | `{name, title?}` 创建人类成员（名字唯一、不含空格/@、≤24 字）；广播 `user.created` |
+| `POST /api/agents` | `{name, title?, acp_agent?}` 注册独立 Agent 身份（`acp_agent` 为 ACP 适配器绑定，如 `mock`/`opencode`，留空跟随默认）；广播 `user.created` |
 | `POST /api/conversations` | `{kind:"direct"|"group", title, member_ids}`；自动补 `u_me`；单聊按成员集合去重 |
 | `GET /api/conversations/{id}/messages` | 会话消息 |
-| `POST /api/conversations/{id}/messages` | `{sender_id, content}` → 落库（WAL journal fsync + 快照）、广播 `message.created`、按规则异步触发 Agent；触发时附带最近 30 条 `history: HistoryTurn[]`，卡片消息展开为问题/hints、任务节点状态、交付摘要供 planner 理解上下文 |
+| `POST /api/conversations/{id}/messages` | `{sender_id, content}` → 解析 mentions、落库（WAL journal fsync + 快照）、广播 `message.created`、按规则为一到多个 Agent 异步派发 `AgentTrigger`；触发时附带最近 30 条 `history`，卡片消息展开为问题/hints、任务节点状态、交付摘要 |
+| `POST /api/conversations/{id}/members` | 群聊添加成员 `{user_ids:[...]}`；广播 `conversation.updated`；单聊返回 400 |
+| `DELETE /api/conversations/{id}/members/{user_id}` | 群聊移除成员（不能移除自己，至少保留 2 人）；广播 `conversation.updated` |
 | `POST /api/agent/actions` | 代理到 orchestrator `POST /api/actions`，透传状态码与响应体 |
 | `GET /api/roots/{id}/tickets` | 代理 orchestrator（再代理 workitem-service）的工单 + DAG 图，供 Web 工作台「工单组件」面板使用 |
 | `GET /api/runtime` | 代理 orchestrator `/api/runtime` 运行实况聚合，供 Web 同源轮询 |
 | `GET /api/roots/{id}/history` | 代理 orchestrator 的历史回放数据（审计事件 + gateway 运行记录），供 Web「运行回放」视图使用 |
-| `POST /internal/agent/events` | 接收 `AgentFeedback`：新建 Agent 消息或原地更新消息（`message_id` 存在时）并广播 |
-| `GET /ws` | WebSocket：`hello`（含 `instance_id`，前端据此发现服务端重启/重置并重新 bootstrap）、`message.created`、`message.updated`、`conversation.created` |
+| `POST /internal/agent/events` | 接收 `AgentFeedback`：新建 Agent 消息或原地更新消息（`message_id` 存在时）并广播；`agent_user_id` 指定发送身份的 Agent 用户，缺省回退 `u_agent` |
+| `GET /ws` | WebSocket：`hello`（含 `instance_id`，前端据此发现服务端重启/重置并重新 bootstrap）、`user.created`、`conversation.created`、`conversation.updated`、`message.created`、`message.updated` |
 
-## Agent 触发规则
+## Agent 触发与 @ 提及规则
 
-- 与 Agent 的**单聊**：每条人类消息都触发；先剥离 `@超级助手/@agent/@super-agent`。
-- 含 Agent 的**群聊**：仅当消息文本包含上述提及之一才触发。
-- 其他会话（普通单聊/普通群聊）或 Agent 自己发的消息：不触发。
-- 群聊普通消息正常落库广播，不打扰 Agent。
+- 会话成员中可同时有人类与多个 Agent（内置 `u_agent` 超级助手 + 自定义 `u_agent_*`）。
+- mention 解析：每个成员支持 `@<name>`；内置 `u_agent` 额外兼容 `@超级助手`、`@agent`、`@super-agent`。命中的成员 id 写入 `ChatMessage.mentions`，正文用于展示，派发前剥离所有成员 mention。
+- **单聊**：人类 ↔ Agent（含自定义 Agent）每条消息都触发该 Agent，无需 @；人类 ↔ 人类不触发。
+- **群聊**：只触发消息中被 `@` 的 Agent（1 个或多个；按会话成员顺序逐个派发独立 trigger，各自 `agent` 绑定与 `agent_user_id`）；只 `@` 人类不触发；不含 @ 的消息作为普通群消息。
+- Agent 自己发的消息永不触发。
+- 自定义 Agent 的 `User.acp_agent` 作为 `AgentTrigger.agent` 下发（orchestrator 会固定对应 ACP planner/worker 绑定，未知绑定回退默认）；`AgentTrigger.agent_user_id` 让该 Agent 的进度/交付/错误反馈以它的 IM 身份发出。
 
 ## 种子数据
 
 - 用户：`u_me` 你（需求人）、`u_lin` 林晓（产品经理）、`u_chen` 陈默（后端工程师）、`u_agent` 超级助手。
 - 会话：`c_agent` 与超级助手单聊、`c_group` 研发协作群（含 Agent）、`c_lin` 与林晓单聊。
+- 新用户/Agent 通过上面的 `POST` 接口创建并持久化（`JournalEvent::User`）。
 
 ## 环境变量
 
@@ -52,4 +59,4 @@ cargo run -p im-service
 cargo test -p im-service
 ```
 
-6 个单测：bootstrap 种子数据 + `/` 返回 SPA；触发规则；Feedback 新建与原地更新；单聊去重；卡片详情 history 渲染；持久化/备份回退/删除快照后 `journal.jsonl` 重放恢复消息。
+8 个单测：bootstrap 种子数据 + `/` 返回 SPA；内置触发规则；Feedback 新建与原地更新；单聊去重；卡片详情 history 渲染；持久化/备份回退/删除快照后 `journal.jsonl` 重放恢复消息；注册人类/Agent + 群成员增删 + 自定义 Agent 反馈归属；多 Agent mention 解析/路由与 `@` 人类不触发。

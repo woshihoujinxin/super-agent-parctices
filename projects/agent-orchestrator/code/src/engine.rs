@@ -38,6 +38,9 @@ pub async fn on_trigger(
         }
     }
     let text = trigger.text.trim().to_string();
+    // IM Agent user that owns feedback for this trigger (custom Agent identity
+    // or None for the built-in 超级助手).
+    let agent_user_id = trigger.agent_user_id.clone();
     // Make sure task records (roots.json) are reflected in the planner context
     // board before building this turn's PlannerRequest.
     state.recover_contexts().await;
@@ -59,7 +62,55 @@ pub async fn on_trigger(
             ),
         )
         .await;
-    let planner_def = state.catalog.planner().clone();
+    let requested_agent = trigger
+        .agent
+        .as_deref()
+        .map(|a| a.trim().to_ascii_lowercase())
+        .filter(|a| !a.is_empty());
+    let pinned_agent = requested_agent.as_deref().and_then(|want| {
+        state
+            .catalog
+            .workers()
+            .iter()
+            .find(|w| w.agent.eq_ignore_ascii_case(want))
+            .map(|w| w.agent.clone())
+    });
+    if let Some(want) = requested_agent.as_deref()
+        && pinned_agent.is_none()
+    {
+        eprintln!("[orchestrator] unknown trigger agent `{want}`; using default planner/worker");
+    }
+    let mut planner_def = state.catalog.planner().clone();
+    if let Some(agent) = pinned_agent.as_deref() {
+        if let Some(worker_def) = state
+            .catalog
+            .workers()
+            .iter()
+            .find(|w| w.agent.eq_ignore_ascii_case(agent))
+        {
+            planner_def.id = format!("planner:{agent}");
+            planner_def.name = format!("{} Planner Agent", worker_def.name.split(" Worker").next().unwrap_or(agent));
+            planner_def.runtime = format!("acp:{agent}");
+            planner_def.agent = agent.to_string();
+            planner_def.model = worker_def.model.clone();
+        }
+    }
+    let available_agents: Vec<super_agent_contracts::AgentOption> = state
+        .catalog
+        .workers()
+        .iter()
+        .filter(|w| {
+            pinned_agent
+                .as_deref()
+                .map(|p| w.agent.eq_ignore_ascii_case(p))
+                .unwrap_or(true)
+        })
+        .map(|w| super_agent_contracts::AgentOption {
+            id: w.agent.clone(),
+            name: w.name.clone(),
+            description: w.description.clone(),
+        })
+        .collect();
     let shared_context = state.conversation_context(&trigger.conversation_id).await;
     // Merge IM history with the durable planner context journal: entries that
     // are missing from IM history (e.g. after an IM data reset) are recovered
@@ -113,6 +164,7 @@ pub async fn on_trigger(
         instructions: (!planner_def.instructions.trim().is_empty())
             .then(|| planner_def.instructions.clone()),
         shared_context: shared_context.clone(),
+        available_agents,
     };
     let call =
         match planner::decide_with_agent(&state.agents, &planner_def.runtime, &planner_request)
@@ -176,7 +228,16 @@ pub async fn on_trigger(
                     ),
                 )
                 .await;
-            send_new_feedback(state, &trigger.conversation_id, None, "reply", &reply, None).await?;
+            send_new_feedback(
+                state,
+                &trigger.conversation_id,
+                None,
+                "reply",
+                &reply,
+                None,
+                agent_user_id.as_deref(),
+            )
+            .await?;
             record_event(state, "trigger.reply", None, json!({"text": text})).await;
             TriggerResponse {
                 accepted: true,
@@ -231,6 +292,7 @@ pub async fn on_trigger(
                 "confirm",
                 &question,
                 Some(card),
+                agent_user_id.as_deref(),
             )
             .await?;
             record_event(
@@ -326,6 +388,20 @@ pub async fn on_trigger(
                     instruction: n.instruction.clone(),
                     kind: n.kind.clone(),
                     deps: n.deps.clone(),
+                    agent: if let Some(agent) = pinned_agent.as_deref() {
+                        Some(agent.to_string())
+                    } else {
+                        n.agent
+                            .as_deref()
+                            .filter(|a| {
+                                state
+                                    .catalog
+                                    .workers()
+                                    .iter()
+                                    .any(|w| w.agent.eq_ignore_ascii_case(a))
+                            })
+                            .map(|a| a.to_ascii_lowercase())
+                    },
                     ticket_code: None,
                     status: NodeStatus::Pending,
                     attempt: 0,
@@ -345,6 +421,7 @@ pub async fn on_trigger(
                 conversation_kind: trigger.conversation_kind.clone(),
                 requester_id: trigger.requester_id.clone(),
                 requester_name: trigger.requester_name.clone(),
+                agent_user_id: agent_user_id.clone(),
                 trigger_message_id: trigger.message_id.clone(),
                 state: RootState::Running,
                 acceptance: plan.acceptance,
@@ -433,6 +510,7 @@ pub async fn on_trigger(
                 "progress",
                 &initial_text,
                 Some(Card::Work(work_card)),
+                agent_user_id.as_deref(),
             )
             .await?;
             {
@@ -572,6 +650,13 @@ async fn run_root(state: &AppState, root_id: &str) -> Result<(), String> {
                         })
                     })
                     .collect();
+                let node_agent = node.agent.clone();
+                let node_runtime = node_agent.as_deref().map(|a| format!("acp:{a}"));
+                let node_instructions = node_runtime
+                    .as_deref()
+                    .and_then(|rt| state.catalog.worker_for_runtime(rt))
+                    .and_then(|w| (!w.instructions.trim().is_empty()).then(|| w.instructions.clone()))
+                    .or_else(|| default_worker_instructions.clone());
                 requests.push(ExecuteRequest {
                     work_item_id: node.id.clone(),
                     root_work_item_id: root.id.clone(),
@@ -585,8 +670,8 @@ async fn run_root(state: &AppState, root_id: &str) -> Result<(), String> {
                     conversation_kind: root.conversation_kind.clone(),
                     dependency_results: deps,
                     revision_note: root.revision_note.clone(),
-                    runtime: None,
-                    instructions: default_worker_instructions.clone(),
+                    runtime: node_runtime,
+                    instructions: node_instructions,
                     shared_context: root.shared_context.clone(),
                 });
             }
@@ -1110,6 +1195,7 @@ async fn finalize_root(state: &AppState, root_id: &str) -> Result<(), String> {
                 Card::Work(work_card),
             )
             .await;
+            let agent_user_id = agent_user_for_root(state, root_id).await;
             let _ = send_new_feedback(
                 state,
                 &conversation_id,
@@ -1117,6 +1203,7 @@ async fn finalize_root(state: &AppState, root_id: &str) -> Result<(), String> {
                 "error",
                 &format!("任务「{title}」执行失败：{reason}。\n你可以调整需求后重新发起；旧任务记录保留为只读。"),
                 None,
+                agent_user_id.as_deref(),
             )
             .await;
         }
@@ -1226,6 +1313,7 @@ async fn fail_root(state: &AppState, root_id: &str, reason: &str) {
         Card::Work(work_card),
     )
     .await;
+    let agent_user_id = agent_user_for_root(state, root_id).await;
     let _ = send_new_feedback(
         state,
         &conversation_id,
@@ -1233,6 +1321,7 @@ async fn fail_root(state: &AppState, root_id: &str, reason: &str) {
         "error",
         &format!("任务「{title}」执行失败：{reason}"),
         None,
+        agent_user_id.as_deref(),
     )
     .await;
 }
@@ -1293,6 +1382,7 @@ async fn accept_delivery(state: &AppState, action: AgentAction) -> Result<Action
     )
     .await;
     if let Some(card) = delivery_card {
+        let agent_user_id = agent_user_for_root(state, &root_id).await;
         let text = "已接受交付，任务关闭，产物已归档可下载。";
         if let Some(msg_id) = delivery_msg.as_deref() {
             let fb = AgentFeedback {
@@ -1302,6 +1392,7 @@ async fn accept_delivery(state: &AppState, action: AgentAction) -> Result<Action
                 kind: "delivery_bundle".into(),
                 text: text.into(),
                 card: Some(card.clone()),
+                agent_user_id,
             };
             if send_feedback(state, &fb).await.is_err() {
                 send_delivery(
@@ -1467,6 +1558,7 @@ async fn reject_delivery(state: &AppState, action: AgentAction) -> Result<Action
             kind: "delivery_bundle".into(),
             text: format!("交付被驳回，已按意见返工：{reason}"),
             card: Some(card),
+            agent_user_id: agent_user_for_root(state, &root_id).await,
         };
         let _ = send_feedback(state, &fb).await;
     }
@@ -1634,6 +1726,7 @@ async fn cancel_root(state: &AppState, action: AgentAction) -> Result<ActionResu
         Card::Work(work_card),
     )
     .await;
+    let agent_user_id = agent_user_for_root(state, &root_id).await;
     let _ = send_new_feedback(
         state,
         &conv,
@@ -1643,6 +1736,7 @@ async fn cancel_root(state: &AppState, action: AgentAction) -> Result<ActionResu
             "任务「{title}」已取消。旧 DAG 只读归档；如需调整范围或验收标准，请重新发起新任务。"
         ),
         None,
+        agent_user_id.as_deref(),
     )
     .await;
     Ok(ActionResult {
@@ -1654,6 +1748,15 @@ async fn cancel_root(state: &AppState, action: AgentAction) -> Result<ActionResu
 // ---------------------------------------------------------------------------
 // Feedback / event helpers
 // ---------------------------------------------------------------------------
+
+async fn agent_user_for_root(state: &AppState, root_id: &str) -> Option<String> {
+    state
+        .roots
+        .read()
+        .await
+        .get(root_id)
+        .and_then(|r| r.agent_user_id.clone())
+}
 
 async fn send_feedback(state: &AppState, feedback: &AgentFeedback) -> Result<String, String> {
     let url = format!(
@@ -1684,6 +1787,7 @@ async fn send_new_feedback(
     kind: &str,
     text: &str,
     card: Option<Card>,
+    agent_user_id: Option<&str>,
 ) -> Result<String, String> {
     send_feedback(
         state,
@@ -1694,6 +1798,7 @@ async fn send_new_feedback(
             kind: kind.into(),
             text: text.into(),
             card,
+            agent_user_id: agent_user_id.map(str::to_string),
         },
     )
     .await
@@ -1707,6 +1812,7 @@ async fn push_progress(
     text: &str,
     card: Card,
 ) {
+    let agent_user_id = agent_user_for_root(state, root_id).await;
     let fb = AgentFeedback {
         conversation_id: conversation_id.to_string(),
         message_id: card_message_id.map(str::to_string),
@@ -1714,6 +1820,7 @@ async fn push_progress(
         kind: "progress".into(),
         text: text.into(),
         card: Some(card.clone()),
+        agent_user_id,
     };
     match send_feedback(state, &fb).await {
         Ok(_) => {}
@@ -1745,6 +1852,7 @@ async fn send_delivery(
     text: &str,
     delivery_card: Option<Card>,
 ) -> Result<(), String> {
+    let agent_user_id = agent_user_for_root(state, root_id).await;
     let message_id = if let Some(existing) = delivery_message_id {
         let fb = AgentFeedback {
             conversation_id: conversation_id.to_string(),
@@ -1753,6 +1861,7 @@ async fn send_delivery(
             kind: kind.into(),
             text: text.into(),
             card: delivery_card.clone(),
+            agent_user_id: agent_user_id.clone(),
         };
         match send_feedback(state, &fb).await {
             Ok(id) => id,
@@ -1764,6 +1873,7 @@ async fn send_delivery(
                     kind,
                     text,
                     delivery_card,
+                    agent_user_id.as_deref(),
                 )
                 .await?
             }
@@ -1776,6 +1886,7 @@ async fn send_delivery(
             kind,
             text,
             delivery_card,
+            agent_user_id.as_deref(),
         )
         .await?
     };

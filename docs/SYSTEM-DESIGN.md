@@ -86,14 +86,16 @@
 |---|---|---|
 | GET | `/`、`/app.js`、`/styles.css` | Web 客户端静态资源 |
 | GET | `/health`、`/api/bootstrap` | 健康/初始化数据（用户、会话、`instance_id`） |
-| GET | `/api/users` | 用户列表 |
+| GET / POST | `/api/users` | 用户列表 / 创建人类成员 `{name, title?}`（广播 `user.created`） |
+| POST | `/api/agents` | 注册独立 Agent 身份 `{name, title?, acp_agent?}`（`acp_agent` 为 ACP 绑定，留空跟随默认） |
 | POST | `/api/conversations` | 创建单聊/群聊（单聊按成员去重，自动补 `u_me`） |
-| GET / POST | `/api/conversations/{id}/messages` | 读取消息 / 发送消息（触发 Agent 规则：与 Agent 单聊每条触发；含 Agent 群聊需 @提及） |
+| GET / POST | `/api/conversations/{id}/messages` | 读取消息 / 发送消息（解析 `@` mentions；与 Agent 单聊每条触发，群聊只触发被 @ 的 Agent，可多个；`@` 人类不触发） |
+| POST / DELETE | `/api/conversations/{id}/members[/{user_id}]` | 群聊添加/移除成员（不能移除自己、至少 2 人；广播 `conversation.updated`） |
 | POST | `/api/agent/actions` | 代理到 orchestrator `/api/actions`（accept/reject/cancel/retry） |
 | GET | `/api/roots/{id}/tickets` | 代理 workitem 工单图 |
 | GET | `/api/runtime` | 代理 orchestrator `/api/runtime`（Web 同源轮询运行实况） |
-| POST | `/internal/agent/events` | orchestrator 回调写入/更新 Agent 消息与卡片 |
-| WS | `/ws` | `hello`（含 `instance_id`）+ 实时 `message.created`/`updated` 广播 |
+| POST | `/internal/agent/events` | orchestrator 回调写入/更新 Agent 消息与卡片；`agent_user_id` 决定发送身份的 Agent（缺省 `u_agent`） |
+| WS | `/ws` | `hello`（含 `instance_id`）+ 实时 `user.created` / `conversation.created` / `conversation.updated` / `message.created` / `message.updated` 广播 |
 
 ### 3.2 agent-orchestrator（`:8082`）
 
@@ -234,11 +236,11 @@ pwsh scripts/start-all.ps1 -RestoreBackup latest
 
 ### 7.1 单元/集成与静态检查
 
-- `cargo test --workspace`：**81 passed / 0 failed**。
+- `cargo test --workspace`：**83 passed / 0 failed**。
   - `agent-orchestrator` 19（含 `/api/runtime` 聚合、`/api/roots/{id}/history` 回放数据、`plan_parallel_width` 与 `max_parallel` 提升、`act` 快速通道映射为单节点 direct/act、任务记录重建、context journal replay、DAG/ready、planner job）
   - `acp-gateway` 24（含 `/api/live`、启动从 `gateway-runs.jsonl` 恢复历史 live、空闲超时/取消后 RESUME、planner 四档决策与依赖完整性校验/自动修复、`act` prompt 与免产物检查、上下文注入/产物/checks/deploy）
   - `acp-bridge` 9（含 live/cancel、真实 stdio mock 会话/权限/工具、超时终止、PATH/.cmd、ACP 会话 resume/load）
-  - `im-service` 6（含 WAL 重放、快照备份、卡片 history）
+  - `im-service` 8（含 WAL 重放、快照备份、卡片 history；注册人类/Agent、群成员增删、自定义 Agent 反馈归属、多 Agent mention 路由）
   - `agent-context` 5、`acp-agent` 3、`agent` 4、`workitem` 5、`artifact` 2、`contracts` 2、`web-client` 1、`super-agent` 1
 - `cargo clippy --workspace --all-targets`：**0 warnings**。
 
@@ -249,6 +251,7 @@ pwsh scripts/start-all.ps1 -RestoreBackup latest
 | `start-all.ps1 -Fresh -NoBuild -Deterministic -StepDelayMs 60` | 6 服务健康；`/api/agents` 暴露 `acp:mock` + planner/worker AgentDefinition | 启动成功 |
 | `scripts/e2e-smoke.ps1` | `/api/agents`、reply/confirm/plan、4 节点 DAG/产物/工单关系/trace、人工驳回→返工→接受、群聊、共享上下文板、`AGENT_CONTEXT.md`、事件/审计 | **76 checks PASS** |
 | `scripts/verify-interactions.ps1 -NoBuild` | 单聊/群聊/@触发、自动/规则/人工验收、pending→rejected→pending→accepted、cancel、上下文 board 全 kind、root 快照、`AGENT_CONTEXT.md`、审计 | **56 checks PASS** |
+| `node scripts/ui-collab-check.mjs`（全新确定性栈） | 添加同事/Agent、群成员增删、`@` 成员弹层过滤与键盘选择、`@` 人类不触发、`@` 多 Agent 各自派发与身份归属、自定义 Agent 单聊；截图 `ui-17..19`（见 [UI-DESIGN.md](UI-DESIGN.md) §7） | **PASS**（32 checks，3 张截图） |
 | `node scripts/ui-check.mjs` | Web 首页/工作台/交互式 DAG/卡片/**运行实况** overlays；截图写入 `docs/assets/` | **PASS**（39 checks，7 张截图 `ui-01..07`） |
 | `node scripts/ui-layout-check.mjs` | 响应式外壳：桌面三栏折叠、1100px 平板工作台抽屉、390px 手机会话/工作台抽屉与全屏运行实况、三视图分段 Tab；截图 `ui-11..16`（见 [UI-DESIGN.md](UI-DESIGN.md)） | **PASS**（25 checks，6 张截图） |
 | `node scripts/ws-check.mjs` | WebSocket hello + 用户 `message.created` + Agent 回复广播 | **PASS** |
@@ -275,7 +278,7 @@ pwsh scripts/start-all.ps1 -RestoreBackup latest
 
 ### 7.5 界面截图
 
-> 2026-12-27 起 WebUI 按 [UI-DESIGN.md](UI-DESIGN.md) 统一为 Mattermost × 飞书 H5 风格：`ui-01..07` 与 `ui-11..16` 为新界面截图；`ui-08..10` 为运行回放/真实部署专项在主题刷新前的历史抓图（功能与数据仍有效，仅配色较旧）。
+> 2026-12-27 起 WebUI 按 [UI-DESIGN.md](UI-DESIGN.md) 统一为 Mattermost × 飞书 H5 风格：`ui-01..07`、`ui-11..16` 与协作能力 `ui-17..19` 为新界面截图；`ui-08..10` 为运行回放/真实部署专项在主题刷新前的历史抓图（功能与数据仍有效，仅配色较旧）。
 
 | 首页 | 交付工作台 | 待验收 |
 |---|---|---|

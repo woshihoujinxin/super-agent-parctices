@@ -25,6 +25,11 @@ projects/web-client/code/
 - **统一**：主色 `#3370ff`、中性色 `#1f2329/#646a73/#8f959e`、边框 `#e4e7ec`、底色 `#f5f6f7`；白卡片 + 轻边框、带圆点状态药丸、蓝底主按钮、分段 Tab（运行实况三视图）、居中空状态；与 `projects/feishu-h5` 共用 token。
 - **桌面外壳（Mattermost 式）**：侧栏 280px（会话按「群聊 / 私信」分组）、会话列（头部标题 + 运行实况 + 工作台开关）、右侧工作台 368px；`#btn-workbench` 可在 ≥1281px 折叠工作台为两栏。
 - **响应式**：901–1280px 工作台变为右抽屉；≤900px 侧栏与工作台都变为抽屉（`#shell-backdrop`、`Esc` 关闭、选中会话自动收起侧栏），运行实况变为全屏 sheet；宽屏消息列/输入区最大 900px 居中。
+- **成员 / Agent / @ 协作**：
+  - 侧栏「添加 Agent / 同事」创建人类成员或独立 Agent 身份（可选 ACP 绑定：默认 / mock / opencode / ...）；新成员可在发起群聊/单聊时选择；
+  - 群头部「成员」打开群成员面板：查看/移除当前成员、添加已有成员、创建同事/Agent 并自动入群；
+  - 输入 `@` 或点击 `@` 按钮弹出会话成员列表（Agent 优先、可输入过滤、↑/↓ + Enter/Tab/Esc），选中插入 `@名字 `；消息气泡高亮 mention；
+  - 群聊中 `@` 哪个/哪些 Agent 就逐个触发，`@` 人类只高亮不触发；自定义 Agent 单聊无需 @；卡片 kicker 显示归属 Agent。
 - **细节**：消息日期分隔、用户蓝色气泡、卡片内联 SVG 图标、工单/交付/节点状态与 DAG 统一配色；`renderInspector()` 轮询刷新时保留滚动位置与 `<details>` 展开态。
 
 ## 功能
@@ -43,6 +48,7 @@ projects/web-client/code/
 
 ```powershell
 cargo test -p web-client                 # 1 项：三个内嵌资源存在且含关键标记
+node scripts/ui-collab-check.mjs         # 协作专项（需全新确定性栈）：添加同事/Agent、群成员增删、@ 选择/过滤、多 Agent 路由，生成 ui-17..19
 node scripts/ui-check.mjs                # 真实浏览器 UI 流程（含运行实况/DAG/卡片），生成 docs/assets/ui-01..07（需全局 Playwright + 本机 Chrome）
 node scripts/ui-layout-check.mjs         # 响应式布局：桌面三栏折叠 / 平板抽屉 / 手机抽屉与全屏实况 / 回放，生成 ui-11..16
 # 运行实况专项（三视图/缩放/回放）另有浏览器自动化检查，生成 docs/assets/ui-08-replay.png

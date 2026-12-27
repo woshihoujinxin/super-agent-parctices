@@ -62,6 +62,7 @@ pwsh scripts/start-all.ps1 -RestoreBackup latest
 ```powershell
 pwsh scripts/start-all.ps1 -Fresh -Deterministic -StepDelayMs 60
 pwsh scripts/e2e-smoke.ps1
+node scripts/ui-collab-check.mjs   # 全新确定性栈先跑：成员 / Agent 注册 / @ 多 Agent 路由
 node scripts/ui-check.mjs
 node scripts/ui-layout-check.mjs
 node scripts/ws-check.mjs
@@ -110,16 +111,17 @@ pwsh scripts/start-all.ps1 -Fresh
 
 | 检查 | 最近结果 |
 |---|---|
-| `cargo test --workspace` | **81 passed / 0 failed** |
+| `cargo test --workspace` | **83 passed / 0 failed** |
 | `cargo clippy --workspace --all-targets` | **0 warnings** |
 | `scripts/verify-opencode.ps1 -NoBuild`（真实 opencode 基线） | **62 checks PASS**（root `wi_be42495c7cbe`：planner 10.9s、root 43.4s、2 节点、7 工具调用、7 checks、2 产物；共享上下文与 `AGENT_CONTEXT.md` 通过） |
 | `scripts/e2e-smoke.ps1`（确定性 mock ACP） | **76 checks PASS** |
 | `scripts/verify-interactions.ps1 -NoBuild` | **56 checks PASS** |
+| `node scripts/ui-collab-check.mjs`（全新确定性栈） | **32 checks PASS**（添加同事/Agent、群成员增删、`@` 成员弹层与过滤、`@` 人类不触发、`@` 多 Agent 各自派发与身份归属、自定义 Agent 单聊；截图 `ui-17..19`） |
 | `node scripts/ui-check.mjs` + `node scripts/ui-layout-check.mjs` | **39 + 25 checks PASS**（截图 `docs/assets/ui-01..07`、`ui-11..16`；覆盖运行实况三视图/回放、DAG 缩放拖拽与节点详情、桌面三栏折叠、平板抽屉、手机抽屉与全屏运行实况、无横向溢出/无 console error）；旧 `ui-08..10` 为专项检查/真实 opencode 运行截图 |
 | `node scripts/ws-check.mjs` | **PASS** |
 | `scripts/verify-todolist.ps1 -NoBuild`（真实 opencode，2026-12-27） | **76 checks PASS**（root `wi_99c4a76287a5`：6 节点 / 11 条依赖边 / 638s / 11 产物 / 自动部署 `http://127.0.0.1:18420/` 健康；Delivery 卡片带可点击部署链接；详见 [docs/SYSTEM-DESIGN.md](docs/SYSTEM-DESIGN.md) §7.4） |
 
-> 说明：81 个单测/静态检查是当前工作树最新结果（覆盖 WAL/重放、持久化恢复、运行实况三视图/重启历史恢复/运行回放、DAG 缩放/拖拽、Planner 四档决策 `reply/confirm/act/plan` 与 `act` 快速通道、依赖完整性校验/自动修复与 `max_parallel` 并行宽度提升、长任务超时取消续跑、`/api/runtime` 与 `/api/roots/{id}/history` 聚合、ACP 会话恢复等）；端到端数字来自 2026-12-26 的基线运行，另有新一轮运行实况专项 UI 检查、响应式布局检查与真实 opencode 实测；完整日志在 `.run/`（不入库）。
+> 说明：83 个单测/静态检查是当前工作树最新结果（覆盖 WAL/重放、持久化恢复、运行实况三视图/重启历史恢复/运行回放、DAG 缩放/拖拽、Planner 四档决策 `reply/confirm/act/plan` 与 `act` 快速通道、依赖完整性校验/自动修复与 `max_parallel` 并行宽度提升、长任务超时取消续跑、`/api/runtime` 与 `/api/roots/{id}/history` 聚合、ACP 会话恢复、IM 成员/Agent 注册与 @ 多 Agent 路由等）；端到端数字来自 2026-12-26 的基线运行，另有新一轮运行实况专项 UI 检查、响应式布局检查、协作能力检查与真实 opencode 实测；完整日志在 `.run/`（不入库）。
 
 ## 仓库结构
 

@@ -21,7 +21,7 @@ use axum::{
     },
     http::{StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -65,6 +65,52 @@ impl Config {
     }
 }
 
+const HUMAN_COLORS: [&str; 6] = ["#a7c7c2", "#f3c7a2", "#c4b5fd", "#93c5fd", "#f9a8d4", "#fcd34d"];
+const AGENT_COLORS: [&str; 5] = ["#f59e0b", "#60a5fa", "#8b5cf6", "#34d399", "#f472b6"];
+const RESERVED_AGENT_NAMES: [&str; 3] = ["agent", "super-agent", "超级助手"];
+
+fn pick_color(kind: &UserKind, users: &[User]) -> String {
+    let palette = match kind {
+        UserKind::Human => &HUMAN_COLORS[..],
+        UserKind::Agent => &AGENT_COLORS[..],
+    };
+    let count = users
+        .iter()
+        .filter(|u| &u.kind == kind)
+        .count()
+        .saturating_sub(1);
+    palette[count % palette.len()].to_string()
+}
+
+fn validate_member_name(name: &str, users: &[User], _kind: &UserKind) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("name is required".into());
+    }
+    if name.chars().count() > 24 {
+        return Err("name is too long (max 24 chars)".into());
+    }
+    if name.contains('@') || name.chars().any(char::is_whitespace) {
+        return Err("name cannot contain spaces or @".into());
+    }
+    if RESERVED_AGENT_NAMES
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(name))
+    {
+        return Err("name is reserved for the built-in agent alias".into());
+    }
+    if users.iter().any(|u| u.name.eq_ignore_ascii_case(name)) {
+        return Err(format!("name already exists: {name}"));
+    }
+    Ok(name.to_string())
+}
+
+fn clean_title(raw: Option<&str>, default_title: &str) -> String {
+    let title = raw.unwrap_or("").trim();
+    let title = if title.is_empty() { default_title } else { title };
+    title.chars().take(80).collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedState {
     users: Vec<User>,
@@ -82,6 +128,7 @@ impl PersistedState {
                 kind: UserKind::Human,
                 title: "需求人 · 提需求与验收".into(),
                 color: "#d9d3c7".into(),
+                acp_agent: None,
             },
             User {
                 id: "u_lin".into(),
@@ -89,6 +136,7 @@ impl PersistedState {
                 kind: UserKind::Human,
                 title: "产品经理".into(),
                 color: "#f3c7a2".into(),
+                acp_agent: None,
             },
             User {
                 id: "u_chen".into(),
@@ -96,6 +144,7 @@ impl PersistedState {
                 kind: UserKind::Human,
                 title: "后端工程师".into(),
                 color: "#a7c7c2".into(),
+                acp_agent: None,
             },
             User {
                 id: AGENT_USER_ID.into(),
@@ -103,6 +152,7 @@ impl PersistedState {
                 kind: UserKind::Agent,
                 title: "AI 协作助手 · 拆解 / 执行 / 交付".into(),
                 color: "#f59e0b".into(),
+                acp_agent: None,
             },
         ];
         let conversations = vec![
@@ -143,6 +193,7 @@ impl PersistedState {
                 content: "你好，我是超级助手。\n\n直接告诉我你要完成的工作，我会：\n1. 判断这是闲聊/提问（直接回复）、需要澄清（先确认）还是可执行任务（拆解 DAG）；\n2. 拆解为可并行调度的步骤并交给 worker 执行；\n3. 自检后把可下载的交付物交给你，必要时由你人工验收或驳回返工。\n\n试试下方快捷指令，或在群里 @超级助手 召唤我。".into(),
                 created_at: now.clone(),
                 card: None,
+                mentions: vec![],
             },
             ChatMessage {
                 id: "m_seed_group_1".into(),
@@ -153,6 +204,7 @@ impl PersistedState {
                 content: "大家好，这个群用于同步需求与交付物。要直接让 Agent 干活时 @超级助手 即可。".into(),
                 created_at: now.clone(),
                 card: None,
+                mentions: vec![],
             },
             ChatMessage {
                 id: "m_seed_group_2".into(),
@@ -163,6 +215,7 @@ impl PersistedState {
                 content: "收到。接口和实现细节我来把关，产出物会同步到右侧工作台。".into(),
                 created_at: now.clone(),
                 card: None,
+                mentions: vec![],
             },
         ];
         Self {
@@ -245,6 +298,7 @@ impl AppState {
                 kind: UserKind::Agent,
                 title: "AI 协作助手 · 拆解 / 执行 / 交付".into(),
                 color: "#f59e0b".into(),
+                acp_agent: None,
             });
         }
         let fresh_or_recovered = state.conversations.is_empty() || restored_from_backup;
@@ -395,6 +449,13 @@ impl PersistedState {
                     self.conversations.push(conversation);
                 }
             }
+            JournalEvent::User { user } => {
+                if let Some(existing) = self.users.iter_mut().find(|u| u.id == user.id) {
+                    *existing = user;
+                } else {
+                    self.users.push(user);
+                }
+            }
         }
     }
 }
@@ -408,6 +469,7 @@ impl PersistedState {
 enum JournalEvent {
     Message { message: ChatMessage },
     Conversation { conversation: Conversation },
+    User { user: User },
 }
 
 // ---------------------------------------------------------------------------
@@ -428,11 +490,17 @@ pub fn app(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/ws", get(ws_upgrade))
         .route("/api/bootstrap", get(bootstrap))
-        .route("/api/users", get(list_users))
+        .route("/api/users", get(list_users).post(create_user))
+        .route("/api/agents", post(register_agent))
         .route("/api/conversations", post(create_conversation))
         .route(
             "/api/conversations/{id}/messages",
             get(list_messages).post(post_message),
+        )
+        .route("/api/conversations/{id}/members", post(add_members))
+        .route(
+            "/api/conversations/{id}/members/{user_id}",
+            delete(remove_member),
         )
         .route("/api/agent/actions", post(agent_action))
         .route("/api/roots/{id}/tickets", get(root_tickets))
@@ -519,6 +587,97 @@ async fn bootstrap(State(state): State<AppState>) -> Json<Value> {
 async fn list_users(State(state): State<AppState>) -> Json<Value> {
     let inner = state.inner.read().await;
     Json(json!({ "users": inner.users }))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateUserBody {
+    name: String,
+    #[serde(default)]
+    title: Option<String>,
+}
+
+/// Register a human IM member. The response is broadcast as `user.created`.
+async fn create_user(
+    State(state): State<AppState>,
+    Json(body): Json<CreateUserBody>,
+) -> Result<Json<User>, (StatusCode, Json<Value>)> {
+    let user = {
+        let mut inner = state.inner.write().await;
+        let name =
+            validate_member_name(&body.name, &inner.users, &UserKind::Human).map_err(bad_request)?;
+        let user = User {
+            id: new_id("u"),
+            name,
+            kind: UserKind::Human,
+            title: clean_title(body.title.as_deref(), "团队成员"),
+            color: pick_color(&UserKind::Human, &inner.users),
+            acp_agent: None,
+        };
+        inner.users.push(user.clone());
+        user
+    };
+    state
+        .record(JournalEvent::User {
+            user: user.clone(),
+        })
+        .await;
+    state.broadcast("user.created", json!(user));
+    Ok(Json(user))
+}
+
+#[derive(Debug, Deserialize)]
+struct RegisterAgentBody {
+    name: String,
+    #[serde(default)]
+    title: Option<String>,
+    /// ACP adapter binding (`opencode`, `mock`, ...). Empty = default binding.
+    #[serde(default)]
+    acp_agent: Option<String>,
+}
+
+/// Register a custom Agent IM identity. Mentioning `@<name>` in a group (or
+/// starting a direct chat) routes the request to `acp_agent` (or the default).
+async fn register_agent(
+    State(state): State<AppState>,
+    Json(body): Json<RegisterAgentBody>,
+) -> Result<Json<User>, (StatusCode, Json<Value>)> {
+    let user = {
+        let mut inner = state.inner.write().await;
+        let name =
+            validate_member_name(&body.name, &inner.users, &UserKind::Agent).map_err(bad_request)?;
+        let binding = body
+            .acp_agent
+            .as_deref()
+            .map(str::trim)
+            .map(|v| v.strip_prefix("acp:").unwrap_or(v))
+            .filter(|v| !v.is_empty())
+            .map(|v| v.to_ascii_lowercase());
+        if let Some(binding) = binding.as_deref()
+            && (binding.len() > 40
+                || !binding
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        {
+            return Err(bad_request("invalid acp_agent binding"));
+        }
+        let user = User {
+            id: new_id("u_agent"),
+            name,
+            kind: UserKind::Agent,
+            title: clean_title(body.title.as_deref(), "AI 协作助手"),
+            color: pick_color(&UserKind::Agent, &inner.users),
+            acp_agent: binding,
+        };
+        inner.users.push(user.clone());
+        user
+    };
+    state
+        .record(JournalEvent::User {
+            user: user.clone(),
+        })
+        .await;
+    state.broadcast("user.created", json!(user));
+    Ok(Json(user))
 }
 
 async fn list_messages(
@@ -622,6 +781,93 @@ async fn create_conversation(
     Ok(Json(conv))
 }
 
+#[derive(Debug, Deserialize)]
+struct AddMembersBody {
+    user_ids: Vec<String>,
+}
+
+async fn add_members(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<AddMembersBody>,
+) -> Result<Json<Conversation>, (StatusCode, Json<Value>)> {
+    let updated = {
+        let mut inner = state.inner.write().await;
+        let conv = inner
+            .conversation(&id)
+            .cloned()
+            .ok_or_else(|| not_found("conversation not found"))?;
+        if conv.kind != ConversationKind::Group {
+            return Err(bad_request(
+                "only group conversations support adding members",
+            ));
+        }
+        if body.user_ids.is_empty() {
+            return Err(bad_request("user_ids is empty"));
+        }
+        let mut updated = conv;
+        for user_id in &body.user_ids {
+            if inner.user(user_id).is_none() {
+                return Err(bad_request(format!("unknown member: {user_id}")));
+            }
+            if !updated.member_ids.iter().any(|m| m == user_id) {
+                updated.member_ids.push(user_id.clone());
+            }
+        }
+        if let Some(existing) = inner.conversations.iter_mut().find(|c| c.id == id) {
+            *existing = updated.clone();
+        }
+        updated
+    };
+    state
+        .record(JournalEvent::Conversation {
+            conversation: updated.clone(),
+        })
+        .await;
+    state.broadcast("conversation.updated", json!(updated));
+    Ok(Json(updated))
+}
+
+async fn remove_member(
+    State(state): State<AppState>,
+    Path((id, user_id)): Path<(String, String)>,
+) -> Result<Json<Conversation>, (StatusCode, Json<Value>)> {
+    let updated = {
+        let mut inner = state.inner.write().await;
+        let conv = inner
+            .conversation(&id)
+            .cloned()
+            .ok_or_else(|| not_found("conversation not found"))?;
+        if conv.kind != ConversationKind::Group {
+            return Err(bad_request(
+                "only group conversations support removing members",
+            ));
+        }
+        if user_id == "u_me" {
+            return Err(bad_request("cannot remove yourself from the conversation"));
+        }
+        if !conv.member_ids.iter().any(|m| m == &user_id) {
+            return Err(bad_request("user is not a member of this conversation"));
+        }
+        if conv.member_ids.len() <= 2 {
+            return Err(bad_request("group needs at least 2 members"));
+        }
+        let mut updated = conv;
+        updated.member_ids.retain(|m| m != &user_id);
+        if let Some(existing) = inner.conversations.iter_mut().find(|c| c.id == id) {
+            *existing = updated.clone();
+        }
+        updated
+    };
+    state
+        .record(JournalEvent::Conversation {
+            conversation: updated.clone(),
+        })
+        .await;
+    state.broadcast("conversation.updated", json!(updated));
+    Ok(Json(updated))
+}
+
 // ---------------------------------------------------------------------------
 // Messages + agent triggering
 // ---------------------------------------------------------------------------
@@ -645,7 +891,7 @@ async fn post_message(
         return Err(bad_request("message is too long (max 8000 chars)"));
     }
 
-    let (message, conv, sender, trigger_text, history) = {
+    let (message, conv, sender, targets, history) = {
         let mut inner = state.inner.write().await;
         let Some(conv) = inner.conversation(&conversation_id).cloned() else {
             return Err(not_found("conversation not found"));
@@ -660,6 +906,9 @@ async fn post_message(
             UserKind::Human => SenderKind::Human,
             UserKind::Agent => SenderKind::Agent,
         };
+        let mentions = mentioned_member_ids(&conv, &inner.users, &content);
+        let cleaned_text = strip_member_mentions(&conv, &inner.users, &content);
+        let targets = trigger_targets_for(&conv, &inner.users, &sender, &content, &cleaned_text);
         let message = ChatMessage {
             id: new_id("m"),
             conversation_id: conversation_id.clone(),
@@ -669,6 +918,7 @@ async fn post_message(
             content: content.clone(),
             created_at: now_iso(),
             card: None,
+            mentions,
         };
         // Recent conversation turns before this message, oldest first. Keep a
         // wider window (30 messages) and render card details (Confirm question
@@ -695,8 +945,7 @@ async fn post_message(
             })
             .collect();
         inner.messages.push(message.clone());
-        let trigger_text = trigger_text_for(&conv, &sender, &content);
-        (message, conv, sender, trigger_text, history)
+        (message, conv, sender, targets, history)
     };
 
     state
@@ -706,7 +955,7 @@ async fn post_message(
         .await;
     state.broadcast("message.created", json!(message));
 
-    if let Some(text) = trigger_text {
+    for target in targets {
         let state = state.clone();
         let trigger = AgentTrigger {
             trigger_id: new_id("tg"),
@@ -716,9 +965,11 @@ async fn post_message(
             message_id: message.id.clone(),
             requester_id: sender.id.clone(),
             requester_name: sender.name.clone(),
-            text,
+            text: target.text.clone(),
             created_at: now_iso(),
-            history,
+            history: history.clone(),
+            agent: target.acp_agent.clone(),
+            agent_user_id: Some(target.agent_user_id.clone()),
         };
         tokio::spawn(async move {
             dispatch_trigger(state, trigger).await;
@@ -796,6 +1047,106 @@ pub fn strip_mentions(content: &str) -> String {
     text.trim().to_string()
 }
 
+/// One Agent conversation member that should receive a trigger for a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerTarget {
+    pub agent_user_id: String,
+    pub acp_agent: Option<String>,
+    pub text: String,
+}
+
+/// Mention tokens that address `user`: `@<name>`, plus the legacy built-in
+/// aliases (`@agent`, `@super-agent`) for `u_agent`.
+pub fn mention_tokens(user: &User) -> Vec<String> {
+    let mut tokens = vec![format!("@{}", user.name)];
+    if user.id == AGENT_USER_ID {
+        for alias in AGENT_MENTIONS {
+            let alias = alias.to_string();
+            if !tokens.contains(&alias) {
+                tokens.push(alias);
+            }
+        }
+    }
+    tokens
+}
+
+fn conversation_mention_tokens(conv: &Conversation, users: &[User]) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    for member_id in &conv.member_ids {
+        let Some(user) = users.iter().find(|u| &u.id == member_id) else {
+            continue;
+        };
+        let mut tokens = mention_tokens(user);
+        // Longest first so `@超级助手` wins over shorter aliases when stripping.
+        tokens.sort_by_key(|t| std::cmp::Reverse(t.chars().count()));
+        out.push((user.id.clone(), tokens));
+    }
+    out
+}
+
+/// Member ids mentioned in `content` (humans and agents), in conversation order.
+pub fn mentioned_member_ids(conv: &Conversation, users: &[User], content: &str) -> Vec<String> {
+    conversation_mention_tokens(conv, users)
+        .into_iter()
+        .filter(|(_, tokens)| tokens.iter().any(|token| content.contains(token.as_str())))
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// Remove every conversation-member mention token from `content`.
+pub fn strip_member_mentions(conv: &Conversation, users: &[User], content: &str) -> String {
+    let mut tokens: Vec<String> = conversation_mention_tokens(conv, users)
+        .into_iter()
+        .flat_map(|(_, tokens)| tokens)
+        .collect();
+    tokens.sort_by_key(|t| std::cmp::Reverse(t.chars().count()));
+    let mut text = content.to_string();
+    for token in tokens {
+        text = text.replace(&token, " ");
+    }
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Resolve which Agent members should run for this message:
+/// - direct chat with an Agent member: that Agent, without needing `@`;
+/// - group chat: only Agent members explicitly mentioned (`@<name>`/aliases);
+/// - Agent senders and human-only chats never trigger anything.
+pub fn trigger_targets_for(
+    conv: &Conversation,
+    users: &[User],
+    sender: &User,
+    content: &str,
+    cleaned_text: &str,
+) -> Vec<TriggerTarget> {
+    if sender.kind == UserKind::Agent {
+        return Vec::new();
+    }
+    let target = |user: &User| TriggerTarget {
+        agent_user_id: user.id.clone(),
+        acp_agent: user.acp_agent.clone(),
+        text: cleaned_text.to_string(),
+    };
+    match conv.kind {
+        ConversationKind::Direct => conv
+            .member_ids
+            .iter()
+            .filter(|id| *id != &sender.id)
+            .filter_map(|id| users.iter().find(|u| &u.id == id))
+            .filter(|u| u.kind == UserKind::Agent)
+            .map(target)
+            .collect(),
+        ConversationKind::Group => {
+            let mentioned = mentioned_member_ids(conv, users, content);
+            mentioned
+                .iter()
+                .filter_map(|id| users.iter().find(|u| &u.id == id))
+                .filter(|u| u.kind == UserKind::Agent && u.id != sender.id)
+                .map(target)
+                .collect()
+        }
+    }
+}
+
 async fn dispatch_trigger(state: AppState, trigger: AgentTrigger) {
     let url = format!(
         "{}/api/triggers",
@@ -833,6 +1184,7 @@ async fn dispatch_trigger(state: AppState, trigger: AgentTrigger) {
                 "抱歉，任务调度服务暂时不可用，没能处理这条消息。\n原因：{reason}\n请确认 agent-orchestrator 已启动后重试。"
             ),
             card: None,
+            agent_user_id: trigger.agent_user_id.clone(),
         };
         let state_clone = state.clone();
         tokio::spawn(async move {
@@ -879,15 +1231,23 @@ async fn deliver_feedback(state: &AppState, feedback: AgentFeedback) -> Result<S
             let updated = msg.clone();
             (updated.id.clone(), "message.updated", json!(updated))
         } else {
+            let sender = feedback
+                .agent_user_id
+                .as_deref()
+                .and_then(|id| inner.user(id))
+                .filter(|u| u.kind == UserKind::Agent)
+                .map(|u| (u.id.clone(), u.name.clone()))
+                .unwrap_or_else(|| (AGENT_USER_ID.into(), AGENT_NAME.into()));
             let msg = ChatMessage {
                 id: new_id("m"),
                 conversation_id: feedback.conversation_id.clone(),
-                sender_id: AGENT_USER_ID.into(),
-                sender_name: AGENT_NAME.into(),
+                sender_id: sender.0,
+                sender_name: sender.1,
                 sender_kind: SenderKind::Agent,
                 content: feedback.text,
                 created_at: now_iso(),
                 card: feedback.card,
+                mentions: Vec::new(),
             };
             inner.messages.push(msg.clone());
             (msg.id.clone(), "message.created", json!(msg))
@@ -1145,6 +1505,7 @@ mod tests {
                 question: "你是想问侯哥的生日吗？".into(),
                 hints: vec!["我想告诉你侯哥的生日".into(), "我在问你侯哥生日是哪天".into()],
             })),
+            mentions: vec![],
         };
         let text = history_text_for(&confirm);
         assert!(text.contains("侯哥的生日"));
@@ -1159,6 +1520,7 @@ mod tests {
             content: "生日19901010".into(),
             created_at: now_iso(),
             card: None,
+            mentions: vec![],
         };
         assert_eq!(history_text_for(&plain), "生日19901010");
     }
@@ -1176,6 +1538,7 @@ mod tests {
             content: "侯哥生日19901010".into(),
             created_at: now_iso(),
             card: None,
+            mentions: vec![],
         };
         state
             .inner
@@ -1270,6 +1633,7 @@ mod tests {
             kind: "progress".into(),
             text: "执行中".into(),
             card: None,
+            agent_user_id: None,
         };
         let resp = app
             .clone()
@@ -1292,6 +1656,7 @@ mod tests {
             kind: "progress".into(),
             text: "执行完成".into(),
             card: None,
+            agent_user_id: None,
         };
         let resp = app
             .oneshot(
@@ -1326,5 +1691,223 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let conv = body_json(resp).await;
         assert_eq!(conv["id"], "c_agent");
+    }
+
+    #[tokio::test]
+    async fn members_can_be_added_removed_and_agents_registered() {
+        let state = test_state();
+        let app = app(state.clone());
+        let post_json = |uri: &str, payload: Value| {
+            Request::post(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap()
+        };
+
+        let resp = app
+            .clone()
+            .oneshot(post_json(
+                "/api/users",
+                json!({"name": "赵敏", "title": "运营"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let human = body_json(resp).await;
+        assert_eq!(human["kind"], "human");
+        let human_id = human["id"].as_str().unwrap().to_string();
+
+        let resp = app
+            .clone()
+            .oneshot(post_json(
+                "/api/users",
+                json!({"name": "赵敏", "title": "重复"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let resp = app
+            .clone()
+            .oneshot(post_json(
+                "/api/agents",
+                json!({"name": "文档助手", "title": "文档整理", "acp_agent": "acp:mock"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let agent = body_json(resp).await;
+        assert_eq!(agent["kind"], "agent");
+        assert_eq!(agent["acp_agent"], "mock");
+        let agent_id = agent["id"].as_str().unwrap().to_string();
+
+        let resp = app
+            .clone()
+            .oneshot(post_json("/api/agents", json!({"name": "agent"})))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let resp = app
+            .clone()
+            .oneshot(post_json(
+                "/api/conversations/c_group/members",
+                json!({"user_ids": [human_id, agent_id]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let conv = body_json(resp).await;
+        let members = conv["member_ids"].as_array().unwrap();
+        assert!(members.iter().any(|v| v == &human_id));
+        assert!(members.iter().any(|v| v == &agent_id));
+
+        let resp = app
+            .clone()
+            .oneshot(post_json(
+                "/api/conversations/c_agent/members",
+                json!({"user_ids": [human_id]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/conversations/c_group/members/u_chen")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let conv = body_json(resp).await;
+        assert!(!conv["member_ids"].as_array().unwrap().contains(&json!("u_chen")));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/conversations/c_group/members/u_me")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let feedback = AgentFeedback {
+            conversation_id: "c_group".into(),
+            message_id: None,
+            root_work_item_id: None,
+            kind: "reply".into(),
+            text: "文档助手已收到".into(),
+            card: None,
+            agent_user_id: Some(agent_id.clone()),
+        };
+        let resp = app
+            .clone()
+            .oneshot(post_json("/internal/agent/events", json!(feedback)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ack = body_json(resp).await;
+        let msg_id = ack["message_id"].as_str().unwrap();
+        let inner = state.inner.read().await;
+        let msg = inner.messages.iter().find(|m| m.id == msg_id).unwrap();
+        assert_eq!(msg.sender_id, agent_id);
+        assert_eq!(msg.sender_name, "文档助手");
+        assert!(inner.users.iter().any(|u| u.name == "赵敏" && u.kind == UserKind::Human));
+    }
+
+    #[test]
+    fn multi_agent_mentions_and_direct_agent_routing() {
+        let mut inner = PersistedState::seeded();
+        inner.users.push(User {
+            id: "u_doc_agent".into(),
+            name: "文档助手".into(),
+            kind: UserKind::Agent,
+            title: "文档".into(),
+            color: "#60a5fa".into(),
+            acp_agent: Some("mock".into()),
+        });
+        inner.users.push(User {
+            id: "u_zhao".into(),
+            name: "赵敏".into(),
+            kind: UserKind::Human,
+            title: "运营".into(),
+            color: "#c4b5fd".into(),
+            acp_agent: None,
+        });
+        {
+            let group = inner
+                .conversations
+                .iter_mut()
+                .find(|c| c.id == "c_group")
+                .unwrap();
+            group.member_ids.push("u_doc_agent".into());
+            group.member_ids.push("u_zhao".into());
+        }
+        let group = inner
+            .conversations
+            .iter()
+            .find(|c| c.id == "c_group")
+            .unwrap()
+            .clone();
+        let me = inner.users.iter().find(|u| u.id == "u_me").unwrap().clone();
+        let content = "@文档助手 整理文档 @超级助手 帮我调研 @赵敏 看一下";
+        let mentions = mentioned_member_ids(&group, &inner.users, content);
+        assert!(mentions.contains(&"u_doc_agent".to_string()));
+        assert!(mentions.contains(&AGENT_USER_ID.to_string()));
+        assert!(mentions.contains(&"u_zhao".to_string()));
+        let cleaned = strip_member_mentions(&group, &inner.users, content);
+        assert_eq!(cleaned, "整理文档 帮我调研 看一下");
+        let targets = trigger_targets_for(&group, &inner.users, &me, content, &cleaned);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].agent_user_id, AGENT_USER_ID);
+        assert_eq!(targets[0].acp_agent, None);
+        assert_eq!(targets[1].agent_user_id, "u_doc_agent");
+        assert_eq!(targets[1].acp_agent.as_deref(), Some("mock"));
+        assert!(targets.iter().all(|t| t.text == cleaned));
+
+        let human_only = "@赵敏 看一下这个";
+        let human_cleaned = strip_member_mentions(&group, &inner.users, human_only);
+        assert_eq!(human_cleaned, "看一下这个");
+        assert!(
+            trigger_targets_for(&group, &inner.users, &me, human_only, &human_cleaned).is_empty()
+        );
+
+        let dm = Conversation {
+            id: "c_doc_dm".into(),
+            kind: ConversationKind::Direct,
+            title: String::new(),
+            member_ids: vec!["u_me".into(), "u_doc_agent".into()],
+            created_at: now_iso(),
+        };
+        let dm_targets = trigger_targets_for(&dm, &inner.users, &me, "写一份 README", "写一份 README");
+        assert_eq!(dm_targets.len(), 1);
+        assert_eq!(dm_targets[0].agent_user_id, "u_doc_agent");
+        assert_eq!(dm_targets[0].acp_agent.as_deref(), Some("mock"));
+
+        let alias = "@agent 生成周报";
+        let alias_cleaned = strip_member_mentions(&group, &inner.users, alias);
+        let alias_targets = trigger_targets_for(&group, &inner.users, &me, alias, &alias_cleaned);
+        assert_eq!(alias_targets.len(), 1);
+        assert_eq!(alias_targets[0].agent_user_id, AGENT_USER_ID);
+        assert_eq!(alias_targets[0].text, "生成周报");
+
+        let doc_agent = inner
+            .users
+            .iter()
+            .find(|u| u.id == "u_doc_agent")
+            .unwrap()
+            .clone();
+        assert!(
+            trigger_targets_for(&group, &inner.users, &doc_agent, "@超级助手 hi", "hi").is_empty()
+        );
     }
 }

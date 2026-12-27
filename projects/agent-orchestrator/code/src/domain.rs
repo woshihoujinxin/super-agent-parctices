@@ -80,6 +80,9 @@ pub struct PlannedNode {
     pub kind: String,
     /// Dependency keys within the same DAG. Empty means ready at start.
     pub deps: Vec<String>,
+    /// Optional worker ACP adapter chosen by the planner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -263,6 +266,10 @@ pub struct WorkNode {
     pub instruction: String,
     pub kind: String,
     pub deps: Vec<String>,
+    /// ACP worker adapter id chosen for this node (`dsh`, `codex`, ...).
+    /// `None` uses the orchestrator's default worker runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     /// Human-readable work item (工单) code from workitem-service, e.g. `WO-0002`.
     #[serde(default)]
     pub ticket_code: Option<String>,
@@ -325,6 +332,9 @@ pub struct RootWork {
     pub conversation_kind: super_agent_contracts::ConversationKind,
     pub requester_id: String,
     pub requester_name: String,
+    /// IM Agent user id that owns this task's feedback messages (None = built-in agent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_user_id: Option<String>,
     pub trigger_message_id: String,
     pub state: RootState,
     pub acceptance: AcceptancePolicy,
@@ -598,6 +608,7 @@ mod tests {
             instruction: format!("完成 {key}"),
             kind: kind.into(),
             deps: deps.iter().map(|s| s.to_string()).collect(),
+            agent: None,
         }
     }
 
@@ -685,6 +696,7 @@ mod tests {
             conversation_kind: super_agent_contracts::ConversationKind::Direct,
             requester_id: "u_me".into(),
             requester_name: "你".into(),
+            agent_user_id: None,
             trigger_message_id: "m1".into(),
             state: RootState::Running,
             acceptance: plan.acceptance,
@@ -702,6 +714,7 @@ mod tests {
                     instruction: n.instruction.clone(),
                     kind: n.kind.clone(),
                     deps: n.deps.clone(),
+                    agent: None,
                     ticket_code: None,
                     status: NodeStatus::Pending,
                     attempt: 0,

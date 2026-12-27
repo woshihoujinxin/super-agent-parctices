@@ -34,6 +34,10 @@
     replayPlaying: false,
     replayTimer: null,
     replayNodeKey: null,
+    // Member management modal: null = global "add member/agent" mode, else group conversation id.
+    membersModalConvId: null,
+    // Composer @ mention autocomplete popup.
+    mention: { open: false, items: [], index: 0, start: 0, end: 0, query: "" },
   };
 
   const $ = (id) => document.getElementById(id);
@@ -106,12 +110,40 @@
     return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON_PATHS[name] || ""}</svg>`;
   }
 
+  function isAgentUser(user) {
+    return Boolean(user && user.kind === "agent");
+  }
+
   function isAgentDirect(conv) {
-    return conv && conv.kind === "direct" && conv.member_ids.includes("u_agent");
+    if (!conv || conv.kind !== "direct") return false;
+    const otherId = conv.member_ids.find((id) => id !== state.me);
+    return isAgentUser(userById(otherId));
   }
 
   function hasAgent(conv) {
-    return conv && conv.member_ids.includes("u_agent");
+    return Boolean(conv && conv.member_ids.some((id) => isAgentUser(userById(id))));
+  }
+
+  function agentMembers(conv) {
+    if (!conv) return [];
+    return conv.member_ids.map((id) => userById(id)).filter((u) => isAgentUser(u));
+  }
+
+  function mentionableMembers(conv) {
+    if (!conv) return [];
+    return conv.member_ids
+      .filter((id) => id !== state.me)
+      .map((id) => userById(id))
+      .filter(Boolean)
+      .sort((a, b) => (isAgentUser(a) === isAgentUser(b) ? 0 : isAgentUser(a) ? -1 : 1));
+  }
+
+  function defaultAgentUser() {
+    return userById("u_agent") || state.users.find((u) => isAgentUser(u)) || { id: "u_agent", name: "超级助手" };
+  }
+
+  function mentionToken(user) {
+    return `@${(user && user.name) || "成员"}`;
   }
 
   function convDisplay(conv) {
@@ -127,11 +159,12 @@
     }
     const otherId = conv.member_ids.find((id) => id !== state.me) || conv.member_ids[0];
     const other = userById(otherId) || { name: "对话", title: "" };
+    const agent = isAgentUser(other);
     return {
       title: other.name,
-      subtitle: otherId === "u_agent" ? "AI 协作助手 · 拆解 / 执行 / 交付" : `${other.title || "成员"} · 单聊`,
-      avatar: otherId === "u_agent" ? "AI" : initials(other.name),
-      avatarClass: otherId === "u_agent" ? "agent" : "human",
+      subtitle: agent ? other.title || "AI 协作助手" : `${other.title || "成员"} · 单聊`,
+      avatar: agent ? "AI" : initials(other.name),
+      avatarClass: agent ? "agent" : "human",
     };
   }
 
@@ -288,8 +321,12 @@
       }
       return;
     }
-    if (evt.type === "conversation.created") {
+    if (evt.type === "conversation.created" || evt.type === "conversation.updated") {
       upsertConversation(evt.data);
+      return;
+    }
+    if (evt.type === "user.created") {
+      upsertUser(evt.data);
       return;
     }
     if (evt.type === "message.created") {
@@ -301,12 +338,28 @@
     }
   }
 
+  function upsertUser(user) {
+    if (!user || !user.id) return;
+    const idx = state.users.findIndex((u) => u.id === user.id);
+    if (idx === -1) state.users.push(user);
+    else state.users[idx] = user;
+    renderConvList();
+    renderHeader();
+  }
+
   function upsertConversation(conv) {
     if (!conv || !conv.id) return;
     const idx = state.conversations.findIndex((c) => c.id === conv.id);
     if (idx === -1) state.conversations.push(conv);
     else state.conversations[idx] = conv;
     renderConvList();
+    if (conv.id === state.activeConvId) {
+      closeMentionPopup();
+      renderHeader();
+      renderQuickPrompts();
+      renderMessages();
+      renderInspector();
+    }
   }
 
   function upsertMessage(msg, isNew) {
@@ -343,6 +396,8 @@
     state.followLatest = true;
     state.selectedNodeKey = null;
     state.selectedRootId = latestRootInConversation(id);
+    closeMentionPopup();
+    closeMembersModal();
     renderConvList();
     renderHeader();
     renderMessages();
@@ -373,14 +428,30 @@
     }
     $("chat-title").textContent = display.title;
     $("chat-subtitle").textContent = display.subtitle;
-    $("header-badge").textContent = conv.kind === "group" ? "群聊 · Agent" : "单聊 · Agent";
+    const agents = agentMembers(conv).length;
+    $("header-badge").textContent =
+      conv.kind === "group"
+        ? agents
+          ? `群聊 · ${agents} Agent`
+          : "群聊 · 协作"
+        : isAgentDirect(conv)
+          ? "单聊 · Agent"
+          : "单聊";
+    const membersBtn = $("btn-members");
+    if (membersBtn) membersBtn.classList.toggle("hidden", conv.kind !== "group");
   }
 
   function convPreview(conv) {
     const list = messagesOf(conv.id);
     const last = list[list.length - 1];
     if (!last) return "暂无消息";
-    const sender = last.sender_id === state.me ? "我：" : last.sender_id === "u_agent" ? "超级助手：" : "";
+    const senderUser = userById(last.sender_id);
+    const sender =
+      last.sender_id === state.me
+        ? "我："
+        : last.sender_kind === "agent" || isAgentUser(senderUser)
+          ? `${last.sender_name || (senderUser && senderUser.name) || "Agent"}：`
+          : "";
     if (last.card) {
       if (last.card.type === "work") return `${sender}[任务] ${last.card.title}`;
       if (last.card.type === "delivery") return `${sender}[交付] ${last.card.title}`;
@@ -554,6 +625,7 @@
       actions.push(`<button class="small-btn danger" type="button" data-action="cancel" data-root="${escapeHtml(card.root_id)}">取消任务</button>`);
     }
     const plannerLabel = plannerLabelFor(card.plan_source);
+    const senderName = (msg && msg.sender_name) || defaultAgentUser().name || "Agent";
     const rootTicket = card.ticket_code
       ? `<span class="ticket-tag root" title="根工单">${escapeHtml(card.ticket_code)}</span>`
       : "";
@@ -561,7 +633,7 @@
       <div class="card-top">
         <div class="card-icon work">${svgIcon("layers")}</div>
         <div class="card-title-wrap">
-          <div class="card-kicker">Work DAG · ${escapeHtml(POLICY_LABEL[card.acceptance_policy] || card.acceptance_policy)}${plannerLabel ? ` · ${escapeHtml(plannerLabel)}` : ""}</div>
+          <div class="card-kicker">Work DAG · ${escapeHtml(senderName)} · ${escapeHtml(POLICY_LABEL[card.acceptance_policy] || card.acceptance_policy)}${plannerLabel ? ` · ${escapeHtml(plannerLabel)}` : ""}</div>
           <div class="card-title">${rootTicket}${escapeHtml(card.title)}</div>
           <div class="card-note">${escapeHtml(note)}</div>
         </div>
@@ -647,13 +719,14 @@
     </div>`;
   }
 
-  function renderDeliveryCard(card) {
+  function renderDeliveryCard(card, msg) {
     const acceptance = card.acceptance || { policy: "auto", state: "accepted", by: null };
     const pending = acceptance.state === "pending";
     const rejected = acceptance.state === "rejected";
     const selected = state.selectedRootId === card.root_id ? " selected" : "";
     const pillClass = pending ? "blue" : rejected ? "red" : "green";
     const stateLabel = pending ? "待验收" : rejected ? "返工中" : "已交付";
+    const senderName = (msg && msg.sender_name) || defaultAgentUser().name || "Agent";
     const actions = [];
     if (pending) {
       actions.push(`<button class="small-btn primary" type="button" data-action="accept" data-root="${escapeHtml(card.root_id)}">接受交付</button>`);
@@ -667,7 +740,7 @@
       <div class="card-top">
         <div class="card-icon ${pending ? "verify" : "delivery"}">${svgIcon(pending ? "verify" : "package")}</div>
         <div class="card-title-wrap">
-          <div class="card-kicker">${pending ? "Verify Ready · 待人工验收" : "Delivery Bundle · 交付汇总"}</div>
+          <div class="card-kicker">Delivery Bundle · ${escapeHtml(senderName)} · ${pending ? "Verify Ready · 待人工验收" : "交付汇总"}</div>
           <div class="card-title">${escapeHtml(card.title)}</div>
           <div class="card-note">${escapeHtml(POLICY_LABEL[acceptance.policy] || acceptance.policy)} · ${escapeHtml(ACCEPTANCE_LABEL[acceptance.state] || acceptance.state)}${acceptance.by ? `（${escapeHtml(acceptance.by)}）` : ""}</div>
         </div>
@@ -690,7 +763,8 @@
     </div>`;
   }
 
-  function renderConfirmCard(card) {
+  function renderConfirmCard(card, msg) {
+    const senderName = (msg && msg.sender_name) || defaultAgentUser().name || "Agent";
     const hints = (card.hints || [])
       .map(
         (h) => `<button class="hint-chip" type="button" data-action="hint" data-text="${escapeHtml(h)}">${escapeHtml(h)}</button>`,
@@ -700,7 +774,7 @@
       <div class="card-top">
         <div class="card-icon confirm">${svgIcon("help")}</div>
         <div class="card-title-wrap">
-          <div class="card-kicker">Confirm · 先确认再执行</div>
+          <div class="card-kicker">Confirm · ${escapeHtml(senderName)} · 先确认再执行</div>
           <div class="card-title">需要补充信息</div>
         </div>
         <span class="pill amber">待确认</span>
@@ -710,6 +784,41 @@
         <div class="hint-chips">${hints}</div>
       </div>
     </div>`;
+  }
+
+  const BUILTIN_AGENT_ALIASES = ["@agent", "@super-agent"];
+
+  function memberMentionTokens(user) {
+    if (!user) return [];
+    const tokens = [`@${user.name}`];
+    if (user.id === "u_agent") tokens.push("@超级助手", ...BUILTIN_AGENT_ALIASES);
+    return [...new Set(tokens)];
+  }
+
+  function detectMentionIds(content, conv) {
+    if (!content || !conv) return [];
+    return conv.member_ids.filter((id) => {
+      const user = userById(id);
+      return user && memberMentionTokens(user).some((token) => content.includes(token));
+    });
+  }
+
+  function renderMentionMarkup(content, conv, mentionIds) {
+    const ids = new Set([...(Array.isArray(mentionIds) ? mentionIds : []), ...detectMentionIds(content, conv)]);
+    const tokens = [];
+    for (const id of ids) {
+      const user = userById(id);
+      if (!user) continue;
+      for (const token of memberMentionTokens(user)) {
+        if (content.includes(token)) tokens.push(escapeHtml(token));
+      }
+    }
+    const unique = [...new Set(tokens)].sort((a, b) => b.length - a.length);
+    if (!unique.length) return nl2br(content);
+    const pattern = new RegExp(unique.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g");
+    return escapeHtml(content)
+      .replace(pattern, (match) => `<span class="mention">${match}</span>`)
+      .replaceAll("\n", "<br>");
   }
 
   function renderMessages() {
@@ -738,22 +847,23 @@
     const renderOne = (msg) => {
       if (msg.card) {
         if (msg.card.type === "work") return renderWorkCard(msg.card, msg);
-        if (msg.card.type === "delivery") return renderDeliveryCard(msg.card);
-        if (msg.card.type === "confirm") return renderConfirmCard(msg.card);
+        if (msg.card.type === "delivery") return renderDeliveryCard(msg.card, msg);
+        if (msg.card.type === "confirm") return renderConfirmCard(msg.card, msg);
       }
       const mine = msg.sender_id === state.me;
       const user = userById(msg.sender_id);
-      const avatarClass = mine ? "mine" : msg.sender_kind === "agent" ? "agent" : "human";
-      const agentText = msg.sender_kind === "agent" ? " agent-text" : "";
+      const avatarClass = mine ? "mine" : msg.sender_kind === "agent" || isAgentUser(user) ? "agent" : "human";
+      const agentText = avatarClass === "agent" ? " agent-text" : "";
       const avatar = mine ? "我" : initials(user ? user.name : msg.sender_name);
+      const senderName = mine ? "我" : user ? user.name : msg.sender_name;
       return `<div class="msg-row${mine ? " mine" : ""}">
           <div class="msg-avatar ${avatarClass}">${escapeHtml(avatar)}</div>
           <div class="msg-body">
             <div class="msg-meta">
-              <span class="msg-sender">${escapeHtml(mine ? "我" : msg.sender_name)}</span>
+              <span class="msg-sender">${escapeHtml(senderName)}</span>
               <span>${escapeHtml(fmtTime(msg.created_at))}</span>
             </div>
-            <div class="bubble${agentText}">${nl2br(msg.content)}</div>
+            <div class="bubble${agentText}">${renderMentionMarkup(msg.content, conv, msg.mentions)}</div>
           </div>
         </div>`;
     };
@@ -780,10 +890,14 @@
     const conv = activeConv();
     if (!conv) {
       wrap.innerHTML = "";
+      updateMentionTrigger();
       return;
     }
     const input = $("composer-input");
+    const agents = agentMembers(conv);
     if (isAgentDirect(conv)) {
+      const agent = agents.find((a) => a.id === conv.member_ids.find((id) => id !== state.me)) || defaultAgentUser();
+      const agentName = agent.name || "超级助手";
       const prompts = [
         "帮我调研 Rust Web 框架并输出对比报告",
         "帮我设计一个待办事项 API 并给出实现步骤",
@@ -794,25 +908,35 @@
         prompts
           .map((p) => `<button class="quick-chip" type="button" data-action="quick" data-text="${escapeHtml(p)}">${escapeHtml(p)}</button>`)
           .join("");
-      input.placeholder = "给超级助手发消息，Enter 发送";
-      $("composer-hint").textContent = "超级助手会区分 reply / confirm / plan：需要产出物时才拆解 DAG 并执行。Shift+Enter 换行。";
-    } else if (conv.kind === "group" && hasAgent(conv)) {
+      input.placeholder = `给${agentName}发消息，Enter 发送`;
+      $("composer-hint").textContent = `${agentName}会区分 reply / confirm / plan：需要产出物时才拆解 DAG 并执行。Shift+Enter 换行。`;
+    } else if (conv.kind === "group" && agents.length) {
+      const primary = agents[0];
+      const token = mentionToken(primary);
       const prompts = [
-        "@超级助手 帮我调研 Rust Web 框架并输出对比报告",
-        "@超级助手 帮我设计一个待办事项 API 并给出实现步骤",
+        `${token} 帮我调研 Rust Web 框架并输出对比报告`,
+        `${token} 帮我设计一个待办事项 API 并给出实现步骤`,
       ];
       wrap.innerHTML =
         `<span class="quick-label">召唤 Agent：</span>` +
         prompts
           .map((p) => `<button class="quick-chip" type="button" data-action="quick" data-text="${escapeHtml(p)}">${escapeHtml(p)}</button>`)
           .join("");
-      input.placeholder = "发消息… @超级助手 可召唤 Agent";
-      $("composer-hint").textContent = "群聊中只有 @超级助手 的消息会触发 Agent，其他消息作为普通协作消息。Shift+Enter 换行。";
+      input.placeholder = "发消息… 输入 @ 可提及成员或 Agent";
+      $("composer-hint").textContent =
+        agents.length > 1
+          ? `群聊中 @ 哪个 Agent 就触发哪个（当前 ${agents.map((a) => a.name).join("、")}）；@ 同事仅作提及。输入 @ 选择成员。`
+          : `群聊中只有 @${primary.name} 的消息会触发 Agent；输入 @ 可选择成员，@ 同事仅作提及。Shift+Enter 换行。`;
+    } else if (conv.kind === "group") {
+      wrap.innerHTML = "";
+      input.placeholder = "输入消息，Enter 发送";
+      $("composer-hint").textContent = "普通群聊：成员可以正常对话。点右上角「成员」可添加同事或 Agent。Shift+Enter 换行。";
     } else {
       wrap.innerHTML = "";
       input.placeholder = "输入消息，Enter 发送";
-      $("composer-hint").textContent = conv.kind === "group" ? "普通群聊：成员可以正常对话。Shift+Enter 换行。" : "普通单聊。Shift+Enter 换行。";
+      $("composer-hint").textContent = "普通单聊。Shift+Enter 换行。";
     }
+    updateMentionTrigger();
   }
 
   // -------------------------------------------------------------------------
@@ -2392,7 +2516,10 @@
         method: "POST",
         body: JSON.stringify({ sender_id: state.me, content: text }),
       });
-      if (explicitText == null) input.value = "";
+      if (explicitText == null) {
+        input.value = "";
+        closeMentionPopup();
+      }
       autoResizeInput();
       if (msg && msg.id) upsertMessage(msg, true);
     } catch (err) {
@@ -2433,12 +2560,13 @@
   }
 
   async function ensureAgentDirectAndSend(text) {
-    let conv = state.conversations.find((c) => c.kind === "direct" && c.member_ids.includes("u_agent"));
+    const agent = defaultAgentUser();
+    let conv = state.conversations.find((c) => c.kind === "direct" && c.member_ids.includes(agent.id));
     if (!conv) {
       try {
         conv = await api("/api/conversations", {
           method: "POST",
-          body: JSON.stringify({ kind: "direct", title: "", member_ids: [state.me, "u_agent"] }),
+          body: JSON.stringify({ kind: "direct", title: "", member_ids: [state.me, agent.id] }),
         });
         upsertConversation(conv);
       } catch (err) {
@@ -2476,14 +2604,14 @@
         return `<label class="member-option">
           <input type="${inputType}" name="member" value="${escapeHtml(u.id)}" />
           <span class="mini-avatar" style="background:${escapeHtml(color)}">${escapeHtml(initials(u.name))}</span>
-          <span>${escapeHtml(u.name)}${u.kind === "agent" ? " · Agent" : ""}</span>
+          <span>${escapeHtml(u.name)}${isAgentUser(u) ? ` · Agent${u.acp_agent ? ` (${escapeHtml(u.acp_agent)})` : ""}` : ""}</span>
         </label>`;
       })
       .join("");
     $("modal-note").textContent =
       mode === "group"
-        ? "群聊支持多人 + Agent 协作；在群里 @超级助手 即可调用 Agent。"
-        : "选择一位成员开始单聊；与超级助手单聊时消息会自动触发 Agent。";
+        ? "群聊支持多人 + 多个 Agent；在群里 @ 某个 Agent 才会触发它。没有合适成员？去左侧「添加 Agent / 同事」。"
+        : "选择一位成员开始单聊；与 Agent 单聊时消息会自动触发对应 Agent。";
     $("modal-backdrop").classList.remove("hidden");
   }
 
@@ -2519,6 +2647,308 @@
     } catch (err) {
       toast(err.message);
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Members modal: group membership + create human / Agent identities
+  // -------------------------------------------------------------------------
+
+  function closeMembersModal() {
+    state.membersModalConvId = null;
+    const backdrop = $("members-backdrop");
+    if (backdrop) backdrop.classList.add("hidden");
+  }
+
+  function memberRowHtml(user, opts = {}) {
+    const color = user.color || "#d6d3cb";
+    const isMe = user.id === state.me;
+    const role = isAgentUser(user)
+      ? `Agent${user.acp_agent ? ` · acp:${user.acp_agent}` : " · 默认后端"}`
+      : user.title || "成员";
+    const action = opts.remove
+      ? `<button class="small-btn danger member-action" type="button" data-member-remove="${escapeHtml(user.id)}"${isMe ? " disabled" : ""}>${isMe ? "我" : "移除"}</button>`
+      : `<button class="small-btn member-action" type="button" data-member-add="${escapeHtml(user.id)}">添加到群聊</button>`;
+    return `<div class="member-row">
+      <span class="mini-avatar" style="background:${escapeHtml(color)}">${escapeHtml(initials(user.name))}</span>
+      <div class="member-row-main">
+        <div class="member-row-name">${escapeHtml(user.name)}${isMe ? ' <span class="member-self">（我）</span>' : ""}</div>
+        <div class="member-row-title">${escapeHtml(role)}</div>
+      </div>
+      ${action}
+    </div>`;
+  }
+
+  function agentBindingOptions(selected) {
+    const rt = state.runtime || {};
+    const selectedValue = selected || "";
+    const defaultName = rt.default_agent ? String(rt.default_agent).replace(/^acp:/, "") : "";
+    const opts = [
+      `<option value="">跟随默认执行后端${defaultName ? `（${escapeHtml(defaultName)}）` : ""}</option>`,
+    ];
+    const seen = new Set();
+    for (const agent of rt.agents || []) {
+      const value = String(agent.agent || agent.id || "").replace(/^acp:/, "");
+      if (!value || seen.has(value)) continue;
+      seen.add(value);
+      const offline = agent.health && agent.health.ok === false ? "（离线）" : "";
+      const label = `${agent.name || value}${offline}`;
+      opts.push(`<option value="${escapeHtml(value)}"${value === selectedValue ? " selected" : ""}>${escapeHtml(label)}</option>`);
+    }
+    return opts.join("");
+  }
+
+  function refreshAgentBindingSelect() {
+    const sel = $("new-agent-binding");
+    if (!sel) return;
+    const prev = sel.value;
+    sel.innerHTML = agentBindingOptions(prev);
+    if (prev) sel.value = prev;
+  }
+
+  function renderMembersModal() {
+    const conv = state.membersModalConvId
+      ? state.conversations.find((c) => c.id === state.membersModalConvId)
+      : null;
+    const title = $("members-title");
+    if (title) title.textContent = conv ? `群成员 · ${conv.title}` : "添加 Agent / 同事";
+    const groupSections = $("members-group-sections");
+    if (groupSections) groupSections.classList.toggle("hidden", !conv);
+    if (conv) {
+      const current = conv.member_ids.map((id) => userById(id)).filter(Boolean);
+      const currentIds = new Set(conv.member_ids);
+      const count = $("members-count");
+      if (count) count.textContent = `${current.length} 人`;
+      $("members-current").innerHTML = current.map((u) => memberRowHtml(u, { remove: true })).join("");
+      const candidates = state.users.filter((u) => !currentIds.has(u.id));
+      $("members-candidates").innerHTML = candidates.length
+        ? candidates.map((u) => memberRowHtml(u, { remove: false })).join("")
+        : `<div class="members-empty">所有已注册成员都在群里；可在下方创建新同事或 Agent。</div>`;
+    }
+    refreshAgentBindingSelect();
+  }
+
+  function openMembersModal(convId) {
+    state.membersModalConvId = convId || null;
+    renderMembersModal();
+    $("members-backdrop").classList.remove("hidden");
+    refreshRuntime().then(() => {
+      if (!$("members-backdrop").classList.contains("hidden")) refreshAgentBindingSelect();
+    });
+  }
+
+  async function addExistingMember(userId) {
+    const convId = state.membersModalConvId;
+    if (!convId || !userId) return;
+    try {
+      const conv = await api(`/api/conversations/${convId}/members`, {
+        method: "POST",
+        body: JSON.stringify({ user_ids: [userId] }),
+      });
+      upsertConversation(conv);
+      renderMembersModal();
+      const user = userById(userId);
+      toast(`已把 ${user ? user.name : "成员"} 加入群聊`);
+    } catch (err) {
+      toast(err.message);
+    }
+  }
+
+  async function removeGroupMember(userId) {
+    const convId = state.membersModalConvId;
+    if (!convId || !userId) return;
+    try {
+      const conv = await api(`/api/conversations/${convId}/members/${encodeURIComponent(userId)}`, {
+        method: "DELETE",
+      });
+      upsertConversation(conv);
+      renderMembersModal();
+      const user = userById(userId);
+      toast(`已把 ${user ? user.name : "成员"} 移出群聊`);
+    } catch (err) {
+      toast(err.message);
+    }
+  }
+
+  async function createMemberFromForm(kind) {
+    const isAgent = kind === "agent";
+    const nameInput = $(isAgent ? "new-agent-name" : "new-human-name");
+    const titleInput = $(isAgent ? "new-agent-title" : "new-human-title");
+    const button = $(isAgent ? "btn-create-agent" : "btn-create-human");
+    const name = nameInput.value.trim();
+    const title = titleInput.value.trim();
+    if (!name) {
+      toast(isAgent ? "请填写 Agent 名字" : "请填写同事姓名");
+      nameInput.focus();
+      return;
+    }
+    button.disabled = true;
+    try {
+      let user;
+      if (isAgent) {
+        const binding = $("new-agent-binding").value;
+        user = await api("/api/agents", {
+          method: "POST",
+          body: JSON.stringify({ name, title: title || undefined, acp_agent: binding || null }),
+        });
+      } else {
+        user = await api("/api/users", {
+          method: "POST",
+          body: JSON.stringify({ name, title: title || undefined }),
+        });
+      }
+      upsertUser(user);
+      const convId = state.membersModalConvId;
+      const inGroup = convId && state.conversations.some((c) => c.id === convId && c.kind === "group");
+      if (inGroup) {
+        const conv = await api(`/api/conversations/${convId}/members`, {
+          method: "POST",
+          body: JSON.stringify({ user_ids: [user.id] }),
+        });
+        upsertConversation(conv);
+      }
+      nameInput.value = "";
+      titleInput.value = "";
+      renderMembersModal();
+      toast(
+        isAgent
+          ? `已创建 Agent ${user.name}${inGroup ? " 并加入群聊" : "，可在发起群聊/单聊时选择"}`
+          : `已添加同事 ${user.name}${inGroup ? " 并加入群聊" : "，可在发起群聊/单聊时选择"}`,
+      );
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Composer @ mention autocomplete (members = humans + Agents)
+  // -------------------------------------------------------------------------
+
+  function updateMentionTrigger() {
+    const button = $("btn-mention");
+    if (!button) return;
+    const conv = activeConv();
+    button.classList.toggle("hidden", !(conv && mentionableMembers(conv).length));
+  }
+
+  function getMentionQuery() {
+    const input = $("composer-input");
+    if (!input) return null;
+    const pos = input.selectionStart == null ? input.value.length : input.selectionStart;
+    const endPos = input.selectionEnd == null ? pos : input.selectionEnd;
+    if (pos !== endPos) return null;
+    const before = input.value.slice(0, pos);
+    const match = before.match(/(^|[^\w@])@([^\s@]*)$/);
+    if (!match) return null;
+    return { start: pos - match[2].length - 1, end: pos, query: match[2] };
+  }
+
+  function closeMentionPopup() {
+    state.mention = { open: false, items: [], index: 0, start: 0, end: 0, query: "" };
+    const popup = $("mention-popup");
+    if (popup) {
+      popup.classList.add("hidden");
+      popup.innerHTML = "";
+    }
+  }
+
+  function renderMentionPopup() {
+    const popup = $("mention-popup");
+    if (!popup) return;
+    if (!state.mention.open) {
+      popup.classList.add("hidden");
+      popup.innerHTML = "";
+      return;
+    }
+    popup.classList.remove("hidden");
+    if (!state.mention.items.length) {
+      popup.innerHTML = `<div class="mention-empty">没有匹配的成员</div>`;
+      return;
+    }
+    popup.innerHTML = state.mention.items
+      .map((user, index) => {
+        const role = isAgentUser(user)
+          ? `Agent${user.acp_agent ? ` · ${user.acp_agent}` : ""}`
+          : user.title || "成员";
+        return `<button type="button" class="mention-item${index === state.mention.index ? " active" : ""}" role="option" aria-selected="${index === state.mention.index}" data-mention-id="${escapeHtml(user.id)}">
+          <span class="mini-avatar" style="background:${escapeHtml(user.color || "#d6d3cb")}">${escapeHtml(initials(user.name))}</span>
+          <span class="mention-main"><span class="mention-name">${escapeHtml(user.name)}</span><span class="mention-role">${escapeHtml(role)}</span></span>
+        </button>`;
+      })
+      .join("");
+    const active = popup.querySelector(".mention-item.active");
+    if (active && active.scrollIntoView) active.scrollIntoView({ block: "nearest" });
+  }
+
+  function updateMentionPopup() {
+    const conv = activeConv();
+    const info = getMentionQuery();
+    if (!conv || !info) {
+      closeMentionPopup();
+      return;
+    }
+    const query = info.query.toLowerCase();
+    const items = mentionableMembers(conv).filter((user) => {
+      if (!query) return true;
+      return (
+        user.name.toLowerCase().includes(query) ||
+        (user.title || "").toLowerCase().includes(query) ||
+        (isAgentUser(user) && "agent".includes(query))
+      );
+    });
+    const sameQuery = state.mention.open && state.mention.query === query && state.mention.start === info.start;
+    const index = sameQuery && state.mention.items.length ? Math.min(state.mention.index, items.length - 1) : 0;
+    state.mention = {
+      open: true,
+      items,
+      index: Math.max(0, index),
+      start: info.start,
+      end: info.end,
+      query,
+    };
+    renderMentionPopup();
+  }
+
+  function selectMention(user) {
+    if (!user) return;
+    const input = $("composer-input");
+    const info = state.mention;
+    const start = Number.isInteger(info.start) ? info.start : input.selectionStart || 0;
+    const end = Number.isInteger(info.end) ? info.end : input.selectionStart || 0;
+    const before = input.value.slice(0, start);
+    const after = input.value.slice(end);
+    const inserted = `${mentionToken(user)} `;
+    input.value = before + inserted + after;
+    const caret = (before + inserted).length;
+    try {
+      input.setSelectionRange(caret, caret);
+    } catch (_) {
+      /* ignore */
+    }
+    closeMentionPopup();
+    input.focus();
+    autoResizeInput();
+  }
+
+  function insertMentionTrigger() {
+    const input = $("composer-input");
+    if (!input) return;
+    const pos = input.selectionStart == null ? input.value.length : input.selectionStart;
+    const before = input.value.slice(0, pos);
+    const after = input.value.slice(pos);
+    const needsSpace = before && !/[\s(（,，。；;]$/.test(before);
+    const inserted = `${needsSpace ? " " : ""}@`;
+    input.value = before + inserted + after;
+    const caret = (before + inserted).length;
+    try {
+      input.setSelectionRange(caret, caret);
+    } catch (_) {
+      /* ignore */
+    }
+    input.focus();
+    autoResizeInput();
+    updateMentionPopup();
   }
 
   // -------------------------------------------------------------------------
@@ -2596,6 +3026,24 @@
   }
 
   document.addEventListener("click", (event) => {
+    if (state.mention.open && !(event.target.closest && event.target.closest(".composer"))) {
+      closeMentionPopup();
+    }
+    const mentionItem = event.target.closest && event.target.closest("[data-mention-id]");
+    if (mentionItem) {
+      selectMention(userById(mentionItem.getAttribute("data-mention-id")));
+      return;
+    }
+    const addMemberEl = event.target.closest && event.target.closest("[data-member-add]");
+    if (addMemberEl) {
+      addExistingMember(addMemberEl.getAttribute("data-member-add"));
+      return;
+    }
+    const removeMemberEl = event.target.closest && event.target.closest("[data-member-remove]");
+    if (removeMemberEl) {
+      removeGroupMember(removeMemberEl.getAttribute("data-member-remove"));
+      return;
+    }
     const zoomBtn = event.target.closest && event.target.closest("[data-dag-zoom]");
     if (zoomBtn) {
       handleDagZoomClick(zoomBtn);
@@ -2696,8 +3144,10 @@
       } else if (action === "hint") {
         const text = actionEl.getAttribute("data-text") || "";
         const conv = activeConv();
-        const prefix = conv && conv.kind === "group" && hasAgent(conv) ? "@超级助手 " : "";
+        const agents = agentMembers(conv);
+        const prefix = conv && conv.kind === "group" && agents.length ? `${mentionToken(agents[0])} ` : "";
         $("composer-input").value = prefix + text;
+        closeMentionPopup();
         $("composer-input").focus();
         autoResizeInput();
       } else if (action === "suggest") {
@@ -2714,14 +3164,66 @@
 
   $("send-btn").addEventListener("click", () => sendMessage());
   $("composer-input").addEventListener("keydown", (event) => {
+    const mention = state.mention;
+    if (mention.open) {
+      if (event.key === "ArrowDown" && mention.items.length) {
+        event.preventDefault();
+        mention.index = (mention.index + 1) % mention.items.length;
+        renderMentionPopup();
+        return;
+      }
+      if (event.key === "ArrowUp" && mention.items.length) {
+        event.preventDefault();
+        mention.index = (mention.index - 1 + mention.items.length) % mention.items.length;
+        renderMentionPopup();
+        return;
+      }
+      if ((event.key === "Enter" || event.key === "Tab") && mention.items.length) {
+        event.preventDefault();
+        selectMention(mention.items[Math.min(mention.index, mention.items.length - 1)]);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeMentionPopup();
+        return;
+      }
+    }
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       sendMessage();
     }
   });
-  $("composer-input").addEventListener("input", autoResizeInput);
+  $("composer-input").addEventListener("input", () => {
+    autoResizeInput();
+    updateMentionPopup();
+  });
+  $("composer-input").addEventListener("click", () => updateMentionPopup());
+  const mentionBtn = $("btn-mention");
+  if (mentionBtn) mentionBtn.addEventListener("click", insertMentionTrigger);
   $("btn-new-group").addEventListener("click", () => openModal("group"));
   $("btn-new-direct").addEventListener("click", () => openModal("direct"));
+  const newMemberBtn = $("btn-new-member");
+  if (newMemberBtn) newMemberBtn.addEventListener("click", () => openMembersModal(null));
+  const membersBtn = $("btn-members");
+  if (membersBtn) {
+    membersBtn.addEventListener("click", () => {
+      const conv = activeConv();
+      if (conv && conv.kind === "group") openMembersModal(conv.id);
+    });
+  }
+  const membersClose = $("members-close");
+  if (membersClose) membersClose.addEventListener("click", closeMembersModal);
+  const membersBackdrop = $("members-backdrop");
+  if (membersBackdrop) {
+    membersBackdrop.addEventListener("click", (event) => {
+      if (event.target === membersBackdrop) closeMembersModal();
+    });
+  }
+  const createHumanBtn = $("btn-create-human");
+  if (createHumanBtn) createHumanBtn.addEventListener("click", () => createMemberFromForm("human"));
+  const createAgentBtn = $("btn-create-agent");
+  if (createAgentBtn) createAgentBtn.addEventListener("click", () => createMemberFromForm("agent"));
   $("modal-close").addEventListener("click", closeModal);
   $("modal-cancel").addEventListener("click", closeModal);
   $("modal-submit").addEventListener("click", submitModal);
@@ -2764,6 +3266,15 @@
     const modalBackdrop = $("modal-backdrop");
     if (modalBackdrop && !modalBackdrop.classList.contains("hidden")) {
       closeModal();
+      return;
+    }
+    const membersBackdrop = $("members-backdrop");
+    if (membersBackdrop && !membersBackdrop.classList.contains("hidden")) {
+      closeMembersModal();
+      return;
+    }
+    if (state.mention.open) {
+      closeMentionPopup();
       return;
     }
     if (document.body.classList.contains("sidebar-open") || document.body.classList.contains("inspector-open")) {

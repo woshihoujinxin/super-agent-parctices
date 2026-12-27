@@ -99,16 +99,20 @@
 
 | 文件 | 作用 |
 |---|---|
-| `projects/web-client/code/web/index.html` | 语义化三栏外壳、抽屉按钮/遮罩、图标 SVG、全屏 sheet 的 dialog 语义 |
-| `projects/web-client/code/web/styles.css` | 统一 token + 基础组件 + 响应式抽屉 + 运行实况/DAG/回放样式 |
-| `projects/web-client/code/web/app.js` | 分组会话、卡片 SVG 图标、日期分隔、外壳状态机、保留工作台滚动位置 |
+| `projects/web-client/code/web/index.html` | 语义化三栏外壳、抽屉按钮/遮罩、图标 SVG、全屏 sheet 的 dialog 语义、成员/添加 Agent 弹窗、@ 成员弹层 |
+| `projects/web-client/code/web/styles.css` | 统一 token + 基础组件 + 响应式抽屉 + 运行实况/DAG/回放样式 + 成员/提及样式 |
+| `projects/web-client/code/web/app.js` | 分组会话、卡片 SVG 图标、日期分隔、外壳状态机、保留工作台滚动位置、@ 自动补全、成员/Agent 注册、多 Agent 展示 |
+| `projects/im-service/code/src/lib.rs` | 用户/Agent 注册、群成员增删、`@` 解析与多 Agent 触发、`AgentFeedback.agent_user_id` 归属 |
+| `projects/agent-orchestrator/code/src/engine.rs` | `RootWork.agent_user_id` 贯通所有进度/交付/错误反馈 |
 | `projects/feishu-h5/code/web/styles.css` | 对齐统一 token（`#3370ff` / 中性色 / 圆角 / 语义色） |
 | `scripts/ui-check.mjs` | 原有端到端 UI 流程（卡片/验收/群聊/运行实况） |
-| `scripts/ui-layout-check.mjs` | 新增：桌面三栏折叠、平板抽屉、移动端抽屉与全屏运行实况、运行实况三视图切换、无横向溢出、无 console error |
+| `scripts/ui-layout-check.mjs` | 桌面三栏折叠、平板抽屉、移动端抽屉与全屏运行实况、运行实况三视图切换、无横向溢出、无 console error |
+| `scripts/ui-collab-check.mjs` | 添加同事/Agent、群成员增删、@ 弹层筛选与选择、@ 人类不触发、@ 多 Agent 各自触发、自定义 Agent 单聊 |
 
 ```powershell
-# 确定性栈
+# 确定性栈（全新数据）
 pwsh scripts/start-all.ps1 -Fresh -Deterministic -StepDelayMs 60
+node scripts/ui-collab-check.mjs    # 3 张截图：ui-17..ui-19（需在全新栈上先跑）
 node scripts/ui-check.mjs           # 7 张截图：ui-01..ui-07
 node scripts/ui-layout-check.mjs    # 6 张截图：ui-11..ui-16
 ```
@@ -119,14 +123,51 @@ node scripts/ui-layout-check.mjs    # 6 张截图：ui-11..ui-16
 | `docs/assets/ui-02-delivery.png` | 桌面：Work/Delivery 卡片 + 工作台 DAG/节点详情 |
 | `docs/assets/ui-11-desktop-workbench.png` | 桌面三栏 + 交付物/自检 + 交互式 DAG |
 | `docs/assets/ui-12-tablet-workbench.png` | 1100px 平板：右侧工作台抽屉 + 遮罩 |
-| `docs/assets/ui-13-mobile-chat.png` | 390px 手机：单列会话 + 顶部菜单/运行实况/工作台入口 |
+| `docs/assets/ui-13-mobile-chat.png` | 390px 手机：单列会话 + 顶部菜单/成员/运行实况/工作台入口 |
 | `docs/assets/ui-14-mobile-workbench.png` | 手机工作台抽屉（DAG、交付摘要、交付物卡片） |
 | `docs/assets/ui-15-mobile-runtime.png` | 手机全屏运行实况 sheet |
 | `docs/assets/ui-16-runtime-replay.png` | 桌面运行实况：分段 Tab（运行回放） |
+| `docs/assets/ui-17-members-modal.png` | 群成员弹窗：当前成员 / 添加已有成员 / 创建同事与 Agent |
+| `docs/assets/ui-18-mention-popup.png` | 输入 `@` 弹出成员列表（Agent 优先，含人类与自定义 Agent） |
+| `docs/assets/ui-19-multi-agent.png` | 一条消息 `@` 两个 Agent 后各自生成任务，卡片按 Agent 身份归属 |
 
-## 7. 已知边界
+## 7. 协作能力：成员、Agent 与 @
+
+### 7.1 添加人与 Agent
+
+- 侧栏「添加 Agent / 同事」打开全局创建弹窗：
+  - **添加同事**：`POST /api/users {name, title?}` 创建人类成员（名字唯一、不含空格/@、≤24 字）。
+  - **添加 Agent**：`POST /api/agents {name, title?, acp_agent?}` 创建独立 Agent 身份；`acp_agent` 从 `/api/runtime` 的已注册 ACP 适配器里选（`mock` / `opencode` / `codex` / `dsh` ...），留空则跟随默认执行后端。
+- 创建后立刻广播 `user.created`，后续在「发起群聊 / 发起单聊」弹窗里即可选到；`JournalEvent::User` 会写入 WAL journal 并在重启后恢复。
+- 群头部「成员」按钮打开群成员面板：
+  - 查看当前成员（人类/Agent 及其角色、绑定）；
+  - 从已有成员一键「添加到群聊」（`POST /api/conversations/{id}/members`）；
+  - 移除成员（`DELETE /api/conversations/{id}/members/{user_id}`；不能移除自己，至少保留 2 人）；
+  - 在面板内直接创建同事/Agent 时自动加入当前群。
+- 成员变化广播 `conversation.updated`，侧栏会话、头部标题/成员数/Agent 数、消息与工作台同步刷新。仅群聊支持成员增删；单聊保持恰好 2 人且按成员去重。
+
+### 7.2 @ 提及
+
+- 输入框输入 `@` 或点击 `@` 按钮弹出**当前会话成员列表**（Agent 排在前面，随后是人类同事；含角色/绑定说明）：
+  - 继续输入按姓名/职位过滤；`↑/↓` 移动，`Enter`/`Tab` 选中，`Esc` 或点击外部关闭；
+  - 选中后插入 `@<名字> `；也支持直接手输完整 `@<名字>`。
+- 后端在发消息时解析所有会话成员的 mention（内置 Agent 仍兼容 `@agent` / `@super-agent` 别名）：
+  - `ChatMessage.mentions` 记录被 @ 的成员 id；前端把 bubble 中的 `@名字` 高亮为蓝色 mention；
+  - **Agent 单聊（含自定义 Agent）**：无需 @，每条人类消息触发该 Agent；
+  - **群聊**：只触发被 `@` 的 Agent；一条消息 `@` 多个 Agent 时逐个派发独立 `AgentTrigger`（各自生成任务 root 与卡片）；
+  - **只 @ 人类**：仅记录 mention 与高亮，不触发任何 Agent。
+
+### 7.3 多 Agent 路由与反馈归属
+
+- `User.acp_agent` 保存自定义 Agent 的 ACP 绑定；`AgentTrigger.agent` 携带该绑定，orchestrator 据此固定 planner/worker 的 ACP 适配器（未注册则回退默认）。
+- `AgentTrigger.agent_user_id` 标识发起来源的 IM Agent 身份；orchestrator 把它保存到 `RootWork.agent_user_id`，并在所有 `AgentFeedback`（reply/confirm/progress/delivery/error/validate 更新）上回传；im-service 用该 Agent 的 id/name 发消息与卡片，因此 Work/Delivery 卡右上角、消息头像、侧栏预览都能看出是哪个 Agent 的产出。
+- 旧数据（无 `acp_agent`）、旧触发/反馈（无 `agent_user_id`）和内置 `u_agent` 全部回退到默认后端与「超级助手」身份。
+
+## 8. 已知边界
 
 - WebUI 仍是原型级单用户（写死 `u_me`），没有登录、多租户、主题切换；token 已变量化，后续可加暗色/自定义主题。
+- `@` 人类成员目前只做 mention 记录与高亮；跨用户通知/未读提醒需要登录与多用户会话，尚未实现（当前只有「你」一个登录身份）。
+- 自定义 Agent 目前按 ACP 后端绑定路由，尚未提供每个 Agent 单独的 persona/instructions 编辑（需要额外 AgentDefinition 能力，可在后续补）。
 - WebUI 消息区是混合模式（用户气泡 + Agent 卡片），没有照搬 Mattermost 的完全平铺 post；卡片内容服务于 DAG/验收语义。
 - H5 与 WebUI 是两套独立静态资源（`im-service` embed vs Bridge 同源静态目录），没有共享构建管线；统一依靠本文 token/组件规则，改动时需两边同步。
 - 飞书客户端真实内置 UI（聊天列表、卡片渲染）不可定制；H5 仅作为卡片外跳的独立网页应用。
