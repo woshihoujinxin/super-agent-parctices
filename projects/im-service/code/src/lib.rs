@@ -27,10 +27,11 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use super_agent_contracts::{
-    AGENT_MENTIONS, AGENT_NAME, AGENT_USER_ID, AgentAction, AgentFeedback, AgentTrigger,
+    AGENT_MENTIONS, AGENT_NAME, AGENT_USER_ID, AgentAction, AgentFeedback, AgentTrigger, Card,
     ChatMessage, Conversation, ConversationKind, FeedbackAck, HistoryTurn, SenderKind, User,
     UserKind, new_id, now_iso,
 };
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, RwLock, broadcast};
 use tower_http::cors::{Any, CorsLayer};
 
@@ -195,16 +196,46 @@ pub struct AppState {
     http: reqwest::Client,
     config: Config,
     data_dir: PathBuf,
+    /// Unique id of this server process; lets clients detect a backend restart
+    /// / state reset and resync from `/api/bootstrap`.
+    pub instance_id: String,
 }
 
 impl AppState {
     pub async fn load(config: Config, data_dir: PathBuf) -> Self {
         tokio::fs::create_dir_all(&data_dir).await.ok();
         let path = data_dir.join("state.json");
+        let backup = data_dir.join("state.json.bak");
+        let mut restored_from_backup = false;
         let mut state = match tokio::fs::read_to_string(&path).await {
-            Ok(text) => serde_json::from_str::<PersistedState>(&text)
-                .unwrap_or_else(|_| PersistedState::seeded()),
-            Err(_) => PersistedState::seeded(),
+            Ok(text) => match serde_json::from_str::<PersistedState>(&text) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    eprintln!(
+                        "[im-service] state.json is invalid ({err}); trying state.json.bak"
+                    );
+                    match tokio::fs::read_to_string(&backup).await {
+                        Ok(backup_text) => match serde_json::from_str::<PersistedState>(&backup_text) {
+                            Ok(parsed) => {
+                                restored_from_backup = true;
+                                parsed
+                            }
+                            Err(_) => PersistedState::seeded(),
+                        },
+                        Err(_) => PersistedState::seeded(),
+                    }
+                }
+            },
+            Err(_) => match tokio::fs::read_to_string(&backup).await {
+                Ok(backup_text) => match serde_json::from_str::<PersistedState>(&backup_text) {
+                    Ok(parsed) => {
+                        restored_from_backup = true;
+                        parsed
+                    }
+                    Err(_) => PersistedState::seeded(),
+                },
+                Err(_) => PersistedState::seeded(),
+            },
         };
         // Make sure the built-in agent identity always exists even for old data.
         if state.user(AGENT_USER_ID).is_none() {
@@ -216,12 +247,58 @@ impl AppState {
                 color: "#f59e0b".into(),
             });
         }
-        let fresh = state.conversations.is_empty();
+        let fresh_or_recovered = state.conversations.is_empty() || restored_from_backup;
+        // Replay the append-only write-ahead journal on top of the snapshot.
+        // Even if state.json/state.json.bak were lost, committed conversation
+        // records are recovered from journal.jsonl.
+        if let Ok(text) = tokio::fs::read_to_string(data_dir.join("journal.jsonl")).await {
+            let mut replayed = 0usize;
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                match serde_json::from_str::<JournalEvent>(line) {
+                    Ok(event) => {
+                        state.apply_event(event);
+                        replayed += 1;
+                    }
+                    Err(err) => eprintln!("[im-service] skipped invalid journal line: {err}"),
+                }
+            }
+            if replayed > 0 {
+                eprintln!("[im-service] replayed {replayed} journal event(s)");
+            }
+        }
         let state = Self::build(config, data_dir, state);
-        if fresh {
+        if fresh_or_recovered {
             state.persist().await;
         }
         state
+    }
+
+    /// Durably append one journal event (fsync) and refresh the JSON snapshot.
+    async fn record(&self, event: JournalEvent) {
+        let Ok(line) = serde_json::to_string(&event) else {
+            return;
+        };
+        let _guard = self.persist_lock.lock().await;
+        tokio::fs::create_dir_all(&self.data_dir).await.ok();
+        let journal = self.data_dir.join("journal.jsonl");
+        match tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&journal)
+            .await
+        {
+            Ok(mut file) => {
+                let mut bytes = line.into_bytes();
+                bytes.push(b'\n');
+                if let Err(err) = file.write_all(&bytes).await {
+                    eprintln!("[im-service] journal append failed: {err}");
+                } else if let Err(err) = file.sync_data().await {
+                    eprintln!("[im-service] journal fsync failed: {err}");
+                }
+            }
+            Err(err) => eprintln!("[im-service] journal open failed: {err}"),
+        }
+        self.persist_snapshot_locked().await;
     }
 
     fn build(config: Config, data_dir: PathBuf, persisted: PersistedState) -> Self {
@@ -237,18 +314,41 @@ impl AppState {
             http,
             config,
             data_dir,
+            instance_id: new_id("im"),
         }
     }
 
     async fn persist(&self) {
         let _guard = self.persist_lock.lock().await;
+        self.persist_snapshot_locked().await;
+    }
+
+    async fn persist_snapshot_locked(&self) {
         let snapshot = self.inner.read().await.snapshot();
         let Ok(json) = serde_json::to_string_pretty(&snapshot) else {
             return;
         };
         tokio::fs::create_dir_all(&self.data_dir).await.ok();
-        if let Err(err) = tokio::fs::write(self.data_dir.join("state.json"), json).await {
-            eprintln!("[im-service] persist failed: {err}");
+        let path = self.data_dir.join("state.json");
+        let backup = self.data_dir.join("state.json.bak");
+        let tmp = self.data_dir.join("state.json.tmp");
+        let write_result: std::io::Result<()> = async {
+            let mut file = tokio::fs::File::create(&tmp).await?;
+            file.write_all(json.as_bytes()).await?;
+            file.sync_all().await?;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = write_result {
+            eprintln!("[im-service] persist failed (write tmp): {err}");
+            return;
+        }
+        if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+            let _ = tokio::fs::copy(&path, &backup).await;
+        }
+        let _ = tokio::fs::remove_file(&path).await;
+        if let Err(err) = tokio::fs::rename(&tmp, &path).await {
+            eprintln!("[im-service] persist failed (rename): {err}");
         }
     }
 
@@ -273,6 +373,41 @@ impl PersistedState {
             messages: self.messages.clone(),
         }
     }
+
+    /// Apply one append-only journal event idempotently (replay-safe).
+    fn apply_event(&mut self, event: JournalEvent) {
+        match event {
+            JournalEvent::Message { message } => {
+                if let Some(existing) = self.messages.iter_mut().find(|m| m.id == message.id) {
+                    *existing = message;
+                } else {
+                    self.messages.push(message);
+                }
+            }
+            JournalEvent::Conversation { conversation } => {
+                if let Some(existing) = self
+                    .conversations
+                    .iter_mut()
+                    .find(|c| c.id == conversation.id)
+                {
+                    *existing = conversation;
+                } else {
+                    self.conversations.push(conversation);
+                }
+            }
+        }
+    }
+}
+
+/// Append-only write-ahead journal event for conversation records. Every
+/// mutation is appended + fsync'd before the JSON snapshot is rewritten, so a
+/// crash / snapshot loss can never drop already-committed chat history.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+enum JournalEvent {
+    Message { message: ChatMessage },
+    Conversation { conversation: Conversation },
 }
 
 // ---------------------------------------------------------------------------
@@ -301,6 +436,8 @@ pub fn app(state: AppState) -> Router {
         )
         .route("/api/agent/actions", post(agent_action))
         .route("/api/roots/{id}/tickets", get(root_tickets))
+        .route("/api/roots/{id}/history", get(root_history_proxy))
+        .route("/api/runtime", get(runtime_proxy))
         .route("/internal/agent/events", post(agent_feedback))
         .layer(cors)
         .with_state(state)
@@ -372,6 +509,7 @@ async fn bootstrap(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "me": "u_me",
         "agent_id": AGENT_USER_ID,
+        "instance_id": state.instance_id,
         "users": inner.users,
         "conversations": inner.conversations,
         "recent_messages": recent,
@@ -475,7 +613,11 @@ async fn create_conversation(
     };
     inner.conversations.push(conv.clone());
     drop(inner);
-    state.persist().await;
+    state
+        .record(JournalEvent::Conversation {
+            conversation: conv.clone(),
+        })
+        .await;
     state.broadcast("conversation.created", json!(conv));
     Ok(Json(conv))
 }
@@ -528,13 +670,16 @@ async fn post_message(
             created_at: now_iso(),
             card: None,
         };
-        // Recent conversation turns before this message, oldest first.
+        // Recent conversation turns before this message, oldest first. Keep a
+        // wider window (30 messages) and render card details (Confirm question
+        // + hints, Work node states, Delivery summary) so planner context is
+        // not lost when a turn was delivered as a card.
         let history: Vec<HistoryTurn> = inner
             .messages
             .iter()
             .filter(|m| m.conversation_id == conversation_id)
             .rev()
-            .take(10)
+            .take(30)
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
@@ -546,11 +691,7 @@ async fn post_message(
                 }
                 .into(),
                 speaker: m.sender_name.clone(),
-                text: if m.card.is_some() {
-                    format!("[卡片消息] {}", m.content)
-                } else {
-                    m.content.clone()
-                },
+                text: history_text_for(m),
             })
             .collect();
         inner.messages.push(message.clone());
@@ -558,7 +699,11 @@ async fn post_message(
         (message, conv, sender, trigger_text, history)
     };
 
-    state.persist().await;
+    state
+        .record(JournalEvent::Message {
+            message: message.clone(),
+        })
+        .await;
     state.broadcast("message.created", json!(message));
 
     if let Some(text) = trigger_text {
@@ -581,6 +726,44 @@ async fn post_message(
     }
 
     Ok(Json(message))
+}
+
+/// Render one persisted chat message (including card details) for planner history.
+fn history_text_for(m: &ChatMessage) -> String {
+    let raw = match m.card.as_ref() {
+        Some(Card::Work(card)) => {
+            let nodes = card
+                .nodes
+                .iter()
+                .map(|n| format!("{}={}", n.key, n.status))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "[卡片·任务] {}（ticket {}，状态 {}）节点：[{}]；{}",
+                card.title,
+                card.ticket_code.clone().unwrap_or_default(),
+                card.state,
+                nodes,
+                m.content
+            )
+        }
+        Some(Card::Delivery(card)) => format!(
+            "[卡片·交付] {}：{}（验收 {} / {}）",
+            card.title, card.summary, card.acceptance.policy, card.acceptance.state
+        ),
+        Some(Card::Confirm(card)) => format!(
+            "[卡片·确认] 问题：{}；可点击建议：{}",
+            card.question,
+            card.hints.join(" | ")
+        ),
+        None => m.content.clone(),
+    };
+    let cleaned = raw.trim().to_string();
+    if cleaned.chars().count() > 1500 {
+        cleaned.chars().take(1500).collect::<String>() + "…"
+    } else {
+        cleaned
+    }
 }
 
 /// Decide whether a message should invoke the agent. Returns the cleaned request
@@ -710,7 +893,10 @@ async fn deliver_feedback(state: &AppState, feedback: AgentFeedback) -> Result<S
             (msg.id.clone(), "message.created", json!(msg))
         }
     };
-    state.persist().await;
+    match serde_json::from_value::<ChatMessage>(payload.clone()) {
+        Ok(message) => state.record(JournalEvent::Message { message }).await,
+        Err(_) => state.persist().await,
+    }
     state.broadcast(event_kind, payload);
     Ok(ack_id)
 }
@@ -767,6 +953,59 @@ async fn root_tickets(State(state): State<AppState>, Path(id): Path<String>) -> 
     }
 }
 
+/// Proxy per-root execution history (events + gateway runs) for DAG replay.
+async fn root_history_proxy(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let url = format!(
+        "{}/api/roots/{}/history",
+        state.config.orchestrator_url.trim_end_matches('/'),
+        id
+    );
+    match state.http.get(&url).send().await {
+        Ok(resp) => {
+            let status =
+                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let bytes = resp.bytes().await.unwrap_or_default();
+            (
+                status,
+                [(header::CONTENT_TYPE, "application/json")],
+                Body::from(bytes),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": format!("orchestrator unreachable: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+/// Proxy the orchestrator's aggregated live runtime snapshot for the web UI.
+async fn runtime_proxy(State(state): State<AppState>) -> Response {
+    let url = format!(
+        "{}/api/runtime",
+        state.config.orchestrator_url.trim_end_matches('/')
+    );
+    match state.http.get(&url).send().await {
+        Ok(resp) => {
+            let status =
+                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let bytes = resp.bytes().await.unwrap_or_default();
+            (
+                status,
+                [(header::CONTENT_TYPE, "application/json")],
+                Body::from(bytes),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": format!("orchestrator unreachable: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // WebSocket
 // ---------------------------------------------------------------------------
@@ -778,7 +1017,10 @@ async fn ws_upgrade(ws: WebSocketUpgrade, State(state): State<AppState>) -> Resp
 async fn ws_loop(socket: WebSocket, state: AppState) {
     let mut rx = state.subscribe();
     let (mut sink, mut stream) = socket.split();
-    let hello = json!({ "type": "hello", "data": { "at": now_iso() } });
+    let hello = json!({
+        "type": "hello",
+        "data": { "at": now_iso(), "instance_id": state.instance_id }
+    });
     if sink
         .send(Message::Text(hello.to_string().into()))
         .await
@@ -887,6 +1129,108 @@ mod tests {
         let bytes = index.into_body().collect().await.unwrap().to_bytes();
         let html = String::from_utf8_lossy(&bytes);
         assert!(html.contains("Super Agent"));
+    }
+
+    #[test]
+    fn history_text_includes_card_details() {
+        let confirm = ChatMessage {
+            id: "m_c".into(),
+            conversation_id: "c_agent".into(),
+            sender_id: AGENT_USER_ID.into(),
+            sender_name: AGENT_NAME.into(),
+            sender_kind: SenderKind::Agent,
+            content: "需要补充信息".into(),
+            created_at: now_iso(),
+            card: Some(Card::Confirm(super_agent_contracts::ConfirmCard {
+                question: "你是想问侯哥的生日吗？".into(),
+                hints: vec!["我想告诉你侯哥的生日".into(), "我在问你侯哥生日是哪天".into()],
+            })),
+        };
+        let text = history_text_for(&confirm);
+        assert!(text.contains("侯哥的生日"));
+        assert!(text.contains("我想告诉你侯哥的生日"));
+
+        let plain = ChatMessage {
+            id: "m_u".into(),
+            conversation_id: "c_agent".into(),
+            sender_id: "u_me".into(),
+            sender_name: "你".into(),
+            sender_kind: SenderKind::Human,
+            content: "生日19901010".into(),
+            created_at: now_iso(),
+            card: None,
+        };
+        assert_eq!(history_text_for(&plain), "生日19901010");
+    }
+
+    #[tokio::test]
+    async fn state_persists_reloads_and_falls_back_to_backup() {
+        let dir = std::env::temp_dir().join(format!("im-persist-{}", new_id("t")));
+        let state = AppState::load(Config::for_tests(), dir.clone()).await;
+        let remembered = ChatMessage {
+            id: new_id("m"),
+            conversation_id: "c_agent".into(),
+            sender_id: "u_me".into(),
+            sender_name: "你".into(),
+            sender_kind: SenderKind::Human,
+            content: "侯哥生日19901010".into(),
+            created_at: now_iso(),
+            card: None,
+        };
+        state
+            .inner
+            .write()
+            .await
+            .messages
+            .push(remembered.clone());
+        // Durable journal append + fsync + snapshot.
+        state
+            .record(JournalEvent::Message {
+                message: remembered.clone(),
+            })
+            .await;
+        // Persist once more so `state.json.bak` also contains the new message.
+        state.persist().await;
+        let reloaded = AppState::load(Config::for_tests(), dir.clone()).await;
+        assert!(
+            reloaded
+                .inner
+                .read()
+                .await
+                .messages
+                .iter()
+                .any(|m| m.content.contains("19901010"))
+        );
+        assert_ne!(state.instance_id, reloaded.instance_id);
+
+        // Corrupt primary state file -> load from backup instead of seeding.
+        tokio::fs::write(dir.join("state.json"), "{not-json").await.unwrap();
+        let from_backup = AppState::load(Config::for_tests(), dir.clone()).await;
+        assert!(
+            from_backup
+                .inner
+                .read()
+                .await
+                .messages
+                .iter()
+                .any(|m| m.content.contains("19901010")),
+            "corrupt state.json should fall back to state.json.bak"
+        );
+
+        // Delete BOTH snapshot and backup -> replay journal.jsonl (anti-loss).
+        tokio::fs::remove_file(dir.join("state.json")).await.unwrap();
+        tokio::fs::remove_file(dir.join("state.json.bak")).await.unwrap();
+        let from_journal = AppState::load(Config::for_tests(), dir.clone()).await;
+        assert!(
+            from_journal
+                .inner
+                .read()
+                .await
+                .messages
+                .iter()
+                .any(|m| m.content.contains("19901010")),
+            "journal replay must recover committed messages even without snapshots"
+        );
     }
 
     #[test]

@@ -132,6 +132,25 @@ pub struct AcceptanceInfo {
     pub by: Option<String>,
 }
 
+/// Deployed service summary extracted from a worker's `output.deployment`
+/// (gateway `deploy.json` supervisor), surfaced on the delivery card so the
+/// user gets a clickable access URL instead of only source artifacts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct DeploymentInfo {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeliveryCard {
     pub root_id: String,
@@ -142,6 +161,10 @@ pub struct DeliveryCard {
     pub acceptance: AcceptanceInfo,
     pub node_count: usize,
     pub rejection_reason: Option<String>,
+    /// Deployed service info when a node produced `deploy.json` and the gateway
+    /// started it successfully.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment: Option<DeploymentInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -204,7 +227,7 @@ pub struct AgentTrigger {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TriggerResponse {
     pub accepted: bool,
-    /// `reply` | `confirm` | `plan`
+    /// `reply` | `confirm` | `act` | `plan`
     pub intent: String,
     pub root_work_item_id: Option<String>,
 }
@@ -334,7 +357,7 @@ pub struct PlannerRequest {
 /// Structured decision produced by a planner agent (or gateway error fallback).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PlannerResponse {
-    /// `reply` | `confirm` | `plan`
+    /// `reply` | `confirm` | `act` | `plan`
     pub decision: String,
     #[serde(default)]
     pub reply: Option<String>,
@@ -342,6 +365,11 @@ pub struct PlannerResponse {
     pub question: Option<String>,
     #[serde(default)]
     pub hints: Vec<String>,
+    /// Direct-execution instruction for `decision=act` (single worker session,
+    /// no DAG split; the worker executes tools and answers with conclusion +
+    /// evidence).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruction: Option<String>,
     #[serde(default)]
     pub rationale: Option<String>,
     #[serde(default)]

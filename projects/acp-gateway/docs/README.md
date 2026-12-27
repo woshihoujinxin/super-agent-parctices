@@ -6,8 +6,8 @@ ACP driver 服务端（`:8085`）：执行 Planner/Worker 角色通道、注入�
 
 | 文件 | 职责 |
 |---|---|
-| `src/planner.rs` | 构造 planner prompt（历史、共享上下文、可选原生会话、AgentDefinition instructions、拆分/输出契约）；解析/校验输出 JSON、DAG 检查、重试 prompt |
-| `src/worker.rs` | 构造 worker prompt（共享上下文、依赖结果、驳回意见、RESUME 检查点、输出/检查/部署约定）；工作区快照 diff、产物收集、报告/checks 合并、trace 映射 |
+| `src/planner.rs` | 构造 planner prompt（历史、共享上下文、可选原生会话、AgentDefinition instructions、四档决策 `reply/confirm/act/plan`、默认倾向 `act` 与过度拆分红线、拆分/依赖边/输出契约）；解析/校验输出 JSON（含 `act` + `instruction`）、DAG 结构检查；节点 `kind` 规范归一（兼容 `backend/frontend/testing/deploy/docs/act` 等）；缺失/竞态依赖边自动修复（全空 deps、test→build、deploy→全部 build、部署后验证→deploy、doc→build/test、design 下游/设计文档引用）并做依赖完整性校验；结构性非法生成重试 prompt |
+| `src/worker.rs` | 构造 worker prompt（共享上下文、依赖结果、驳回意见、RESUME 检查点、输出/检查/部署约定；`kind=act` 注入「快速通道 act」段、不强制文件产物）；工作区快照 diff、产物收集、报告/checks 合并（`act` 无产物不判失败）、trace 映射 |
 | `src/deploy.rs` | 校验/启停 `deploy.json` 服务、白名单程序、健康检查与部署记录 |
 | `src/lib.rs` | 配置/AppState、路由、planner/worker 处理、上下文注入与 `AGENT_CONTEXT.md`、运行/live 记录与聚合、bridge 调用、部署 API |
 
@@ -20,4 +20,4 @@ ACP driver 服务端（`:8085`）：执行 Planner/Worker 角色通道、注入�
 
 ## 测试
 
-`cargo test -p acp-gateway`（21）：planner/worker prompt 与上下文注入、输出解析/DAG 校验、产物收集/checks/trace、`AGENT_CONTEXT.md` 非产物、headers 路由、健康/错误、部署启停与失败、`/api/live`（含启动历史恢复）与长任务取消/RESUME 检查点、运行审计。
+`cargo test -p acp-gateway`（24）：planner/worker prompt 与上下文注入、输出解析/DAG 校验、四档决策 `act` 解析与指令回退、planner 依赖完整性自动修复（扁平 DAG/竞态依赖补齐，TodoList 7 节点 DAG 原样通过）、`act` worker prompt 与无产物 checks 放行、产物收集/checks/trace、`AGENT_CONTEXT.md` 非产物、headers 路由、健康/错误、部署启停与失败、`/api/live`（含启动历史恢复）与长任务取消/RESUME 检查点、运行审计。

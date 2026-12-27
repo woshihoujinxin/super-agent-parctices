@@ -23,7 +23,11 @@ param(
   [switch]$Fresh,
   [switch]$NoBuild,
   [int]$StepDelayMs = 700,
-  [switch]$Deterministic
+  [switch]$Deterministic,
+  # Restore persisted data from a previous -Fresh backup before starting:
+  #   -RestoreBackup latest      # newest backup under .run/backups
+  #   -RestoreBackup <dir>       # specific backup directory
+  [string]$RestoreBackup = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -40,16 +44,16 @@ if (-not $NoBuild) {
   if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 }
 
-if ($Fresh) {
-  $dataDirs = @(
-    "projects/artifact-service/artifacts/data",
-    "projects/workitem-service/artifacts/data",
-    "projects/agent-orchestrator/artifacts/data",
-    "projects/im-service/artifacts/data",
-    "projects/acp-bridge/artifacts/data",
-    "projects/acp-gateway/artifacts/data",
-    "projects/acp-gateway/artifacts/workspaces"
-  )
+$dataDirs = @(
+  "projects/artifact-service/artifacts/data",
+  "projects/workitem-service/artifacts/data",
+  "projects/agent-orchestrator/artifacts/data",
+  "projects/im-service/artifacts/data",
+  "projects/acp-bridge/artifacts/data",
+  "projects/acp-gateway/artifacts/data",
+  "projects/acp-gateway/artifacts/workspaces"
+)
+function Clear-DataDirs {
   foreach ($dir in $dataDirs) {
     if (Test-Path $dir) {
       try {
@@ -59,7 +63,55 @@ if ($Fresh) {
       }
     }
   }
+}
+
+if ($Fresh) {
+  # Never destroy conversation/task records silently: snapshot data first so
+  # `-RestoreBackup latest` can bring chat history + task records back.
+  $backupRoot = Join-Path $runDir "backups"
+  $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+  $backupDir = Join-Path $backupRoot $stamp
+  $backed = 0
+  foreach ($dir in $dataDirs) {
+    if (Test-Path $dir) {
+      $dest = Join-Path $backupDir $dir
+      New-Item -ItemType Directory -Force -Path (Split-Path $dest -Parent) | Out-Null
+      Copy-Item -Recurse -Force $dir $dest
+      $backed += 1
+    }
+  }
+  if ($backed -gt 0) {
+    Write-Host "[start-all] data backed up to $backupDir (restore with: pwsh scripts/start-all.ps1 -RestoreBackup latest)"
+  }
+  Clear-DataDirs
   Write-Host "[start-all] cleared persisted data"
+}
+
+if ($RestoreBackup) {
+  $backupRoot = Join-Path $runDir "backups"
+  $source = if ($RestoreBackup -eq "latest") {
+    $latest = Get-ChildItem -Path $backupRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+    if ($latest) { $latest.FullName } else { "" }
+  } else {
+    $RestoreBackup
+  }
+  if (-not $source -or -not (Test-Path $source)) {
+    throw "[start-all] restore backup not found: $RestoreBackup (looked under $backupRoot)"
+  }
+  $source = (Resolve-Path $source).Path
+  Write-Host "[start-all] restoring persisted data from $source ..."
+  Clear-DataDirs
+  $restored = 0
+  foreach ($dir in $dataDirs) {
+    $src = Join-Path $source $dir
+    if (Test-Path $src) {
+      $dest = Join-Path $root $dir
+      New-Item -ItemType Directory -Force -Path (Split-Path $dest -Parent) | Out-Null
+      Copy-Item -Recurse -Force $src $dest
+      $restored += 1
+    }
+  }
+  Write-Host "[start-all] restored $restored data director(ies) from backup"
 }
 
 # Forward optional ACP settings from the caller's environment.
@@ -68,8 +120,10 @@ foreach ($key in @(
     "ACP_OPENCODE_COMMAND", "ACP_OPENCODE_ARGS", "BRIDGE_AGENTS_CONFIG", "BRIDGE_DEFAULT_AGENT",
     "PLANNER_AGENT", "WORKER_AGENT", "ACP_PLANNER_MODEL", "ACP_WORKER_MODEL",
     "PLANNER_INSTRUCTIONS", "WORKER_INSTRUCTIONS",
-    "GATEWAY_PLANNER_TIMEOUT_MS", "GATEWAY_WORKER_TIMEOUT_MS", "GATEWAY_PLANNER_MAX_ATTEMPTS",
-    "GATEWAY_MAX_WORKER_RUNS", "GATEWAY_DEPLOY_HEALTH_TIMEOUT_MS"
+    "GATEWAY_PLANNER_TIMEOUT_MS", "GATEWAY_WORKER_TIMEOUT_MS",
+    "GATEWAY_WORKER_IDLE_TIMEOUT_MS", "GATEWAY_WORKER_BUDGET_MS", "GATEWAY_WORKER_HARD_CAP_MS",
+    "GATEWAY_PLANNER_MAX_ATTEMPTS", "GATEWAY_MAX_WORKER_RUNS", "GATEWAY_DEPLOY_HEALTH_TIMEOUT_MS",
+    "BRIDGE_DEFAULT_TIMEOUT_MS", "BRIDGE_MAX_TIMEOUT_MS"
   )) {
   $value = [Environment]::GetEnvironmentVariable($key)
   if ($value) { $agentEnv[$key] = $value }
@@ -104,13 +158,48 @@ if ($Deterministic) {
   $orchestratorAgentEnv.Remove("ACP_AGENTS_CONFIG")
 }
 
+# LAN accessibility: web/IM + artifact downloads can be reached from other
+# machines on the same network. Internal services stay bound to loopback.
+$lanIp = $env:SUPER_AGENT_LAN_IP
+if (-not $lanIp) {
+  try {
+    $candidates = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop |
+      Where-Object {
+        $_.IPAddress -notlike "127.*" -and
+        $_.IPAddress -notlike "169.254.*" -and
+        $_.PrefixOrigin -ne "WellKnown" -and
+        $_.InterfaceAlias -notmatch 'vEthernet|WSL|Hyper-V|VMware|VMnet|VirtualBox|Docker|Loopback|TAP|TUN'
+      }
+    # Prefer private LAN subnets (192.168.x.x / 10.x.x.x), then lowest metric.
+    $lanIp = ($candidates | Where-Object { $_.IPAddress -like "192.168.*" } | Sort-Object InterfaceMetric | Select-Object -First 1 -ExpandProperty IPAddress)
+    if (-not $lanIp) {
+      $lanIp = ($candidates | Where-Object { $_.IPAddress -like "10.*" } | Sort-Object InterfaceMetric | Select-Object -First 1 -ExpandProperty IPAddress)
+    }
+    if (-not $lanIp) {
+      $lanIp = ($candidates | Sort-Object InterfaceMetric | Select-Object -First 1 -ExpandProperty IPAddress)
+    }
+  } catch { $lanIp = $null }
+}
+$imBind = if ($env:IM_BIND) { $env:IM_BIND } else { "0.0.0.0:8081" }
+$artifactBind = if ($env:ARTIFACT_BIND) { $env:ARTIFACT_BIND } else { "0.0.0.0:8084" }
+$artifactPort = ($artifactBind -split ":")[-1]
+$artifactPublicUrl = if ($env:ARTIFACT_PUBLIC_URL) {
+  $env:ARTIFACT_PUBLIC_URL
+} elseif ($lanIp) {
+  "http://${lanIp}:${artifactPort}"
+} else {
+  "http://127.0.0.1:${artifactPort}"
+}
+$webUrl = if ($lanIp) { "http://${lanIp}:8081" } else { "http://127.0.0.1:8081" }
+
 $services = @(
   @{
     Name = "artifact-service"
     Health = "http://127.0.0.1:8084/health"
     Env = @{
+      ARTIFACT_BIND = $artifactBind
       ARTIFACT_DATA_DIR = "projects/artifact-service/artifacts/data"
-      ARTIFACT_PUBLIC_URL = "http://127.0.0.1:8084"
+      ARTIFACT_PUBLIC_URL = $artifactPublicUrl
     }
   },
   @{
@@ -154,6 +243,7 @@ $services = @(
     Name = "im-service"
     Health = "http://127.0.0.1:8081/health"
     Env = @{
+      IM_BIND = $imBind
       IM_DATA_DIR = "projects/im-service/artifacts/data"
       ORCHESTRATOR_URL = "http://127.0.0.1:8082"
       IM_TRIGGER_TIMEOUT_MS = "180000"
@@ -209,4 +299,6 @@ try {
 Write-Host "[start-all] Agent pool default: $agentInfo"
 if ($agentIds) { Write-Host "[start-all] registered ACP agents: $agentIds" }
 if ($definitionIds) { Write-Host "[start-all] Agent definitions: $definitionIds" }
-Write-Host "[start-all] web client: http://127.0.0.1:8081"
+Write-Host "[start-all] web client (local): http://127.0.0.1:8081"
+if ($lanIp) { Write-Host "[start-all] web client (LAN):   $webUrl" }
+Write-Host "[start-all] artifact public URL: $artifactPublicUrl"

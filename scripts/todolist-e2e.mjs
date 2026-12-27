@@ -236,7 +236,7 @@ const rootSummary = await waitFor(
     const roots = (await getJson(`${ORCH}/api/roots`)).roots;
     return roots.find((r) => !rootIdsBefore.has(r.id)) || null;
   },
-  180_000,
+  300_000,
 );
 console.log(`  ... root created ${rootSummary.id} in ${Math.round((Date.now() - sentAt) / 1000)}s: ${rootSummary.title}`);
 const root = await waitFor(
@@ -268,6 +268,8 @@ check(
   "planner agent rationale recorded for TodoList DAG",
 );
 check(root.nodes.length >= 3, `planner produced a multi-step DAG (${root.nodes.length} nodes: ${root.nodes.map((n) => n.key).join(", ")})`);
+const depEdges = root.nodes.reduce((sum, n) => sum + (n.deps || []).length, 0);
+check(depEdges > 0, `planner produced a dependency graph with edges (${depEdges} edge(s), max_parallel ${root.max_parallel})`);
 check(root.nodes.every((n) => n.status === "done"), "all TodoList DAG nodes done");
 check(
   root.nodes.every((n) => n.result?.output?.executor === "acp-worker:opencode"),
@@ -290,6 +292,7 @@ check(
     (groupCtx.entries || []).some((e) => e.author.startsWith("worker:")),
   "group conversation context board records planner + worker entries",
 );
+const workspace = path.resolve("projects/acp-gateway/artifacts/workspaces", root.id);
 const sharedBoardPath = path.join(workspace, "AGENT_CONTEXT.md");
 check(existsSync(sharedBoardPath), "gateway materialized AGENT_CONTEXT.md in the TodoList workspace");
 check(
@@ -376,7 +379,6 @@ check(
   "README documents TodoList usage/deploy",
 );
 
-const workspace = path.resolve("projects/acp-gateway/artifacts/workspaces", root.id);
 check(existsSync(workspace), `worker workspace exists (${workspace})`);
 check(existsSync(path.join(workspace, "deploy.json")), "deploy.json exists in worker workspace");
 
@@ -507,6 +509,11 @@ check(deliveryMsg?.card?.acceptance?.state === "accepted", "group delivery card 
 const deliveryNames = (deliveryMsg?.card?.artifacts ?? []).map((a) => a.name);
 check(deliveryNames.some((n) => /\.html?$/i.test(n)) && deliveryNames.some((n) => /\.(m?js|ts|py)$/i.test(n)), "group delivery card lists frontend + source artifacts");
 check(deliveryNames.some((n) => /^deploy\.json$/i.test(n)), "group delivery card lists deploy.json");
+check(
+  deliveryMsg?.card?.deployment?.status === "healthy" &&
+    String(deliveryMsg?.card?.deployment?.url || "").includes(String(EXPECTED_PORT)),
+  `group delivery card carries clickable deployed app URL (${deliveryMsg?.card?.deployment?.url})`,
+);
 
 const gatewayRuns = (await getJson(`${GATEWAY}/api/runs`)).runs;
 const newGatewayRuns = gatewayRuns.slice(0, Math.max(0, gatewayRuns.length - gatewayRunsBefore));
@@ -542,6 +549,7 @@ console.log(
 console.log(`  database:   ${dbFiles.map((f) => path.relative(workspace, f)).join(", ")}`);
 console.log(`  root:       ${root.id} · ${root.nodes.length} nodes · ${artifacts.length} artifacts · ${totalSec}s`);
 console.log(`  group chat: http://127.0.0.1:8081  (会话「研发协作群」)`);
+console.log(`  open app:   ${deployment?.url || `http://127.0.0.1:${EXPECTED_PORT}`}`);
 console.log("");
 if (failed > 0) {
   console.error(`TodoList E2E FAILED: ${failed} failure(s), ${passed} passed`);

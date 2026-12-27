@@ -5,3 +5,7 @@
 projects/*/artifacts/*
 !projects/*/artifacts/README.md
 !projects/*/artifacts/.gitkeep
+
+# Python bytecode
+__pycache__/
+*.pyc

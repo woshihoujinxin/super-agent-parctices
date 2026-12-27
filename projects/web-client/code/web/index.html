@@ -42,6 +42,9 @@
           <div class="chat-title" id="chat-title">加载中…</div>
           <div class="chat-subtitle" id="chat-subtitle"></div>
         </div>
+        <button id="btn-runtime" class="runtime-entry" type="button" title="查看任务真实运行情况、执行中的 Agent 与实时输出">
+          <span class="runtime-entry-dot"></span>运行实况<span id="runtime-badge" class="runtime-badge hidden">0</span>
+        </button>
         <div class="header-badge" id="header-badge">IM · Agent</div>
       </header>
 
@@ -64,6 +67,22 @@
       </div>
       <div id="inspector-body" class="inspector-body"></div>
     </aside>
+  </div>
+
+  <div id="runtime-overlay" class="rt-overlay hidden">
+    <div class="rt-panel">
+      <div class="rt-head">
+        <div class="rt-head-main">
+          <div class="rt-title"><span class="rt-live-dot"></span>运行实况 · Runtime</div>
+          <div class="rt-sub" id="rt-sub">加载中…</div>
+        </div>
+        <div class="rt-head-actions">
+          <button id="rt-refresh" class="ghost-btn rt-refresh" type="button">↻ 刷新</button>
+          <button id="rt-close" class="icon-btn" type="button" aria-label="关闭运行实况">✕</button>
+        </div>
+      </div>
+      <div id="rt-body" class="rt-body"></div>
+    </div>
   </div>
 
   <div id="modal-backdrop" class="modal-backdrop hidden">

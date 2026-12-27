@@ -79,7 +79,9 @@ try {
   check(deliveryText.includes("已交付"), "auto-accepted delivery shows 已交付");
   const artifactHref = await deliveryCard.locator(".artifact-item").first().getAttribute("href");
   check(Boolean(artifactHref && artifactHref.startsWith("http")), "artifact link points to artifact-service");
-  check((await page.locator("#inspector-body .insp-node").count()) >= 4, "workbench shows DAG nodes");
+  await page.waitForSelector("#inspector-body .dag-node", { timeout: 10_000 });
+  check((await page.locator("#inspector-body .dag-node").count()) >= 4, "workbench shows interactive DAG graph nodes");
+  check((await page.locator("#inspector-body .dag-edge").count()) >= 3, "workbench DAG graph shows dependency edges");
   check((await page.locator("#inspector-body .artifact-item").count()) >= 2, "workbench shows delivery artifacts");
   check((await page.locator("#messages .card-msg:has(.node-dot.done)").count()) >= 1, "work card reflects completed DAG nodes");
   check((await page.locator("#messages .trace-step").count()) >= 2, "work card shows worker tool trace chips");
@@ -87,7 +89,13 @@ try {
   check(workKicker.toLowerCase().includes("planner"), `work card shows planner provenance (${workKicker})`);
   const planNote = await page.locator("#inspector-body .insp-plan-note").innerText();
   check(planNote.includes("mock ACP planner"), `workbench shows planner rationale (${planNote.slice(0, 60)})`);
-  check((await page.locator("#inspector-body .trace-step").count()) >= 2, "workbench node list shows tool trace chips");
+  await page.locator("#inspector-body .dag-node.status-done").last().click();
+  await page.waitForSelector("#inspector-body .node-detail", { timeout: 5000 });
+  const nodeDetailText = await page.locator("#inspector-body .node-detail").innerText();
+  check(nodeDetailText.includes("执行 Agent") && nodeDetailText.includes("节点指令"), "clicking a DAG node shows agent + instruction detail");
+  check(nodeDetailText.includes("耗时") || nodeDetailText.includes("已运行"), "node detail shows lifecycle timing");
+  check((await page.locator("#inspector-body .node-detail .trace-step").count()) >= 2, "selected node detail shows tool trace chips");
+  check((await page.locator("#inspector-body .insp-plan-assumptions, #inspector-body .insp-timing").count()) >= 1, "workbench shows task timing/progress");
   await page.waitForSelector("#insp-tickets-body .ticket-item", { timeout: 10_000 });
   const ticketCount = await page.locator("#insp-tickets-body .ticket-item").count();
   check(ticketCount >= 5, `workbench renders 工单 component: root + 4 task tickets (${ticketCount})`);
@@ -98,6 +106,25 @@ try {
   );
   check((await page.locator("#messages .ticket-tag").count()) >= 4, "work card nodes show ticket codes");
   await shot(page, "ui-02-delivery.png");
+
+  console.log("== UI 2b. runtime overlay: agents, live runs, DAG graph ==");
+  await page.locator("#btn-runtime").click();
+  await page.waitForSelector("#runtime-overlay:not(.hidden)");
+  await page.waitForSelector("#runtime-overlay .rt-task", { timeout: 10_000 });
+  await page.waitForSelector("#runtime-overlay .rt-agent-card", { timeout: 10_000 });
+  const rtText = await page.locator("#rt-body").innerText();
+  check(rtText.includes("Agent 池与角色定义") && rtText.includes("执行 Agent"), "runtime overlay shows agent pool/roles and execution");
+  check(rtText.includes("拆分粒度") || rtText.includes("Persona"), "runtime overlay exposes planner persona/splitting principles");
+  check((await page.locator("#runtime-overlay .rt-live-card").count()) >= 1, "runtime overlay shows live/recent planner/worker runs");
+  check((await page.locator("#runtime-overlay .rt-task .dag-node").count()) >= 4, "runtime overlay renders task DAG graph");
+  check((await page.locator("#runtime-overlay .rt-task-timing").count()) >= 1, "runtime overlay shows task elapsed timing");
+  const rtNode = page.locator("#runtime-overlay .rt-task .dag-node").first();
+  await rtNode.click();
+  await page.waitForSelector("#runtime-overlay .node-detail", { timeout: 5000 });
+  check((await page.locator("#runtime-overlay .node-detail").count()) >= 1, "runtime overlay DAG node click opens node detail");
+  await shot(page, "ui-07-runtime.png");
+  await page.locator("#rt-close").click();
+  await page.waitForSelector("#runtime-overlay", { state: "hidden", timeout: 5000 });
 
   console.log("== UI 3. human acceptance: reject -> rework -> accept ==");
   const verifyBefore = await page.locator("#messages .card-msg:has(.card-icon.verify)").count();

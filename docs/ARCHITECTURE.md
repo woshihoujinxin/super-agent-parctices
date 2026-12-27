@@ -2,7 +2,7 @@
 
 本文是系统结构与运行流程的**唯一权威说明**：概念定义、静态分层、进程/组件数据流、Planner 与 Worker 的组件数据流图和时序图、回退与验收状态机。其他文档不重复这些内容：
 
-- 上下文 SPI / 原生会话 / 注入细节 → [CONTEXT-LAYER.md](CONTEXT-LAYER.md)
+- 上下文 SPI / 原生会话 / 注入细节 → [CONTEXT-LAYER.md](CONTEXT-LAYER.md)；执行模式/拆解质量/上下文类型学最佳实践 → [BEST-PRACTICES.md](BEST-PRACTICES.md)
 - ACP 协议、gateway/bridge 端点、worker 监督细节 → [ACP-RUNTIME.md](ACP-RUNTIME.md)
 - 业务对象、完整 API、持久化、配置、测试证据 → [SYSTEM-DESIGN.md](SYSTEM-DESIGN.md)
 
@@ -256,7 +256,8 @@ flowchart LR
 |---|---|---|
 | `reply` | 写 `planner:<agent> [reply]`，发普通文本反馈 | 否 |
 | `confirm` | 写 `[confirm]`（问题+建议），发 `ConfirmCard` | 否 |
-| `plan` | 校验 DAG（1–8 节点、唯一 key、无未知依赖/环），写 `[plan]`，创建 RootWork（`shared_context` 为会话快照 + plan）、DAG、工单，启动调度 | 是 |
+| `act` | **快速通道**：不拆 DAG；映射为单节点 `Plan`（`key=direct`, `kind=act`, `max_parallel=1`），写 `[plan]`、记录 `execution_mode=act`，创建 1 节点 RootWork 并立即调度 1 个 worker 直接执行；交付摘要直接使用该节点 `summary`（不强制产物/报告） | 是 |
+| `plan` | 校验 DAG（1–8 节点、唯一 key、无未知依赖/环）；gateway 先按阶段规则自动补齐缺失/竞态依赖边（多节点全空 deps、test→build、deploy→全部 build、部署后验证→deploy、doc→build/test、design 下游/设计文档引用）再校验依赖完整性；写 `[plan]`，创建 RootWork（`shared_context` 为会话快照 + plan），`max_parallel` 默认 4 且不低于 DAG 并行宽度（≤4），启动调度 | 是 |
 
 ### 4.2 时序图
 
@@ -289,7 +290,7 @@ sequenceDiagram
     BR->>P: ACP initialize → session/new → session/prompt
     P-->>BR: agent_message_chunk / tool_call / stopReason
     BR-->>G: AcpRunResponse{output, acp_session_id, tool_calls, stop_reason}
-    G->>G: parse_planner_output（JSON+DAG 校验；非法重试 ≤ GATEWAY_PLANNER_MAX_ATTEMPTS）
+    G->>G: parse_planner_output（JSON+DAG 结构校验；缺失/竞态依赖边自动按阶段补齐 + 依赖完整性校验；结构非法带错误重试 ≤ GATEWAY_PLANNER_MAX_ATTEMPTS）
     G-->>A: PlannerResponse{decision, source=acp:<agent>, acp_session_id, trace}
     A-->>R: AgentOutcome::Planner
     R-->>O: AgentExecution{agent, attempts, outcome}
@@ -299,9 +300,14 @@ sequenceDiagram
     else decision=confirm
         O->>B: append planner:<agent> [confirm]
         O->>IM: ConfirmCard{question, hints}
+    else decision=act
+        O->>B: append planner:<agent> [plan]（单节点 direct/act）
+        O->>O: 创建 1 节点 RootWork（execution_mode=act，不拆 DAG）
+        O->>IM: WorkCard（直接执行）
+        O->>O: ensure_root_running（单 worker 直接执行并回报结论）
     else decision=plan
         O->>B: append planner:<agent> [plan]
-        O->>O: validate DAG + 创建 RootWork（shared_context 快照 + plan）
+        O->>O: validate DAG + 创建 RootWork（shared_context 快照 + plan + max_parallel 提升到 DAG 并行宽度）
         O->>O: 通过 workitem-service 物化 root/task 工单 + parent/blocks
         O->>IM: WorkCard
         O->>O: ensure_root_running（进入 Worker 调度）

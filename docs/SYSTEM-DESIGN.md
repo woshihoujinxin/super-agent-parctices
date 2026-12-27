@@ -1,14 +1,14 @@
 # 系统设计、API 与验证
 
 本文只负责**产品/领域规则、API 契约、持久化与恢复、配置、运行命令、验证证据**。
-架构分层与 Planner/Worker 流程见 [ARCHITECTURE.md](ARCHITECTURE.md)；上下文 SPI/原生格式见 [CONTEXT-LAYER.md](CONTEXT-LAYER.md)；ACP 后端细节见 [ACP-RUNTIME.md](ACP-RUNTIME.md)。
+架构分层与 Planner/Worker 流程见 [ARCHITECTURE.md](ARCHITECTURE.md)；上下文 SPI/原生格式见 [CONTEXT-LAYER.md](CONTEXT-LAYER.md)；ACP 后端细节见 [ACP-RUNTIME.md](ACP-RUNTIME.md)；执行模式/拆解质量/上下文类型学见 [BEST-PRACTICES.md](BEST-PRACTICES.md)。
 
 ## 1. 产品目标与闭环
 
 **人的注意力是稀缺资源。** 人只负责表达意图与验收结果；Agent 负责规划、拆解、执行、验证、返工与部署。
 
 ```text
-提需求 → Planner 判断 reply / confirm / plan
+提需求 → Planner 判断 reply / confirm / act / plan
        → plan：创建 RootWork + DAG + 工单 → Worker 按 ready 节点执行
        → 产物/SHA-256/checks/trace/共享上下文回写
        → auto / rule 自动关闭，或 human 等待人工验收（可驳回返工/取消）
@@ -29,17 +29,17 @@
 | `RootWork` | `id`、`title`、`request_text`、`conversation_id/kind`、`requester`、`state`、`acceptance`、`acceptance_state/by`、`max_parallel`、`nodes`、`plan_source/rationale/assumptions`、`ticket_code`、`bundle`、`shared_context`、`started_at/finished_at/duration_ms`、`revision_note`、`rejection_reason` | 一次需求的完整执行记录 |
 | `WorkNode` | `id/key/title/description/instruction/kind/deps/ticket_code`、`status`、`attempt`、`result`、`last_error`、`started_at/finished_at/duration_ms` | DAG 节点；与 task 工单 1:1 |
 | `WorkItem` / `WorkItemRelation` | root/task 工单（`WO-xxxx`）、`parent`（root→task）、`blocks`（前驱→后继）、`status`、`blocks` 列表、`root_state/acceptance_*`、`revision_note` | 工单组件持久化；`GET /api/roots/{id}/tickets` 返回 `WorkItemGraph{root, items, relations, ready_ids}` |
-| `Card` | `WorkCard`（DAG 节点/工单号/trace）、`DeliveryCard`（产物/checks/验收）、`ConfirmCard`（问题+hints） | IM 消息内嵌卡片 |
+| `Card` | `WorkCard`（DAG 节点/工单号/trace）、`DeliveryCard`（产物/checks/验收/`deployment?` 已部署服务链接）、`ConfirmCard`（问题+hints） | IM 消息内嵌卡片；`DeliveryCard.deployment{name,status,url,health_url,port,detail}` 来自节点输出 `deployment`，Web 直接给可点击访问链接 |
 | `ContextEntry` | `at/author/kind/node_key?/text` | 共享上下文板条目，见 [CONTEXT-LAYER.md](CONTEXT-LAYER.md) |
 | `ArtifactMeta` | `id/root_id/name/media_type/size_bytes/digest(url)` | artifact-service 持久化元数据 + 内容 |
 | `CheckResult` | `name/passed/detail` | agent 自检 + gateway 强制检查 |
 
 ### 2.2 DAG 规则
 
-- Planner 生成的 `plan` 必须 1–8 个节点；`key` 唯一（ASCII snake_case 归一），`deps` 只能引用已有节点，无自依赖/环（gateway + orchestrator 双重校验）。
+- Planner 生成的 `plan` 必须 1–8 个节点；`key` 唯一（ASCII snake_case 归一），`deps` 只能引用已有节点，无自依赖/环（gateway + orchestrator 双重校验）。gateway 会先把节点 `kind` 归一为规范值（`build/test/doc/verify/...`，兼容模型输出的 `backend/frontend/testing/deploy/docs` 等同义词），再对**依赖完整性**（多节点不允许全空 `deps`；`test`→`build`；写 `deploy.json` 的部署节点→全部 `build`；部署后验证→部署节点（平台在部署节点结束后才启动服务）；`doc`/README→build/test；独立 `design` 节点必须有下游依赖，引用其设计文档如 `docs/design.md` 的节点必须依赖它）先按阶段规则**自动补齐缺失/竞态依赖边**（记录日志并在 `rationale` 注明），再校验；结构性非法（JSON/未知依赖/环）带错误重试。
 - `kind`：`collect | compare | analyze | design | build | test | draft | produce | doc | verify`。
-- 调度：`ready_node_keys` = `status=pending` 且所有 `deps` 已 `done` 的节点；每次最多派发 `max_parallel`（1–4，默认 2）。
-- 拆分原则（同时写进 planner prompt 与默认 persona）：一个节点只做一个可独立验收的交付物/文件/阶段；“全部调研+对比+报告”或“后端+前端+测试+部署”不得塞进一个节点；调研/对比按对象/维度并行拆 2–4 个来源节点 → 汇总/对比 → 报告；软件按设计/后端/前端/测试/部署/验证/文档分阶段；单节点默认 1–3 个外部来源，预计超过 5–6 分钟或来源 >3 继续拆分；简单 1–3、一般 3–6、复杂 5–8 节点。
+- 调度：`ready_node_keys` = `status=pending` 且所有 `deps` 已 `done` 的节点；每批最多派发 `max_parallel`（1–4）。`max_parallel` 默认 **4**，并取 planner 给的值与 DAG 并行宽度（`plan_parallel_width`：最宽依赖层的节点数，上限 4）的较大者，避免可并行 DAG 被 planner 的低值串行化。
+- 拆分原则（同时写进 planner prompt 与默认 persona）：一个节点只做一个可独立验收的交付物/文件/阶段；“全部调研+对比+报告”或“后端+前端+测试+部署”不得塞进一个节点；调研/对比按对象/维度并行拆 2–4 个来源节点 → 汇总/对比 → 报告（compare 依赖 collect，report 依赖 compare）；软件按（可选）设计契约 → 后端/数据库 → 前端 → 测试 → 部署 → 部署后验证 → 文档分阶段，设计契约推荐内联进实现节点 instruction（保留独立 design 节点时所有实现节点必须依赖它）；`deps` 按真实前后置补齐；`max_parallel` 按 DAG 最宽一层可并行节点数取 2–4（不固定写 1）；单节点默认 1–3 个外部来源，预计超过 5–6 分钟或来源 >3 继续拆分；简单 1–3、一般 3–6、复杂 5–8 节点。**`act` 快速通道**：探测/检查/验证/诊断/单目标小任务（单 worker 会话 ≤3 分钟、外部调用 ≤3–5 次）默认 `act`，映射为 1 个 `kind=act` 直接执行节点（`key=direct`、`max_parallel=1`、`execution_mode=act`），不拆 DAG、不强制文件/报告；禁止把 SSH/端口连通性探测拆成 inspect→probe×N→report；完整路由矩阵/红线/上下文类型学见 [BEST-PRACTICES.md](BEST-PRACTICES.md)。
 - 返回给 Planner 的 `history`：IM 最近 30 条消息（旧→新），卡片转富文本（Confirm 问题+hints；Work 节点状态/工单；Delivery 摘要/验收），单条上限 1500 字；不足时从 orchestrator `context_journal.jsonl` 补最多 15 条（总 history ≤45，按文本去重）。
 
 ### 2.3 状态机与时间字段
@@ -99,7 +99,7 @@
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/api/triggers` | IM 触发：`AgentTrigger -> TriggerResponse{accepted, intent, root_work_item_id?}`；Planner job；失败 502 |
+| POST | `/api/triggers` | IM 触发：`AgentTrigger -> TriggerResponse{accepted, intent: reply\|confirm\|act\|plan, root_work_item_id?}`；Planner job；失败 502 |
 | POST | `/api/actions` | `AgentAction{root_work_item_id, action: accept\|reject\|cancel\|retry, user_id, user_name, text?}` → `ActionResult{ok, message}` |
 | GET | `/api/roots`、`/api/roots/{id}` | root 列表/详情（含节点、bundle、`shared_context`、时间字段） |
 | GET | `/api/roots/{id}/tickets` | 代理 workitem-service 工单图（`WorkItemGraph`） |
@@ -230,13 +230,13 @@ pwsh scripts/start-all.ps1 -RestoreBackup latest
 
 ## 7. 验证与证据
 
-> 单测/静态检查为当前工作树最新结果（2026-12-27）；端到端数字为 2026-12-26 基线实测（主链路覆盖）；新增的 WAL/恢复、运行实况、空闲超时/cancel/RESUME 由本轮新增单测及针对性实测覆盖。完整日志在 `.run/`（不入库）。
+> 单测/静态检查为当前工作树最新结果（2026-12-27）；端到端数字为 2026-12-26 基线实测 + 2026-12-27 真实 opencode TodoList 全栈复跑（§7.4）；新增的 WAL/恢复、运行实况、空闲超时/cancel/RESUME、Planner 依赖自动修复/kind 归一、部署链接展示由本轮新增单测及针对性实测覆盖。完整日志在 `.run/`（不入库）。
 
 ### 7.1 单元/集成与静态检查
 
-- `cargo test --workspace`：**72 passed / 0 failed**。
-  - `agent-orchestrator` 16（含 `/api/runtime` 聚合、`/api/roots/{id}/history` 回放数据、任务记录重建、context journal replay、DAG/ready、planner job）
-  - `acp-gateway` 21（含 `/api/live`、启动从 `gateway-runs.jsonl` 恢复历史 live、空闲超时/取消后 RESUME、上下文注入/产物/checks/deploy）
+- `cargo test --workspace`：**78 passed / 0 failed**。
+  - `agent-orchestrator` 19（含 `/api/runtime` 聚合、`/api/roots/{id}/history` 回放数据、`plan_parallel_width` 与 `max_parallel` 提升、`act` 快速通道映射为单节点 direct/act、任务记录重建、context journal replay、DAG/ready、planner job）
+  - `acp-gateway` 24（含 `/api/live`、启动从 `gateway-runs.jsonl` 恢复历史 live、空闲超时/取消后 RESUME、planner 四档决策与依赖完整性校验/自动修复、`act` prompt 与免产物检查、上下文注入/产物/checks/deploy）
   - `acp-bridge` 6（含 live/cancel、真实 stdio mock 会话/权限/工具、超时终止、PATH/.cmd）
   - `im-service` 6（含 WAL 重放、快照备份、卡片 history）
   - `agent-context` 5、`acp-agent` 3、`agent` 4、`workitem` 5、`artifact` 2、`contracts` 2、`web-client` 1、`super-agent` 1
@@ -263,9 +263,14 @@ pwsh scripts/start-all.ps1 -RestoreBackup latest
 - root `shared_context` 含 request/plan/node_result，`/api/contexts/c_agent` 含 planner+worker 条目，工作区 `AGENT_CONTEXT.md` 已物化并注入 worker；
 - 工单：root + 2 task、2 parent + 1 blocks、ready 空；IM Work/Delivery 卡与审计完整。
 
-### 7.4 TodoList 全栈（基线记录，未在最新分支重跑）
+### 7.4 TodoList 全栈（2026-12-27 真实 opencode 复跑，最新）
 
-commit `4156be4` 的 ACP-only 基线上，`verify-todolist.ps1 -NoBuild` 使用真实 opencode 通过 **69 checks**：群聊 `@超级助手` 提出 TodoList 全栈需求 → 7 节点动态 DAG → 108 次工具调用 / 13 个产物 / 11 个 ACP 会话 / 无 fallback → 自动部署 `http://127.0.0.1:18420`（`/api/health` 健康）→ SQLite `data/todos.db` 持久化、REST CRUD、前端页面、删除校验、工单/关系/卡片/审计全部通过。当前脚本已同步新契约/上下文断言；完整重跑约 21 分钟，尚未在最新工作树执行。
+`verify-todolist.ps1 -NoBuild`（opencode v2.6.7）通过 **76 checks**，root `wi_99c4a76287a5` 关闭，总耗时 **638s**（planner 70s，6 节点、11 条依赖边、`max_parallel=2`、76 次真实工具调用、8 个 ACP 会话、无 fallback、11 个产物）：
+
+- DAG：`backend_api_db[]` / `frontend_ui[]`（并行）→ `automated_tests[backend_api_db, frontend_ui]` → `deploy_config[backend_api_db, frontend_ui, automated_tests]` → `verify_deployed[deploy_config]` → `readme_doc[backend_api_db, frontend_ui, automated_tests, deploy_config, verify_deployed]`；旧版平铺 DAG（0 边）问题已通过 Planner prompt + gateway `kind` 归一 + 依赖边自动修复/校验修复。
+- 部署：`deploy.json` 自动部署 `todolist-web` 于 `http://127.0.0.1:18420/`（健康检查 `/api/health` 200，LAN 访问通过 `HOST=0.0.0.0` 默认绑定）；Delivery 卡片带 `deployment`（`url`/`health_url`/`port`）并可直接点击跳转；Web/REST CRUD、SQLite `data/todos.db` 持久化、删除校验、工单/关系/卡片/审计全部通过。
+- 脚本默认保留服务与已部署应用并打印访问链接（`-StopAfter` 才清理）。已知可优化点：worker 批次调度按整波等待，`automated_tests`/`deploy_config` 串行使墙钟偏长，后续可改增量派发。
+- 对照案例：同一天 SSH 连通性探测任务（WO-0008）被过度拆成 4 节点、耗时 492s，而真实 ssh 命令仅 2.6s；据此引入 `act` 快速通道与路由红线，复盘见 [BEST-PRACTICES.md](BEST-PRACTICES.md) §5.1。
 
 ### 7.5 界面截图
 
@@ -285,11 +290,20 @@ commit `4156be4` 的 ACP-only 基线上，`verify-todolist.ps1 -NoBuild` 使用�
 
 ![运行回放](assets/ui-08-replay.png)
 
+交付卡片直接展示已部署应用链接（`DeliveryCard.deployment`，LAN 打开时自动替换主机名）：
+
+![已部署应用链接](assets/ui-09-deployed.png)
+
+运行回放跟随当前选中的新任务并自动刷新历史（下拉框手动选择只在本次打开期间固定；重新打开回到当前任务）：
+
+![运行回放跟随当前任务](assets/ui-10-replay-live.png)
+
 ## 8. 边界与后续工作
 
 1. **长任务续跑**：已实现 idle/budget/hard-cap 监督、bridge cancel、部分产物回收、`RESUME_<key>.md` 检查点与下一 attempt prompt 续跑；未实现 ACP `session/load` 会话级续跑、bridge 异步 202 run、失败自动拆子节点。
 2. **多 ACP 适配器进程 真实 E2E**：dsh / codex-acp / kode 已具备适配器注册与握手验证；真实任务需本机凭证/模型配置。
-3. **TodoList 全栈复跑**：脚本已更新，待以真实 opencode 全链路重跑取证。
+3. **TodoList 全栈复跑**：2026-12-27 已真实 opencode 重跑通过（76 checks，见 §7.4）；后续可把 worker 批次调度改为增量派发（当前整波等待，墙钟时间偏长）。
 4. **原生会话**：`inject_session` 支持 opencode/codex/dsh/mock 跨格式导入与 `.zst/.zstd` 解码；自动链路只读不写入用户真实存储。
 5. **生产化**：当前是本地单机多进程；分布式需要远端 ACP transport、共享工作区存储、鉴权、数据库与可观测性后端。
 6. **上下文预算**：上下文板每会话/root 最近 40 条、渲染 12,000 字符上限；更长记忆可接摘要/向量检索。
+7. **最佳实践路线**：`act` 快速通道与路由规则已落地（P0）；评估集/golden set、过度拆分自动折叠、上下文注入调试视图、`act` 升级转 `plan` 见 [BEST-PRACTICES.md](BEST-PRACTICES.md) §6（P1/P2）。

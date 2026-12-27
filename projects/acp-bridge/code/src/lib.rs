@@ -65,6 +65,9 @@ pub struct AcpRunRequest {
     /// When false (e.g. planner), permission requests are denied instead of approved.
     #[serde(default)]
     pub auto_approve_permissions: Option<bool>,
+    /// Optional caller-chosen run id (lets the gateway poll `/api/acp/live/{id}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,6 +135,141 @@ pub struct RunRecord {
     pub created_at: String,
 }
 
+/// One live progress event forwarded to the web runtime view.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveEvent {
+    pub at: String,
+    pub kind: String,
+    pub text: String,
+}
+
+/// Live view of one tool call currently tracked by the bridge.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveToolStep {
+    pub tool: String,
+    pub summary: String,
+    /// `pending` | `in_progress` | `completed` | `failed`
+    pub status: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+/// In-flight (or just-finished) ACP execution snapshot. Updated on every
+/// `session/update` so the web UI can show what the agent is doing in real time.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveRun {
+    pub run_id: String,
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<String>,
+    pub role: String,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// `starting` | `running` | `done` | `error`
+    pub status: String,
+    pub started_at: String,
+    pub updated_at: String,
+    pub elapsed_ms: u64,
+    #[serde(skip)]
+    pub started: Option<Instant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    pub output_chars: usize,
+    pub thought_chars: usize,
+    pub last_text: String,
+    pub tool_steps: Vec<LiveToolStep>,
+    pub tool_count: usize,
+    pub active_tools: usize,
+    pub permission_grants: u32,
+    pub permission_denials: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    /// Current human-readable activity, e.g. `调用工具 bash：运行测试`.
+    pub activity: String,
+    pub events: Vec<LiveEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl LiveRun {
+    pub fn new(run_id: &str, adapter: &AgentAdapter, req: &AcpRunRequest) -> Self {
+        let model = req
+            .model
+            .clone()
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        Self {
+            run_id: run_id.to_string(),
+            agent: adapter.id.clone(),
+            agent_name: Some(adapter.name.clone()),
+            agent_version: None,
+            role: req.role.clone(),
+            cwd: req.cwd.clone(),
+            model,
+            status: "starting".into(),
+            started_at: now_iso(),
+            updated_at: now_iso(),
+            elapsed_ms: 0,
+            started: Some(Instant::now()),
+            acp_session_id: None,
+            stop_reason: None,
+            output_chars: 0,
+            thought_chars: 0,
+            last_text: String::new(),
+            tool_steps: Vec::new(),
+            tool_count: 0,
+            active_tools: 0,
+            permission_grants: 0,
+            permission_denials: 0,
+            context_tokens: None,
+            context_window: None,
+            activity: "启动 ACP 会话".into(),
+            events: Vec::new(),
+            error: None,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(self.status.as_str(), "starting" | "running")
+    }
+
+    pub fn touch(&mut self) {
+        if let Some(started) = self.started {
+            self.elapsed_ms = started.elapsed().as_millis() as u64;
+        }
+        if self.is_active() {
+            self.updated_at = now_iso();
+        }
+    }
+
+    pub fn push_event(&mut self, kind: &str, text: impl Into<String>) {
+        self.events.push(LiveEvent {
+            at: now_iso(),
+            kind: kind.to_string(),
+            text: truncate(&text.into(), 280),
+        });
+        while self.events.len() > 60 {
+            self.events.remove(0);
+        }
+    }
+}
+
+fn tail_chars(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    text.chars().skip(total - max_chars).collect()
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind: String,
@@ -160,8 +298,13 @@ impl Config {
                     .unwrap_or_else(|_| "projects/acp-bridge/artifacts/data".into()),
             ),
             default_agent,
-            default_timeout_ms: parse("BRIDGE_DEFAULT_TIMEOUT_MS", 600_000).clamp(1_000, 900_000),
-            max_timeout_ms: parse("BRIDGE_MAX_TIMEOUT_MS", 900_000).clamp(1_000, 900_000),
+            // Absolute wall-clock limit is only a safety net; healthy long
+            // runs are governed by the gateway's progress/idle monitor. Keep
+            // the cap high (24h) instead of the old hard 900s clamp.
+            default_timeout_ms: parse("BRIDGE_DEFAULT_TIMEOUT_MS", 3_600_000)
+                .clamp(1_000, 86_400_000),
+            max_timeout_ms: parse("BRIDGE_MAX_TIMEOUT_MS", 86_400_000)
+                .clamp(1_000, 86_400_000),
             agents,
         }
     }
@@ -405,19 +548,97 @@ struct Collector {
     context_tokens: Option<u64>,
     context_window: Option<u64>,
     error: Option<String>,
+    /// Optional shared live snapshot exposed by `/api/acp/live`.
+    live: Option<Arc<Mutex<LiveRun>>>,
+    activity: String,
 }
 
 impl Collector {
+    /// Push the current collector state into the shared live snapshot.
+    fn sync_live(&self) {
+        let Some(live) = &self.live else { return };
+        let mut guard = live.lock().unwrap_or_else(|e| e.into_inner());
+        guard.agent_name = self
+            .agent_name
+            .clone()
+            .or_else(|| guard.agent_name.clone());
+        guard.agent_version = self
+            .agent_version
+            .clone()
+            .or_else(|| guard.agent_version.clone());
+        guard.acp_session_id = self.session_id.clone();
+        guard.stop_reason = self.stop_reason.clone();
+        guard.output_chars = self.output.chars().count();
+        guard.thought_chars = self.thought_chars;
+        guard.last_text = tail_chars(&self.output, 480);
+        guard.tool_steps = self.live_tool_steps();
+        guard.tool_count = guard.tool_steps.len();
+        guard.active_tools = guard
+            .tool_steps
+            .iter()
+            .filter(|step| matches!(step.status.as_str(), "in_progress" | "pending"))
+            .count();
+        guard.permission_grants = self.permission_grants;
+        guard.permission_denials = self.permission_denials;
+        guard.context_tokens = self.context_tokens;
+        guard.context_window = self.context_window;
+        guard.error = self.error.clone();
+        if !self.activity.is_empty() {
+            guard.activity = self.activity.clone();
+        }
+        if guard.is_active() {
+            guard.status = "running".into();
+        }
+        guard.touch();
+    }
+
+    fn live_push_event(&mut self, kind: &str, text: impl Into<String>) {
+        if let Some(live) = &self.live {
+            let mut guard = live.lock().unwrap_or_else(|e| e.into_inner());
+            guard.push_event(kind, text);
+        }
+    }
+
+    fn live_tool_steps(&self) -> Vec<LiveToolStep> {
+        self.entries
+            .iter()
+            .map(|entry| {
+                let status = match entry.status {
+                    ToolCallStatus::Pending => "pending",
+                    ToolCallStatus::InProgress => "in_progress",
+                    ToolCallStatus::Completed => "completed",
+                    ToolCallStatus::Failed => "failed",
+                    _ => "pending",
+                };
+                LiveToolStep {
+                    tool: if entry.name.trim().is_empty() {
+                        "tool".into()
+                    } else {
+                        entry.name.clone()
+                    },
+                    summary: truncate(&entry.title, 8000),
+                    status: status.into(),
+                    ok: matches!(entry.status, ToolCallStatus::Completed),
+                    duration_ms: entry.duration_ms,
+                }
+            })
+            .collect()
+    }
+
     fn on_notification(&mut self, notification: SessionNotification) {
         match notification.update {
             SessionUpdate::AgentMessageChunk(chunk) => {
                 if let ContentBlock::Text(text) = chunk.content {
                     self.output.push_str(&text.text);
+                    self.activity = "生成回复中".into();
+                    self.sync_live();
                 }
             }
             SessionUpdate::AgentThoughtChunk(chunk) => {
                 if let ContentBlock::Text(text) = chunk.content {
                     self.thought_chars += text.text.chars().count();
+                    self.activity = "思考中".into();
+                    self.sync_live();
                 }
             }
             SessionUpdate::ToolCall(tc) => {
@@ -427,6 +648,8 @@ impl Collector {
                     .clone()
                     .filter(|n| !n.trim().is_empty())
                     .unwrap_or_else(|| tool_kind_label(&tc.kind));
+                let label = format!("调用工具 {}：{}", name, truncate(&tc.title, 120));
+                self.activity = label.clone();
                 let entry = ToolEntry {
                     name,
                     title: tc.title,
@@ -440,10 +663,13 @@ impl Collector {
                     self.index.insert(id, self.entries.len());
                     self.entries.push(entry);
                 }
+                self.live_push_event("tool_call", &label);
+                self.sync_live();
             }
             SessionUpdate::ToolCallUpdate(update) => {
                 let id = update.tool_call_id.0.to_string();
                 let idx = self.index.get(&id).copied();
+                let mut finished: Option<(String, bool)> = None;
                 match idx {
                     Some(idx) => {
                         let entry = &mut self.entries[idx];
@@ -467,6 +693,10 @@ impl Collector {
                             {
                                 entry.duration_ms =
                                     Some(entry.started.elapsed().as_millis() as u64);
+                                finished = Some((
+                                    entry.name.clone(),
+                                    matches!(entry.status, ToolCallStatus::Completed),
+                                ));
                             }
                         }
                     }
@@ -494,10 +724,21 @@ impl Collector {
                         self.entries.push(entry);
                     }
                 }
+                if let Some((name, ok)) = finished {
+                    let text = if ok {
+                        format!("工具 {} 执行完成", name)
+                    } else {
+                        format!("工具 {} 执行失败", name)
+                    };
+                    self.activity = text.clone();
+                    self.live_push_event("tool_result", text);
+                }
+                self.sync_live();
             }
             SessionUpdate::UsageUpdate(usage) => {
                 self.context_tokens = Some(usage.used);
                 self.context_window = Some(usage.size);
+                self.sync_live();
             }
             _ => {}
         }
@@ -521,7 +762,7 @@ impl Collector {
                     } else {
                         entry.name.clone()
                     },
-                    summary: truncate(&format!("{}{suffix}", entry.title), 180),
+                    summary: truncate(&format!("{}{suffix}", entry.title), 8000),
                     ok,
                     duration_ms: entry.duration_ms.unwrap_or(total_ms),
                 }
@@ -575,6 +816,21 @@ pub async fn run_acp(
     run_id: &str,
     timeout_ms: u64,
 ) -> Result<AcpRunResponse, String> {
+    run_acp_with_live(adapter, req, run_id, timeout_ms, None, None).await
+}
+
+/// Same as [`run_acp`], additionally mirroring progress into a shared
+/// [`LiveRun`] snapshot on every ACP `session/update` event. `cancel` can be
+/// notified by `POST /api/acp/runs/{id}/cancel` (e.g. gateway idle-timeout
+/// monitor) to terminate the ACP connection/process early.
+pub async fn run_acp_with_live(
+    adapter: &AgentAdapter,
+    req: &AcpRunRequest,
+    run_id: &str,
+    timeout_ms: u64,
+    live: Option<Arc<Mutex<LiveRun>>>,
+    cancel: Option<Arc<tokio::sync::Notify>>,
+) -> Result<AcpRunResponse, String> {
     let cwd = PathBuf::from(req.cwd.trim());
     if !cwd.is_dir() {
         return Err(format!(
@@ -593,7 +849,10 @@ pub async fn run_acp(
     }
 
     let auto_approve = req.auto_approve_permissions.unwrap_or(true);
-    let collector = Arc::new(Mutex::new(Collector::default()));
+    let collector = Arc::new(Mutex::new(Collector {
+        live: live.clone(),
+        ..Default::default()
+    }));
     let collector_notif = collector.clone();
     let collector_perm = collector.clone();
     let collector_closure = collector.clone();
@@ -638,20 +897,29 @@ pub async fn run_acp(
                             .map(|option| option.option_id.clone())
                     });
                     if let Some(id) = option_id {
-                        collector_perm
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .permission_grants += 1;
+                        {
+                            let mut guard = collector_perm
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            guard.permission_grants += 1;
+                            guard.activity = "已自动批准 agent 权限请求".into();
+                            guard.live_push_event("permission", "已批准 agent 权限请求");
+                            guard.sync_live();
+                        }
                         let _ = responder.respond(RequestPermissionResponse::new(
                             RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(id)),
                         ));
                         return Ok(());
                     }
                 }
-                collector_perm
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .permission_denials += 1;
+                {
+                    let mut guard = collector_perm
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard.permission_denials += 1;
+                    guard.live_push_event("permission", "已拒绝 agent 权限请求");
+                    guard.sync_live();
+                }
                 let _ = responder.respond(RequestPermissionResponse::new(
                     RequestPermissionOutcome::Cancelled,
                 ));
@@ -670,6 +938,7 @@ pub async fn run_acp(
                     let mut guard = c.lock().unwrap_or_else(|e| e.into_inner());
                     guard.agent_name = Some(info.name);
                     guard.agent_version = Some(info.version);
+                    guard.sync_live();
                 }
 
                 let new_session = connection
@@ -677,10 +946,24 @@ pub async fn run_acp(
                     .block_task()
                     .await?;
                 let session_id = new_session.session_id;
-                c.lock().unwrap_or_else(|e| e.into_inner()).session_id =
-                    Some(session_id.0.to_string());
+                {
+                    let mut guard = c.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.session_id = Some(session_id.0.to_string());
+                    guard.activity = "ACP 会话已创建".into();
+                    guard.live_push_event(
+                        "session",
+                        format!("ACP 会话已创建：{}", session_id.0),
+                    );
+                    guard.sync_live();
+                }
 
                 if let Some(model) = model.as_deref() {
+                    {
+                        let mut guard = c.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.activity = format!("设置模型：{model}");
+                        guard.live_push_event("model", format!("设置模型：{model}"));
+                        guard.sync_live();
+                    }
                     connection
                         .send_request(SetSessionConfigOptionRequest::new(
                             session_id.clone(),
@@ -691,6 +974,12 @@ pub async fn run_acp(
                         .await?;
                 }
 
+                {
+                    let mut guard = c.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.activity = "已发送任务提示词，等待 agent 执行".into();
+                    guard.live_push_event("prompt", "已发送任务提示词，等待 agent 执行");
+                    guard.sync_live();
+                }
                 let prompt_response = connection
                     .send_request(PromptRequest::new(
                         session_id,
@@ -698,8 +987,12 @@ pub async fn run_acp(
                     ))
                     .block_task()
                     .await?;
-                c.lock().unwrap_or_else(|e| e.into_inner()).stop_reason =
-                    Some(stop_reason_label(prompt_response.stop_reason).to_string());
+                {
+                    let mut guard = c.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.stop_reason =
+                        Some(stop_reason_label(prompt_response.stop_reason).to_string());
+                    guard.sync_live();
+                }
                 Ok(())
             }
             .await;
@@ -708,26 +1001,48 @@ pub async fn run_acp(
                 if guard.error.is_none() {
                     guard.error = Some(format!("ACP error: {err}"));
                 }
+                guard.activity = "ACP 会话出错".into();
+                guard.live_push_event("error", format!("ACP error: {err}"));
+                guard.sync_live();
             }
             result
         });
 
-    let outcome = tokio::time::timeout(Duration::from_millis(timeout_ms), connection).await;
+    let cancel_fut = async {
+        match &cancel {
+            Some(notify) => notify.notified().await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    let outcome = tokio::select! {
+        res = tokio::time::timeout(Duration::from_millis(timeout_ms), connection) => Some(res),
+        _ = cancel_fut => None,
+    };
     let duration_ms = started.elapsed().as_millis() as u64;
     match outcome {
-        Err(_) => {
+        None => {
+            let mut guard = collector.lock().unwrap_or_else(|e| e.into_inner());
+            guard.error.get_or_insert_with(|| {
+                "ACP run cancelled (cancel request / idle timeout; agent process terminated)"
+                    .to_string()
+            });
+            guard.activity = "已取消（空闲超时 / 取消请求）".into();
+            guard.live_push_event("cancel", "ACP 运行被取消（空闲超时 / 取消请求）");
+            guard.sync_live();
+        }
+        Some(Err(_)) => {
             let mut guard = collector.lock().unwrap_or_else(|e| e.into_inner());
             guard.error.get_or_insert_with(|| {
                 format!("ACP run timed out after {timeout_ms} ms (agent process terminated)")
             });
         }
-        Ok(Err(err)) => {
+        Some(Ok(Err(err))) => {
             let mut guard = collector.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .error
                 .get_or_insert_with(|| format!("ACP connection failed: {err}"));
         }
-        Ok(Ok(())) => {}
+        Some(Ok(Ok(()))) => {}
     }
 
     let guard = collector.lock().unwrap_or_else(|e| e.into_inner());
@@ -764,6 +1079,10 @@ pub struct AppState {
     pub agents: Arc<HashMap<String, AgentAdapter>>,
     pub default_agent: String,
     pub recent_runs: Arc<Mutex<VecDeque<RunRecord>>>,
+    /// Live snapshots (active + recently finished) exposed by `/api/acp/live`.
+    pub live_runs: Arc<Mutex<VecDeque<Arc<Mutex<LiveRun>>>>>,
+    /// Cancellation signals for active runs (`POST /api/acp/runs/{id}/cancel`).
+    pub active_cancels: Arc<Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
     pub data_dir: PathBuf,
     pub default_timeout_ms: u64,
     pub max_timeout_ms: u64,
@@ -780,6 +1099,8 @@ impl AppState {
             agents: Arc::new(agents),
             default_agent: config.default_agent,
             recent_runs: Arc::new(Mutex::new(VecDeque::new())),
+            live_runs: Arc::new(Mutex::new(VecDeque::new())),
+            active_cancels: Arc::new(Mutex::new(HashMap::new())),
             data_dir: config.data_dir,
             default_timeout_ms: config.default_timeout_ms,
             max_timeout_ms: config.max_timeout_ms,
@@ -832,6 +1153,9 @@ pub fn app(state: AppState) -> Router {
         .route("/api/agents", get(list_agents))
         .route("/api/acp/runs", get(list_runs).post(create_run))
         .route("/api/acp/runs/{id}", get(get_run))
+        .route("/api/acp/live", get(list_live))
+        .route("/api/acp/live/{id}", get(get_live))
+        .route("/api/acp/runs/{id}/cancel", axum::routing::post(cancel_run))
         .layer(cors)
         .with_state(state)
 }
@@ -893,9 +1217,47 @@ async fn create_run(
         .timeout_ms
         .unwrap_or(state.default_timeout_ms)
         .clamp(1_000, state.max_timeout_ms);
-    let run_id = new_id("acp_run");
-    match run_acp(&adapter, &req, &run_id, timeout_ms).await {
+    let run_id = req
+        .run_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| new_id("acp_run"));
+    let live = Arc::new(Mutex::new(LiveRun::new(&run_id, &adapter, &req)));
+    let cancel = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut runs = state
+            .live_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        runs.push_front(live.clone());
+        while runs.len() > 40 {
+            runs.pop_back();
+        }
+    }
+    state
+        .active_cancels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(run_id.clone(), cancel.clone());
+    let outcome = run_acp_with_live(
+        &adapter,
+        &req,
+        &run_id,
+        timeout_ms,
+        Some(live.clone()),
+        Some(cancel),
+    )
+    .await;
+    state
+        .active_cancels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&run_id);
+    match outcome {
         Ok(resp) => {
+            finish_live_done(&live, &resp);
             state
                 .record_run(RunRecord {
                     run_id: run_id.clone(),
@@ -918,6 +1280,7 @@ async fn create_run(
             Ok(Json(resp))
         }
         Err(err) => {
+            finish_live_error(&live, &err);
             state
                 .record_run(RunRecord {
                     run_id: run_id.clone(),
@@ -939,6 +1302,109 @@ async fn create_run(
                 .await;
             Err(api_error(StatusCode::BAD_GATEWAY, err))
         }
+    }
+}
+
+fn finish_live_done(live: &Arc<Mutex<LiveRun>>, resp: &AcpRunResponse) {
+    let mut guard = live.lock().unwrap_or_else(|e| e.into_inner());
+    guard.status = "done".into();
+    guard.agent_name = resp.agent_name.clone().or_else(|| guard.agent_name.clone());
+    guard.agent_version = resp.agent_version.clone().or_else(|| guard.agent_version.clone());
+    guard.acp_session_id = resp.acp_session_id.clone();
+    guard.stop_reason = resp.stop_reason.clone();
+    guard.elapsed_ms = resp.duration_ms;
+    guard.output_chars = resp.output.chars().count();
+    guard.thought_chars = resp.thought_chars;
+    guard.last_text = tail_chars(&resp.output, 480);
+    guard.tool_steps = resp
+        .tool_calls
+        .iter()
+        .map(|step| LiveToolStep {
+            tool: step.tool.clone(),
+            summary: step.summary.clone(),
+            status: if step.ok { "completed" } else { "failed" }.into(),
+            ok: step.ok,
+            duration_ms: Some(step.duration_ms),
+        })
+        .collect();
+    guard.tool_count = guard.tool_steps.len();
+    guard.active_tools = 0;
+    guard.permission_grants = resp.permission_grants;
+    guard.permission_denials = resp.permission_denials;
+    guard.context_tokens = resp.context_tokens;
+    guard.context_window = resp.context_window;
+    guard.activity = "执行完成".into();
+    guard.error = None;
+    guard.updated_at = now_iso();
+    let tool_count = guard.tool_count;
+    guard.push_event(
+        "done",
+        format!(
+            "ACP 运行完成（{tool_count} 次工具调用，{} ms）",
+            resp.duration_ms
+        ),
+    );
+}
+
+fn finish_live_error(live: &Arc<Mutex<LiveRun>>, err: &str) {
+    let mut guard = live.lock().unwrap_or_else(|e| e.into_inner());
+    guard.status = "error".into();
+    guard.error = Some(err.to_string());
+    guard.activity = "执行失败".into();
+    guard.touch();
+    guard.updated_at = now_iso();
+    guard.push_event("error", err.to_string());
+}
+
+fn snapshot_live(runs: &Arc<Mutex<VecDeque<Arc<Mutex<LiveRun>>>>>) -> Vec<LiveRun> {
+    let guard = runs.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .iter()
+        .map(|live| {
+            let mut run = live.lock().unwrap_or_else(|e| e.into_inner());
+            run.touch();
+            run.clone()
+        })
+        .collect()
+}
+
+/// Cancel an active run (gateway idle/progress monitor or explicit cancel).
+async fn cancel_run(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Json<Value> {
+    let notify = state
+        .active_cancels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .cloned();
+    match notify {
+        Some(notify) => {
+            notify.notify_one();
+            Json(json!({ "run_id": id, "cancelled": true }))
+        }
+        None => Json(json!({ "run_id": id, "cancelled": false, "detail": "run is not active" })),
+    }
+}
+
+async fn list_live(State(state): State<AppState>) -> Json<Value> {
+    let entries = snapshot_live(&state.live_runs);
+    let active = entries.iter().filter(|run| run.is_active()).count();
+    Json(json!({ "runs": entries, "active": active }))
+}
+
+async fn get_live(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<LiveRun>, (StatusCode, Json<Value>)> {
+    let entries = snapshot_live(&state.live_runs);
+    match entries.into_iter().find(|run| run.run_id == id) {
+        Some(run) => Ok(Json(run)),
+        None => Err(api_error(
+            StatusCode::NOT_FOUND,
+            format!("live run {id} not found"),
+        )),
     }
 }
 
@@ -1042,6 +1508,7 @@ mod tests {
             model: Some("mock/model-x".into()),
             timeout_ms: None,
             auto_approve_permissions: Some(true),
+            run_id: None,
         };
         let resp = run_acp(&adapter, &req, "acp_run_test", 10_000)
             .await
@@ -1083,6 +1550,7 @@ mod tests {
             model: None,
             timeout_ms: None,
             auto_approve_permissions: Some(false),
+            run_id: None,
         };
         let resp = run_acp(&adapter, &req, "acp_run_deny", 10_000)
             .await
@@ -1108,6 +1576,7 @@ mod tests {
             model: None,
             timeout_ms: None,
             auto_approve_permissions: Some(true),
+            run_id: None,
         };
         let started = Instant::now();
         let err = run_acp(&adapter, &req, "acp_run_hang", 900)
@@ -1152,6 +1621,26 @@ mod tests {
         assert!(json["run_id"].as_str().unwrap().starts_with("acp_run_"));
         assert!(json["output"].as_str().unwrap().contains("mock says:"));
 
+        let live = app
+            .clone()
+            .oneshot(Request::get("/api/acp/live").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(live.status(), StatusCode::OK);
+        let live_json: Value =
+            serde_json::from_slice(&live.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(live_json["runs"].as_array().unwrap().len(), 1);
+        assert_eq!(live_json["runs"][0]["status"], "done");
+        assert_eq!(live_json["runs"][0]["tool_count"], 1);
+        assert_eq!(live_json["runs"][0]["tool_steps"][0]["tool"], "bash");
+        assert!(
+            live_json["runs"][0]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|evt| evt["kind"] == "done")
+        );
+
         let runs = app
             .oneshot(Request::get("/api/acp/runs").body(Body::empty()).unwrap())
             .await
@@ -1161,6 +1650,79 @@ mod tests {
         assert_eq!(runs_json["runs"].as_array().unwrap().len(), 1);
         assert_eq!(runs_json["runs"][0]["role"], "worker");
         assert!(data_dir.join("runs.jsonl").exists());
+    }
+
+    #[tokio::test]
+    async fn http_cancel_stops_active_run_quickly() {
+        let data_dir = std::env::temp_dir().join(format!("acp-bridge-cancel-{}", new_id("t")));
+        let state = AppState::with_agents(vec![mock_adapter()], "mock", data_dir);
+        let app = app(state);
+        let cwd = temp_dir("cancel-cwd");
+        let body = json!({
+            "agent": "mock",
+            "role": "worker",
+            "cwd": cwd.to_string_lossy(),
+            "prompt": "HANG",
+            "timeout_ms": 60000,
+            "run_id": "acp_run_cancel_test",
+            "auto_approve_permissions": true
+        });
+        let run_app = app.clone();
+        let run_task = tokio::spawn(async move {
+            let resp = run_app
+                .oneshot(
+                    Request::post("/api/acp/runs")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            (
+                resp.status(),
+                resp.into_body().collect().await.unwrap().to_bytes(),
+            )
+        });
+        // Wait until the handler registered the active run.
+        let mut active = false;
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let live = app
+                .clone()
+                .oneshot(Request::get("/api/acp/live").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let json: Value = serde_json::from_slice(
+                &live.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .unwrap();
+            if json["active"].as_u64().unwrap_or(0) >= 1 {
+                active = true;
+                break;
+            }
+        }
+        assert!(active, "run should be active before cancel");
+        let cancel = app
+            .oneshot(
+                Request::post("/api/acp/runs/acp_run_cancel_test/cancel")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel.status(), StatusCode::OK);
+        let cancel_json: Value =
+            serde_json::from_slice(&cancel.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(cancel_json["cancelled"], true);
+
+        let (status, bytes) = tokio::time::timeout(std::time::Duration::from_secs(5), run_task)
+            .await
+            .expect("cancelled run must finish promptly")
+            .unwrap();
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("cancelled"), "body={text}");
     }
 
     #[test]

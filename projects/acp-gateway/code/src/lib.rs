@@ -68,6 +68,12 @@ pub struct Config {
     pub worker_model: Option<String>,
     pub planner_timeout_ms: u64,
     pub worker_timeout_ms: u64,
+    /// Kill a worker only after this many ms without any ACP progress event.
+    pub worker_idle_timeout_ms: u64,
+    /// Soft wall-clock budget: warn at 80% so the prompt/prompt-tail can wrap up.
+    pub worker_soft_budget_ms: u64,
+    /// Absolute safety cap (0 = unlimited); normal tasks never reach it.
+    pub worker_hard_cap_ms: u64,
     pub planner_max_attempts: u32,
     pub max_worker_runs: usize,
     pub deploy_health_timeout_ms: u64,
@@ -103,7 +109,16 @@ impl Config {
             planner_model: nonempty("ACP_PLANNER_MODEL"),
             worker_model: nonempty("ACP_WORKER_MODEL"),
             planner_timeout_ms: parse("GATEWAY_PLANNER_TIMEOUT_MS", 120_000).clamp(5_000, 600_000),
-            worker_timeout_ms: parse("GATEWAY_WORKER_TIMEOUT_MS", 600_000).clamp(5_000, 900_000),
+            // Soft wall-clock default 30min; idle monitor + hard cap govern
+            // long-running healthy workers instead of a hard 10/15-minute kill.
+            worker_timeout_ms: parse("GATEWAY_WORKER_TIMEOUT_MS", 1_800_000)
+                .clamp(5_000, 86_400_000),
+            worker_idle_timeout_ms: parse("GATEWAY_WORKER_IDLE_TIMEOUT_MS", 180_000)
+                .clamp(1_000, 3_600_000),
+            worker_soft_budget_ms: parse("GATEWAY_WORKER_BUDGET_MS", 1_800_000)
+                .clamp(1_000, 86_400_000),
+            worker_hard_cap_ms: parse("GATEWAY_WORKER_HARD_CAP_MS", 14_400_000)
+                .min(86_400_000),
             planner_max_attempts: parse("GATEWAY_PLANNER_MAX_ATTEMPTS", 2).clamp(1, 3) as u32,
             max_worker_runs: parse("GATEWAY_MAX_WORKER_RUNS", 4).clamp(1, 16) as usize,
             deploy_health_timeout_ms: parse("GATEWAY_DEPLOY_HEALTH_TIMEOUT_MS", 20_000)
@@ -122,6 +137,9 @@ impl Config {
             worker_model: None,
             planner_timeout_ms: 15_000,
             worker_timeout_ms: 30_000,
+            worker_idle_timeout_ms: 180_000,
+            worker_soft_budget_ms: 1_800_000,
+            worker_hard_cap_ms: 14_400_000,
             planner_max_attempts: 2,
             max_worker_runs: 2,
             deploy_health_timeout_ms: 5_000,
@@ -146,6 +164,247 @@ pub struct GatewayRunRecord {
     pub output_chars: usize,
     pub error: Option<String>,
     pub created_at: String,
+    /// Worker node identity (present for worker records; lets runtime/replay
+    /// map historical gateway runs back to a DAG node).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+}
+
+/// One gateway-side progress event for the live runtime view.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveGatewayEvent {
+    pub at: String,
+    pub text: String,
+}
+
+/// Live (in-flight + recently finished) planner/worker run enriched with the
+/// ACP agent snapshot polled from acp-bridge. This is what turns "静默等待" into
+/// a visible execution: which agent runs which node, what tool it is calling,
+/// how many tokens/chars streamed, elapsed time and last output tail.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveGatewayRun {
+    pub id: String,
+    /// `planner` | `worker`
+    pub kind: String,
+    /// `running` | `done` | `error`
+    pub status: String,
+    /// `queued` | `running` | `collecting` | `deploying` | `done`
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_work_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_id: Option<String>,
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_session_id: Option<String>,
+    pub started_at: String,
+    pub updated_at: String,
+    pub elapsed_ms: u64,
+    #[serde(skip)]
+    pub started: Option<Instant>,
+    pub output_chars: usize,
+    pub tool_calls: usize,
+    pub last_text: String,
+    pub activity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Snapshot of the matching acp-bridge `/api/acp/live/{id}` record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp: Option<Value>,
+    pub events: Vec<LiveGatewayEvent>,
+}
+
+impl LiveGatewayRun {
+    pub fn new_planner(
+        id: &str,
+        agent: &str,
+        model: Option<String>,
+        conversation_id: &str,
+        trigger_id: &str,
+    ) -> Self {
+        Self {
+            id: id.to_string(),
+            kind: "planner".into(),
+            status: "running".into(),
+            phase: "queued".into(),
+            root_work_item_id: None,
+            node_key: None,
+            node_title: None,
+            node_kind: None,
+            attempt: None,
+            conversation_id: Some(conversation_id.to_string()),
+            trigger_id: Some(trigger_id.to_string()),
+            agent: agent.to_string(),
+            model,
+            bridge_run_id: None,
+            acp_session_id: None,
+            started_at: now_iso(),
+            updated_at: now_iso(),
+            elapsed_ms: 0,
+            started: Some(Instant::now()),
+            output_chars: 0,
+            tool_calls: 0,
+            last_text: String::new(),
+            activity: "规划任务：等待 planner agent".into(),
+            summary: None,
+            error: None,
+            acp: None,
+            events: vec![LiveGatewayEvent {
+                at: now_iso(),
+                text: format!("创建 planner 运行：agent={agent}"),
+            }],
+        }
+    }
+
+    pub fn new_worker(id: &str, agent: &str, model: Option<String>, req: &ExecuteRequest) -> Self {
+        Self {
+            id: id.to_string(),
+            kind: "worker".into(),
+            status: "running".into(),
+            phase: "queued".into(),
+            root_work_item_id: Some(req.root_work_item_id.clone()),
+            node_key: Some(req.key.clone()),
+            node_title: Some(req.title.clone()),
+            node_kind: Some(req.kind.clone()),
+            attempt: Some(req.attempt),
+            conversation_id: None,
+            trigger_id: None,
+            agent: agent.to_string(),
+            model,
+            bridge_run_id: None,
+            acp_session_id: None,
+            started_at: now_iso(),
+            updated_at: now_iso(),
+            elapsed_ms: 0,
+            started: Some(Instant::now()),
+            output_chars: 0,
+            tool_calls: 0,
+            last_text: String::new(),
+            activity: "排队等待 worker 执行槽".into(),
+            summary: None,
+            error: None,
+            acp: None,
+            events: vec![LiveGatewayEvent {
+                at: now_iso(),
+                text: format!(
+                    "创建 worker 运行：node={}（{}） agent={agent}",
+                    req.key, req.title
+                ),
+            }],
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.status == "running"
+    }
+
+    pub fn touch(&mut self) {
+        if let Some(started) = self.started {
+            self.elapsed_ms = started.elapsed().as_millis() as u64;
+        }
+        if self.is_active() {
+            self.updated_at = now_iso();
+        }
+    }
+
+    pub fn push_event(&mut self, text: impl Into<String>) {
+        self.events.push(LiveGatewayEvent {
+            at: now_iso(),
+            text: util::truncate(&text.into(), 240),
+        });
+        while self.events.len() > 40 {
+            self.events.remove(0);
+        }
+    }
+}
+
+fn tail_chars(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    text.chars().skip(total - max_chars).collect()
+}
+
+/// Rehydrate `/api/live` with recent persisted run records after a gateway
+/// restart so the runtime view keeps showing recent planner/worker activity
+/// (streaming details are lost, but agent/model/session/duration/tool counts stay).
+fn live_run_from_record(record: GatewayRunRecord) -> LiveGatewayRun {
+    let is_worker = record.kind == "worker";
+    let status = if record.status == "done" { "done" } else { "error" };
+    let activity = if status == "done" {
+        "执行完成（历史记录）"
+    } else {
+        "执行失败（历史记录）"
+    };
+    LiveGatewayRun {
+        id: record.id.clone(),
+        kind: record.kind.clone(),
+        status: status.into(),
+        phase: "done".into(),
+        root_work_item_id: if is_worker {
+            Some(record.request_ref.clone())
+        } else {
+            None
+        },
+        node_key: record.node_key.clone(),
+        node_title: record.node_title.clone(),
+        node_kind: None,
+        attempt: record
+            .attempt
+            .or(Some(record.attempts.max(1))),
+        conversation_id: None,
+        trigger_id: if is_worker {
+            None
+        } else {
+            Some(record.request_ref.clone())
+        },
+        agent: record.agent.clone(),
+        model: record.model.clone(),
+        bridge_run_id: None,
+        acp_session_id: record.acp_session_id.clone(),
+        started_at: record.created_at.clone(),
+        updated_at: record.created_at.clone(),
+        elapsed_ms: record.duration_ms,
+        started: None,
+        output_chars: record.output_chars,
+        tool_calls: record.tool_calls,
+        last_text: String::new(),
+        activity: activity.into(),
+        summary: record.error.clone().or_else(|| {
+            Some(format!(
+                "历史记录 · {} · {}ms",
+                record.acp_session_id.as_deref().unwrap_or("-"),
+                record.duration_ms
+            ))
+        }),
+        error: record.error,
+        acp: None,
+        events: vec![LiveGatewayEvent {
+            at: record.created_at,
+            text: "从 gateway-runs.jsonl 恢复的历史运行记录".into(),
+        }],
+    }
 }
 
 #[derive(Clone)]
@@ -156,6 +415,8 @@ pub struct AppState {
     pub worker_gate: Arc<Semaphore>,
     /// Latest local deployment per root work item (deployed from `deploy.json`).
     pub deployments: Arc<Mutex<HashMap<String, deploy::DeploymentRecord>>>,
+    /// Live planner/worker runs for the real-time runtime view.
+    pub live_runs: Arc<Mutex<VecDeque<LiveGatewayRun>>>,
     pub deploy_lock: Arc<AsyncMutex<()>>,
     write_lock: Arc<AsyncMutex<()>>,
 }
@@ -175,15 +436,279 @@ impl AppState {
                 deployments.insert(record.root_id.clone(), record);
             }
         }
+        let records: Vec<GatewayRunRecord> =
+            std::fs::read_to_string(config.data_dir.join("gateway-runs.jsonl"))
+                .ok()
+                .map(|text| {
+                    text.lines()
+                        .filter_map(|line| serde_json::from_str::<GatewayRunRecord>(line).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+        // Restore recent run audit (newest first, max 100) so /api/runs and the
+        // web runtime replay still have history after a gateway restart.
+        let mut restored_runs = VecDeque::new();
+        for record in records.iter().rev().take(100) {
+            restored_runs.push_back(record.clone());
+        }
+        let mut live_runs = VecDeque::new();
+        for record in records.into_iter().rev().take(60) {
+            live_runs.push_back(live_run_from_record(record));
+        }
         Self {
             config: Arc::new(config),
             http,
-            recent_runs: Arc::new(Mutex::new(VecDeque::new())),
+            recent_runs: Arc::new(Mutex::new(restored_runs)),
             worker_gate: Arc::new(Semaphore::new(max_worker_runs)),
             deployments: Arc::new(Mutex::new(deployments)),
+            live_runs: Arc::new(Mutex::new(live_runs)),
             deploy_lock: Arc::new(AsyncMutex::new(())),
             write_lock: Arc::new(AsyncMutex::new(())),
         }
+    }
+
+    fn push_live_run(&self, run: LiveGatewayRun) {
+        let mut runs = self.live_runs.lock().unwrap_or_else(|e| e.into_inner());
+        runs.push_front(run);
+        while runs.len() > 60 {
+            runs.pop_back();
+        }
+    }
+
+    fn update_live_run(&self, id: &str, f: impl FnOnce(&mut LiveGatewayRun)) {
+        let mut runs = self.live_runs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(run) = runs.iter_mut().find(|run| run.id == id) {
+            f(run);
+            // Keep the embedded ACP snapshot consistent with the gateway's
+            // terminal status when the poller stopped on the last running tick.
+            if let Some(acp) = run.acp.as_mut().and_then(Value::as_object_mut) {
+                if run.status == "done" {
+                    acp.insert("status".into(), json!("done"));
+                    acp.insert("activity".into(), json!("执行完成"));
+                } else if run.status == "error" {
+                    acp.insert("status".into(), json!("error"));
+                }
+            }
+            run.touch();
+        }
+    }
+
+    fn fail_live_run(&self, id: &str, error: impl Into<String>) {
+        let error = error.into();
+        self.update_live_run(id, move |run| {
+            run.status = "error".into();
+            run.phase = "done".into();
+            run.activity = "执行失败".into();
+            run.error = Some(error);
+            run.push_event("执行失败");
+        });
+    }
+
+    /// Poll acp-bridge `/api/acp/live/{bridge_run_id}` and mirror the live ACP
+    /// snapshot (tool calls / streamed text / activity) into the gateway run.
+    fn spawn_bridge_poller(
+        &self,
+        gateway_run_id: String,
+        bridge_run_id: String,
+        idle_timeout_ms: u64,
+        soft_budget_ms: u64,
+        hard_cap_ms: u64,
+    ) {
+        let http = self.http.clone();
+        let base = self.config.bridge_url.trim_end_matches('/').to_string();
+        let live_runs = self.live_runs.clone();
+        let url = format!("{base}/api/acp/live/{bridge_run_id}");
+        let cancel_url = format!("{base}/api/acp/runs/{bridge_run_id}/cancel");
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let mut last_progress = Instant::now();
+            let mut last_signature = String::new();
+            let mut cancel_sent = false;
+            let mut budget_warned = false;
+            let mut poll_failures: u32 = 0;
+            loop {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let active = {
+                    let runs = live_runs.lock().unwrap_or_else(|e| e.into_inner());
+                    runs.iter()
+                        .find(|run| run.id == gateway_run_id)
+                        .is_some_and(|run| run.status == "running")
+                };
+                if !active {
+                    break;
+                }
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                // Soft budget: warn once at 80% via live event; agent keeps going.
+                if soft_budget_ms > 0
+                    && !budget_warned
+                    && elapsed_ms >= soft_budget_ms.saturating_mul(8) / 10
+                {
+                    budget_warned = true;
+                    let mut runs = live_runs.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(run) = runs.iter_mut().find(|run| run.id == gateway_run_id) {
+                        run.push_event(format!(
+                            "已用预算 {}ms 的 80%，请尽快收尾并落盘已有进展",
+                            soft_budget_ms
+                        ));
+                        run.touch();
+                    }
+                }
+                // Idle / hard-cap cancellation (once per run).
+                let mut should_cancel: Option<String> = None;
+                if !cancel_sent {
+                    if hard_cap_ms > 0 && elapsed_ms >= hard_cap_ms {
+                        should_cancel = Some(format!(
+                            "超过硬上限 {}s，已请求取消 agent",
+                            hard_cap_ms / 1000
+                        ));
+                    } else if idle_timeout_ms > 0
+                        && last_progress.elapsed().as_millis() as u64 >= idle_timeout_ms
+                    {
+                        should_cancel = Some(format!(
+                            "空闲超时（{}s 无进展事件），已请求取消 agent 并保留部分产物",
+                            idle_timeout_ms / 1000
+                        ));
+                    }
+                }
+                if let Some(reason) = should_cancel {
+                    cancel_sent = true;
+                    let cancel_res = http
+                        .post(&cancel_url)
+                        .timeout(Duration::from_secs(2))
+                        .send()
+                        .await;
+                    let ok = cancel_res.as_ref().is_ok_and(|resp| resp.status().is_success());
+                    let mut runs = live_runs.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(run) = runs.iter_mut().find(|run| run.id == gateway_run_id) {
+                        run.activity = reason.clone();
+                        run.error = Some(reason.clone());
+                        run.push_event(if ok {
+                            format!("{reason}（bridge cancel 已受理）")
+                        } else {
+                            format!("{reason}（bridge cancel 请求失败）")
+                        });
+                        run.touch();
+                    }
+                }
+                let Ok(resp) = http
+                    .get(&url)
+                    .timeout(Duration::from_millis(900))
+                    .send()
+                    .await
+                else {
+                    poll_failures += 1;
+                    if poll_failures >= 10 {
+                        let mut runs = live_runs.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(run) = runs.iter_mut().find(|run| run.id == gateway_run_id) {
+                            if run.status == "running" {
+                                run.status = "error".into();
+                                run.phase = "done".into();
+                                run.activity = "执行中断（ACP bridge 连接丢失）".into();
+                                run.error = Some("ACP bridge 不可达或运行记录已丢失".into());
+                                run.push_event("轮询 ACP bridge 连续失败，标记执行中断");
+                            }
+                        }
+                        break;
+                    }
+                    continue;
+                };
+                if !resp.status().is_success() {
+                    poll_failures += 1;
+                    if poll_failures >= 10 {
+                        let bridge_status = resp.status();
+                        let mut runs = live_runs.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(run) = runs.iter_mut().find(|run| run.id == gateway_run_id) {
+                            if run.status == "running" {
+                                run.status = "error".into();
+                                run.phase = "done".into();
+                                run.activity = "执行中断（ACP bridge 运行时丢失）".into();
+                                run.error = Some(format!(
+                                    "ACP bridge live 查询失败（HTTP {bridge_status}），运行记录可能因 bridge 重启丢失"
+                                ));
+                                run.push_event("ACP bridge 运行时丢失，标记执行中断");
+                            }
+                        }
+                        break;
+                    }
+                    continue;
+                }
+                let Ok(value) = resp.json::<Value>().await else {
+                    poll_failures += 1;
+                    if poll_failures >= 10 {
+                        break;
+                    }
+                    continue;
+                };
+                poll_failures = 0;
+                let finished = matches!(
+                    value.get("status").and_then(Value::as_str),
+                    Some("done") | Some("error")
+                );
+                let session_id = value
+                    .get("acp_session_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let output_chars = value
+                    .get("output_chars")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                let tool_count = value
+                    .get("tool_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                let last_text = value
+                    .get("last_text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let activity = value
+                    .get("activity")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let acp_updated = value
+                    .get("updated_at")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let error = value
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                // Progress = any change in streamed output, tool activity,
+                // ACP updated_at timestamp (touched on every session/update),
+                // or activity text. Only a lack of progress counts as "stuck".
+                let signature = format!(
+                    "{output_chars}|{tool_count}|{acp_updated}|{activity}|{last_text}"
+                );
+                if signature != last_signature {
+                    last_signature = signature;
+                    last_progress = Instant::now();
+                }
+                {
+                    let mut runs = live_runs.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(run) = runs.iter_mut().find(|run| run.id == gateway_run_id) {
+                        run.acp = Some(value);
+                        if let Some(session_id) = session_id {
+                            run.acp_session_id = Some(session_id);
+                        }
+                        run.output_chars = output_chars;
+                        run.tool_calls = tool_count;
+                        run.last_text = last_text;
+                        if !activity.is_empty() && !cancel_sent {
+                            run.activity = activity;
+                        }
+                        if error.is_some() && !cancel_sent {
+                            run.error = error;
+                        }
+                        run.touch();
+                    }
+                }
+                if finished {
+                    break;
+                }
+            }
+        });
     }
 
     async fn persist_deployments(&self) {
@@ -252,6 +777,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/worker/execute", post(worker_execute))
         .route("/api/runs", get(list_runs))
         .route("/api/runs/{id}", get(get_run))
+        .route("/api/live", get(list_live))
         .route("/api/deployments", get(list_deployments))
         .route("/api/deployments/{root_id}", get(get_deployment))
         .route("/api/deployments/{root_id}/stop", post(stop_deployment))
@@ -332,6 +858,18 @@ async fn list_runs(State(state): State<AppState>) -> Json<Value> {
         .map(|r| r.iter().cloned().collect())
         .unwrap_or_default();
     Json(json!({ "runs": runs }))
+}
+
+async fn list_live(State(state): State<AppState>) -> Json<Value> {
+    let runs: Vec<LiveGatewayRun> = {
+        let mut guard = state.live_runs.lock().unwrap_or_else(|e| e.into_inner());
+        for run in guard.iter_mut() {
+            run.touch();
+        }
+        guard.iter().cloned().collect()
+    };
+    let active = runs.iter().filter(|run| run.is_active()).count();
+    Json(json!({ "now": now_iso(), "active": active, "runs": runs }))
 }
 
 async fn get_run(
@@ -416,11 +954,20 @@ async fn planner_decide(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    state.push_live_run(LiveGatewayRun::new_planner(
+        &run_id,
+        &agent,
+        model.clone(),
+        &req.conversation_id,
+        &req.trigger_id,
+    ));
     let cwd = planner_workspace_dir(&state.config.workspace_root, &req.conversation_id);
     if let Err(err) = tokio::fs::create_dir_all(&cwd).await {
+        let message = format!("create planner workspace failed: {err}");
+        state.fail_live_run(&run_id, &message);
         return Err(api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("create planner workspace failed: {err}"),
+            message,
         ));
     }
     // ACP agents require an absolute cwd.
@@ -453,6 +1000,24 @@ async fn planner_decide(
 
     for attempt in 1..=max_attempts {
         attempts = attempt;
+        let bridge_run_id = format!("{run_id}_a{attempt}");
+        state.update_live_run(&run_id, |run| {
+            run.phase = "running".into();
+            run.attempt = Some(attempt);
+            run.bridge_run_id = Some(bridge_run_id.clone());
+            run.acp_session_id = None;
+            run.acp = None;
+            run.error = None;
+            run.activity = format!("ACP planner agent 执行中（第 {attempt} 次尝试）");
+            run.push_event(format!("调用 planner agent `{agent}`（第 {attempt}/{max_attempts} 次）"));
+        });
+        state.spawn_bridge_poller(
+            run_id.clone(),
+            bridge_run_id.clone(),
+            state.config.worker_idle_timeout_ms,
+            state.config.worker_soft_budget_ms,
+            state.config.worker_hard_cap_ms,
+        );
         let run_req = AcpRunRequest {
             agent: Some(agent.clone()),
             role: "planner".into(),
@@ -461,6 +1026,7 @@ async fn planner_decide(
             model: model.clone(),
             timeout_ms: Some(state.config.planner_timeout_ms),
             auto_approve_permissions: Some(false),
+            run_id: Some(bridge_run_id),
         };
         match call_bridge(&state, &run_req).await {
             Ok(acp) => {
@@ -468,15 +1034,43 @@ async fn planner_decide(
                 last_session = acp.acp_session_id.clone();
                 last_agent = acp.agent.clone();
                 last_output_chars = acp.output.chars().count();
+                let acp_session = acp.acp_session_id.clone();
+                let acp_tool_count = acp.tool_calls.len();
+                let acp_output_chars = last_output_chars;
+                let acp_last_text = tail_chars(&acp.output, 480);
                 match parse_planner_output(&acp.output) {
                     Ok(mut decision) => {
                         decision.source = format!("acp:{}", acp.agent);
                         decision.agent = Some(acp.agent.clone());
                         decision.acp_session_id = acp.acp_session_id.clone();
                         decision.trace = acp.tool_calls.clone();
+                        let decision_label = decision.decision.clone();
+                        let decision_title = decision.title.clone().unwrap_or_default();
+                        let final_summary = format!(
+                            "decision={decision_label}{}",
+                            if decision_title.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" · {decision_title}")
+                            }
+                        );
+                        let live_elapsed = started.elapsed().as_millis() as u64;
+                        state.update_live_run(&run_id, |run| {
+                            run.status = "done".into();
+                            run.phase = "done".into();
+                            run.acp_session_id = acp_session.clone();
+                            run.output_chars = acp_output_chars;
+                            run.tool_calls = acp_tool_count;
+                            run.last_text = acp_last_text.clone();
+                            run.elapsed_ms = live_elapsed;
+                            run.summary = Some(final_summary.clone());
+                            run.activity = "决策完成".into();
+                            run.error = None;
+                            run.push_event(format!("planner 决策完成：{decision_label}"));
+                        });
                         state
                             .record_run(GatewayRunRecord {
-                                id: run_id,
+                                id: run_id.clone(),
                                 kind: "planner".into(),
                                 agent: acp.agent,
                                 model: model.clone(),
@@ -489,12 +1083,24 @@ async fn planner_decide(
                                 output_chars: last_output_chars,
                                 error: None,
                                 created_at: now_iso(),
+                                node_key: None,
+                                node_title: None,
+                                attempt: None,
                             })
                             .await;
                         return Ok(Json(decision));
                     }
                     Err(err) => {
                         last_err = format!("planner output rejected: {err}");
+                        state.update_live_run(&run_id, |run| {
+                            run.acp_session_id = acp_session.clone();
+                            run.output_chars = acp_output_chars;
+                            run.tool_calls = acp_tool_count;
+                            run.last_text = acp_last_text.clone();
+                            run.error = Some(last_err.clone());
+                            run.activity = format!("输出校验失败，准备重试：{err}");
+                            run.push_event(format!("planner 输出校验失败：{err}"));
+                        });
                         prompt = build_retry_prompt(&base_prompt, &last_err, &acp.output);
                     }
                 }
@@ -506,6 +1112,7 @@ async fn planner_decide(
         }
     }
 
+    state.fail_live_run(&run_id, &last_err);
     state
         .record_run(GatewayRunRecord {
             id: run_id,
@@ -521,6 +1128,9 @@ async fn planner_decide(
             output_chars: last_output_chars,
             error: Some(last_err.clone()),
             created_at: now_iso(),
+            node_key: None,
+            node_title: None,
+            attempt: None,
         })
         .await;
     Err(api_error(
@@ -557,23 +1167,49 @@ async fn worker_execute(
         .unwrap_or_else(|| state.config.worker_agent.clone());
     let model =
         header_override(&headers, ACP_MODEL_HEADER).or_else(|| state.config.worker_model.clone());
+    state.push_live_run(LiveGatewayRun::new_worker(
+        &run_id,
+        &agent,
+        model.clone(),
+        &req,
+    ));
 
-    let permit = state
-        .worker_gate
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "worker gate closed"))?;
+    let permit = match state.worker_gate.clone().acquire_owned().await {
+        Ok(permit) => permit,
+        Err(_) => {
+            let message = "worker gate closed".to_string();
+            state.fail_live_run(&run_id, &message);
+            return Err(api_error(StatusCode::SERVICE_UNAVAILABLE, message));
+        }
+    };
 
     let workspace = workspace_dir(&state.config.workspace_root, &req.root_work_item_id);
     if let Err(err) = tokio::fs::create_dir_all(&workspace).await {
-        return Err(api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("create worker workspace failed: {err}"),
-        ));
+        let message = format!("create worker workspace failed: {err}");
+        state.fail_live_run(&run_id, &message);
+        return Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, message));
     }
     // ACP agents require an absolute cwd.
     let workspace = std::path::absolute(&workspace).unwrap_or(workspace);
+
+    let bridge_run_id = format!("{run_id}_a1");
+    state.update_live_run(&run_id, |run| {
+        run.phase = "running".into();
+        run.attempt = Some(req.attempt);
+        run.bridge_run_id = Some(bridge_run_id.clone());
+        run.activity = "准备共享工作区与共享上下文，启动 ACP worker".into();
+        run.push_event(format!(
+            "启动 worker agent `{agent}`（节点 {} · attempt {}）",
+            req.key, req.attempt
+        ));
+    });
+    state.spawn_bridge_poller(
+            run_id.clone(),
+            bridge_run_id.clone(),
+            state.config.worker_idle_timeout_ms,
+            state.config.worker_soft_budget_ms,
+            state.config.worker_hard_cap_ms,
+        );
 
     // Context abstraction: read native session context for this agent (if any),
     // then materialize the shared board into the workspace BEFORE the snapshot
@@ -603,12 +1239,28 @@ async fn worker_execute(
         model: model.clone(),
         timeout_ms: Some(state.config.worker_timeout_ms),
         auto_approve_permissions: Some(true),
+        run_id: Some(bridge_run_id),
     };
     let outcome = call_bridge(&state, &run_req).await;
     drop(permit);
 
     match outcome {
         Ok(acp) => {
+            let acp_session_id = acp.acp_session_id.clone();
+            let acp_tool_count = acp.tool_calls.len();
+            let acp_output_chars = acp.output.chars().count();
+            let acp_last_text = tail_chars(&acp.output, 480);
+            state.update_live_run(&run_id, |run| {
+                run.phase = "collecting".into();
+                run.acp_session_id = acp_session_id.clone();
+                run.tool_calls = acp_tool_count;
+                run.output_chars = acp_output_chars;
+                run.last_text = acp_last_text.clone();
+                run.activity = "收集产物 / 解析 checks".into();
+                run.push_event("ACP worker 执行结束，收集产物与检查结果");
+            });
+            // Completed successfully: clear the per-node resume checkpoint.
+            let _ = tokio::fs::remove_file(workspace.join(worker::resume_file_name(&req.key))).await;
             let after = snapshot_workspace(&workspace).unwrap_or_default();
             let (artifacts, skipped) = collect_changed_artifacts(&workspace, &before, &after);
             let report = worker::parse_worker_report(&acp.output);
@@ -619,6 +1271,11 @@ async fn worker_execute(
                 != after.get("deploy.json").map(|s| s.digest.clone());
             let mut deploy_attempt: Option<deploy::DeployAttempt> = None;
             if after.contains_key("deploy.json") {
+                state.update_live_run(&run_id, |run| {
+                    run.phase = "deploying".into();
+                    run.activity = "按 deploy.json 启动服务并健康检查".into();
+                    run.push_event("检测到 deploy.json，执行自动部署与健康检查");
+                });
                 let _deploy_guard = state.deploy_lock.lock().await;
                 let existing = state
                     .deployments
@@ -680,9 +1337,30 @@ async fn worker_execute(
                 error: None,
                 trace,
             };
+            let passed_checks = resp.checks.iter().filter(|c| c.passed).count();
+            let total_checks = resp.checks.len();
+            let artifact_count = resp.artifacts.len();
+            let tool_count = resp.trace.len();
+            let summary = resp.summary.clone();
+            let output_chars = acp.output.chars().count();
+            state.update_live_run(&run_id, |run| {
+                run.status = "done".into();
+                run.phase = "done".into();
+                run.acp_session_id = acp_session_id.clone();
+                run.output_chars = output_chars;
+                run.tool_calls = tool_count;
+                run.last_text = acp_last_text.clone();
+                run.elapsed_ms = duration_ms;
+                run.summary = Some(summary.clone());
+                run.error = None;
+                run.activity = "执行完成".into();
+                run.push_event(format!(
+                    "worker 完成：产物 {artifact_count} 个，checks {passed_checks}/{total_checks} 通过，工具 {tool_count} 步"
+                ));
+            });
             state
                 .record_run(GatewayRunRecord {
-                    id: run_id,
+                    id: run_id.clone(),
                     kind: "worker".into(),
                     agent: acp.agent,
                     model,
@@ -692,34 +1370,104 @@ async fn worker_execute(
                     attempts: 1,
                     duration_ms,
                     tool_calls: resp.trace.len(),
-                    output_chars: acp.output.chars().count(),
+                    output_chars,
                     error: None,
                     created_at: now_iso(),
+                    node_key: Some(req.key.clone()),
+                    node_title: Some(req.title.clone()),
+                    attempt: Some(req.attempt),
                 })
                 .await;
             Ok(Json(resp))
         }
         Err(err) => {
+            // Timeout / cancel / failure still recovers partial progress:
+            // collect files already written and persist a per-node RESUME
+            // checkpoint so the next attempt continues instead of restarting.
+            let after = snapshot_workspace(&workspace).unwrap_or_default();
+            let (partial_artifacts, _skipped) = collect_changed_artifacts(&workspace, &before, &after);
+            let partial_names: Vec<String> = partial_artifacts
+                .iter()
+                .map(|artifact| artifact.name.clone())
+                .collect();
+            let (session_id, last_text) = {
+                let runs = state.live_runs.lock().unwrap_or_else(|e| e.into_inner());
+                match runs.iter().find(|run| run.id == run_id) {
+                    Some(run) => {
+                        let acp_text = run
+                            .acp
+                            .as_ref()
+                            .and_then(|acp| acp.get("last_text"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let text = if acp_text.trim().is_empty() {
+                            run.last_text.clone()
+                        } else {
+                            acp_text
+                        };
+                        (run.acp_session_id.clone(), text)
+                    }
+                    None => (None, String::new()),
+                }
+            };
+            let resume_path = workspace.join(worker::resume_file_name(&req.key));
+            let resume = format!(
+                "# RESUME 续跑检查点\n\n- node: `{}` · {}\n- attempt: {}\n- failed_at: {}\n- error: {}\n- session_id: {}\n- partial_files: [{}]\n\n## 上次输出片段（如有）\n{}\n\n## 续跑要求\n请先检查工作区已有文件（尤其是 partial_files 中列出的半成品），从中断处继续完成剩余内容，不要重做已完成部分；保持已有文件路径与格式，最终仍需在回复末尾输出 summary/checks JSON。\n",
+                req.key,
+                req.title,
+                req.attempt,
+                now_iso(),
+                err,
+                session_id.as_deref().unwrap_or("-"),
+                partial_names.join(", "),
+                tail_chars(&last_text, 1200)
+            );
+            if let Err(write_err) = tokio::fs::write(&resume_path, resume).await {
+                eprintln!(
+                    "[acp-gateway] write resume checkpoint {} failed: {write_err}",
+                    resume_path.display()
+                );
+            }
+            let err_with_partial = if partial_names.is_empty() {
+                err.clone()
+            } else {
+                format!(
+                    "{err} (partial files preserved: {})",
+                    partial_names.join(", ")
+                )
+            };
+            state.fail_live_run(&run_id, &err_with_partial);
+            state.update_live_run(&run_id, |run| {
+                run.summary = Some(format!(
+                    "失败（已保留 {} 个部分产物，写入续跑检查点 {}）",
+                    partial_names.len(),
+                    worker::resume_file_name(&req.key)
+                ));
+            });
             state
                 .record_run(GatewayRunRecord {
-                    id: run_id,
+                    id: run_id.clone(),
                     kind: "worker".into(),
                     agent,
                     model,
                     request_ref: req.root_work_item_id.clone(),
                     status: "error".into(),
-                    acp_session_id: None,
+                    acp_session_id: session_id,
                     attempts: 1,
                     duration_ms: started.elapsed().as_millis() as u64,
                     tool_calls: 0,
                     output_chars: 0,
-                    error: Some(err.clone()),
+                    error: Some(err_with_partial.clone()),
                     created_at: now_iso(),
+                    node_key: Some(req.key.clone()),
+                    node_title: Some(req.title.clone()),
+                    attempt: Some(req.attempt),
                 })
                 .await;
             Err(api_error(
                 StatusCode::BAD_GATEWAY,
-                format!("worker agent failed: {err}"),
+                format!("worker agent failed: {err_with_partial}"),
             ))
         }
     }
@@ -1089,6 +1837,24 @@ mod tests {
         assert!(board_text.contains("上一轮请求：写一个 Node 脚本"));
         assert!(board_text.contains("worker:write_impl"));
 
+        let live = app
+            .clone()
+            .oneshot(Request::get("/api/live").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let live_json = body_json(live).await;
+        assert_eq!(live_json["runs"][0]["kind"], "planner");
+        assert_eq!(live_json["runs"][0]["status"], "done");
+        assert_eq!(live_json["runs"][0]["phase"], "done");
+        assert_eq!(live_json["runs"][0]["agent"], "mock");
+        assert_eq!(live_json["runs"][0]["conversation_id"], "c_agent");
+        assert!(
+            live_json["runs"][0]["summary"]
+                .as_str()
+                .unwrap()
+                .contains("decision=plan")
+        );
+
         let runs = app
             .oneshot(Request::get("/api/runs").body(Body::empty()).unwrap())
             .await
@@ -1210,6 +1976,18 @@ mod tests {
         );
 
         assert!(data_dir.join("gateway-runs.jsonl").is_file());
+        let live = app
+            .clone()
+            .oneshot(Request::get("/api/live").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let live_json = body_json(live).await;
+        assert_eq!(live_json["runs"][0]["kind"], "worker");
+        assert_eq!(live_json["runs"][0]["status"], "done");
+        assert_eq!(live_json["runs"][0]["root_work_item_id"], "wi_gateway_test");
+        assert_eq!(live_json["runs"][0]["node_key"], "write_impl");
+        assert!(live_json["runs"][0]["tool_calls"].as_u64().unwrap() >= 1);
+        assert!(live_json["runs"][0]["summary"].as_str().unwrap().contains("calculator"));
         let runs = app
             .oneshot(Request::get("/api/runs").body(Body::empty()).unwrap())
             .await
@@ -1268,6 +2046,90 @@ mod tests {
         let runs_json = body_json(runs).await;
         assert_eq!(runs_json["runs"][0]["agent"], "codex-acp");
         assert_eq!(runs_json["runs"][0]["model"], "codex-mini");
+    }
+
+    #[tokio::test]
+    async fn live_runs_rehydrate_from_persisted_run_log() {
+        let data_dir = temp_dir("data-hydrate");
+        let record = serde_json::json!({
+            "id": "gw_worker_hist1",
+            "kind": "worker",
+            "agent": "opencode",
+            "model": null,
+            "request_ref": "wi_hist",
+            "status": "done",
+            "acp_session_id": "ses_hist",
+            "attempts": 1,
+            "duration_ms": 12345,
+            "tool_calls": 4,
+            "output_chars": 678,
+            "error": null,
+            "created_at": "2026-12-27T00:00:00Z"
+        });
+        tokio::fs::write(
+            data_dir.join("gateway-runs.jsonl"),
+            format!("{}\n", record),
+        )
+        .await
+        .unwrap();
+        let state = AppState::new(Config::for_tests(
+            "http://127.0.0.1:1".into(),
+            temp_dir("ws-hydrate"),
+            data_dir,
+        ));
+        let app = app(state);
+        let resp = app
+            .oneshot(Request::get("/api/live").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let json = body_json(resp).await;
+        assert_eq!(json["runs"][0]["id"], "gw_worker_hist1");
+        assert_eq!(json["runs"][0]["kind"], "worker");
+        assert_eq!(json["runs"][0]["status"], "done");
+        assert_eq!(json["runs"][0]["root_work_item_id"], "wi_hist");
+        assert_eq!(json["runs"][0]["acp_session_id"], "ses_hist");
+        assert_eq!(json["runs"][0]["tool_calls"], 4);
+    }
+
+    #[tokio::test]
+    async fn worker_failure_writes_resume_checkpoint_and_keeps_workspace() {
+        let workspace_root = temp_dir("ws-resume");
+        let state = AppState::new(Config::for_tests(
+            "http://127.0.0.1:1".into(),
+            workspace_root.clone(),
+            temp_dir("data-resume"),
+        ));
+        let app = app(state);
+        let req = execute_req("wi_resume_test");
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/worker/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let workspace = workspace_root.join("wi_resume_test");
+        let resume = workspace.join(worker::resume_file_name(&req.key));
+        assert!(resume.is_file(), "resume checkpoint must be written: {}", resume.display());
+        let text = std::fs::read_to_string(&resume).unwrap();
+        assert!(text.contains("续跑要求"));
+        assert!(text.contains("write_impl"));
+        let live = app
+            .oneshot(Request::get("/api/live").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let live_json = body_json(live).await;
+        assert_eq!(live_json["runs"][0]["status"], "error");
+        assert!(
+            live_json["runs"][0]["summary"]
+                .as_str()
+                .unwrap()
+                .contains("续跑")
+        );
     }
 
     #[tokio::test]

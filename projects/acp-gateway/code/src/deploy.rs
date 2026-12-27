@@ -535,7 +535,17 @@ pub async fn maybe_deploy(
     }
     if let Some(port) = manifest.port {
         command.env("PORT", port.to_string());
-        command.env("HOST", "127.0.0.1");
+    }
+    // Deployed apps bind all interfaces by default so the shown URL also works
+    // from other machines on the LAN; a manifest may set `HOST` explicitly, and
+    // `GATEWAY_DEPLOY_HOST` overrides the default.
+    if !manifest.env.contains_key("HOST") {
+        let host = std::env::var("GATEWAY_DEPLOY_HOST")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "0.0.0.0".to_string());
+        command.env("HOST", host);
     }
 
     let spawn_started = Instant::now();

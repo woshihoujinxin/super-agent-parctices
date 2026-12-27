@@ -1,6 +1,6 @@
 # 上下文层（Shared Context + agent-context）
 
-本文只回答**上下文**：上下文板长什么样、谁写谁读、怎么持久化恢复、原生会话如何读取/转换/注入。系统角色与流程图见 [ARCHITECTURE.md](ARCHITECTURE.md)；完整 API/配置/证据见 [SYSTEM-DESIGN.md](SYSTEM-DESIGN.md)。
+本文只回答**上下文**：上下文板长什么样、谁写谁读、怎么持久化恢复、原生会话如何读取/转换/注入。系统角色与流程图见 [ARCHITECTURE.md](ARCHITECTURE.md)；完整 API/配置/证据见 [SYSTEM-DESIGN.md](SYSTEM-DESIGN.md)；**系统级上下文类型学（11 类）、按角色 `ContextPack` 与加载原则**见 [BEST-PRACTICES.md](BEST-PRACTICES.md) §4。
 
 ## 1. 两层上下文
 
@@ -28,7 +28,7 @@ pub struct ContextEntry {
 |---|---|---|
 | 人类 | `request` | 触发 Planner 的用户消息（文本含请求人） |
 | 人类 | `rejection` / `acceptance` / `cancel` / `retry` | `/api/actions` 人工驳回、接受、取消、失败重试；`author=human:<user_id>` |
-| Planner | `reply` / `confirm` / `plan` | Planner 决策落盘后 |
+| Planner | `reply` / `confirm` / `plan` | Planner 决策落盘后（`act` 快速通道按单节点 `plan` 条目落盘，节点 `kind=act`、`key=direct`） |
 | Worker | `node_result` / `node_failed` | 每个节点完成/失败（含 attempt、summary、产物名、checks 通过数） |
 | 系统 | `acceptance` | `auto` / `rule` 验收自动通过关闭时 |
 

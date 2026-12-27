@@ -4,7 +4,7 @@ Super Agent IM 的可运行工程实践：人在 IM 里提需求、看交付、�
 
 ## 先看这里：怎么读文档
 
-核心文档只有 4 篇，每篇只回答一类问题，不重复讲同一件事：
+核心文档 5 篇，每篇只回答一类问题，不重复讲同一件事：
 
 | 文档 | 回答的问题 | 你会看到什么 |
 |---|---|---|
@@ -12,7 +12,9 @@ Super Agent IM 的可运行工程实践：人在 IM 里提需求、看交付、�
 | **[docs/CONTEXT-LAYER.md](docs/CONTEXT-LAYER.md)** | 上下文到底是什么？Planner/Worker/人怎么共享？原生会话怎么读、怎么转格式、怎么注入？ | `ContextEntry` 上下文板、`ContextAdapter`/`ContextBridge` SPI、原生格式表、注入时序、安全与恢复 |
 | **[docs/ACP-RUNTIME.md](docs/ACP-RUNTIME.md)** | ACP 后端怎么接？gateway/bridge 暴露什么端点？worker 长任务、超时取消、断点续跑、产物、checks、部署怎么规则化？ | 端点表、ACP 会话过程、超时/取消/`RESUME`、`deploy.json` 部署监管、适配器启动 |
 | **[docs/SYSTEM-DESIGN.md](docs/SYSTEM-DESIGN.md)** | 业务对象、状态机、完整 API、持久化防丢、配置项、启动/测试命令和验证证据是什么？ | 领域模型、状态机、API 参考、WAL/备份/恢复、环境变量表、验证记录 |
+| **[docs/BEST-PRACTICES.md](docs/BEST-PRACTICES.md)** | 什么算“最佳”？Planner 如何决定拆不拆/怎么拆？上下文有哪些类型与怎么载入？ | `reply/confirm/act/plan` 四档执行模式与路由规则、过度拆分红线、拆分质量护栏与评估集、11 类上下文与按角色 `ContextPack`、SSH 探测案例复盘、路线图 |
 
+- IM UI 对比 POC（Mattermost vs Zulip，保留旧 WebUI 并行测试）：[docs/IM-POC.md](docs/IM-POC.md)。
 - 子项目分工与端口：[projects/README.md](projects/README.md)；每个子项目 `projects/<name>/docs/README.md` 只写自己的边界和入口。
 - 历史/背景资料：[docs/VISION.md](docs/VISION.md)、[docs/IM-CLIENT-OPTIONS.md](docs/IM-CLIENT-OPTIONS.md)、[docs/SUPERAGENT-COMPARE.md](docs/SUPERAGENT-COMPARE.md)、[docs/CONVENTIONS.md](docs/CONVENTIONS.md)。
 
@@ -22,7 +24,7 @@ Super Agent IM 的可运行工程实践：人在 IM 里提需求、看交付、�
 人在 IM 提需求/验收
    ↓
 orchestrator 记录共享上下文，把任务作为 AgentJob 交给 AgentRegistry
-   ├─ AgentJob::Planner → AcpAgent → acp-gateway → acp-bridge → ACP 适配器进程（planner）→ 决策/DAG
+   ├─ AgentJob::Planner → AcpAgent → acp-gateway → acp-bridge → ACP 适配器进程（planner）→ 决策 reply/confirm/act/plan
    └─ AgentJob::Worker  → AcpAgent → acp-gateway → acp-bridge → ACP 适配器进程（worker，共享工作区）→ 产物/checks/trace
    ↓
 共享上下文回写 → 工单/产物/交付卡片 → 人工验收（auto / rule / human）
@@ -68,7 +70,7 @@ pwsh scripts/verify-interactions.ps1 -NoBuild
 
 ```powershell
 pwsh scripts/verify-opencode.ps1 -NoBuild      # 真实 opencode planner + worker
-pwsh scripts/verify-todolist.ps1 -NoBuild      # 群聊 TodoList 全栈（约 21 分钟，自动部署 + SQLite）
+pwsh scripts/verify-todolist.ps1 -NoBuild      # 群聊 TodoList 全栈（真实 opencode；跑完保留服务与已部署应用并打印访问链接；加 -StopAfter 才清理）
 ```
 
 ### 切换/追加 ACP 适配器进程
@@ -106,22 +108,22 @@ pwsh scripts/start-all.ps1 -Fresh
 
 | 检查 | 最近结果 |
 |---|---|
-| `cargo test --workspace` | **72 passed / 0 failed** |
+| `cargo test --workspace` | **78 passed / 0 failed** |
 | `cargo clippy --workspace --all-targets` | **0 warnings** |
 | `scripts/verify-opencode.ps1 -NoBuild`（真实 opencode 基线） | **62 checks PASS**（root `wi_be42495c7cbe`：planner 10.9s、root 43.4s、2 节点、7 工具调用、7 checks、2 产物；共享上下文与 `AGENT_CONTEXT.md` 通过） |
 | `scripts/e2e-smoke.ps1`（确定性 mock ACP） | **76 checks PASS** |
 | `scripts/verify-interactions.ps1 -NoBuild` | **56 checks PASS** |
 | `node scripts/ui-check.mjs` + 运行实况专项检查 | **PASS**（截图在 `docs/assets/`，含运行实况 `ui-07-runtime.png`、运行回放 `ui-08-replay.png`）；覆盖任务视图 / Agent 视角 / 运行回放三视图、DAG 缩放/拖拽、节点详情 |
 | `node scripts/ws-check.mjs` | **PASS** |
-| TodoList 全栈基线（`4156be4` 上的真实 opencode 记录；本轮新功能未重跑） | **69 checks PASS**（详见 [docs/SYSTEM-DESIGN.md](docs/SYSTEM-DESIGN.md) §7） |
+| `scripts/verify-todolist.ps1 -NoBuild`（真实 opencode，2026-12-27） | **76 checks PASS**（root `wi_99c4a76287a5`：6 节点 / 11 条依赖边 / 638s / 11 产物 / 自动部署 `http://127.0.0.1:18420/` 健康；Delivery 卡片带可点击部署链接；详见 [docs/SYSTEM-DESIGN.md](docs/SYSTEM-DESIGN.md) §7.4） |
 
-> 说明：72 个单测/静态检查是当前工作树最新结果（覆盖 WAL/重放、持久化恢复、运行实况三视图/重启历史恢复/运行回放、DAG 缩放/拖拽、长任务超时取消续跑、`/api/runtime` 与 `/api/roots/{id}/history` 聚合等）；端到端数字来自 2026-12-26 的基线运行，另有新一轮运行实况专项 UI 检查与真实 opencode 实测；完整日志在 `.run/`（不入库）。
+> 说明：78 个单测/静态检查是当前工作树最新结果（覆盖 WAL/重放、持久化恢复、运行实况三视图/重启历史恢复/运行回放、DAG 缩放/拖拽、Planner 四档决策 `reply/confirm/act/plan` 与 `act` 快速通道、依赖完整性校验/自动修复与 `max_parallel` 并行宽度提升、长任务超时取消续跑、`/api/runtime` 与 `/api/roots/{id}/history` 聚合等）；端到端数字来自 2026-12-26 的基线运行，另有新一轮运行实况专项 UI 检查与真实 opencode 实测；完整日志在 `.run/`（不入库）。
 
 ## 仓库结构
 
 ```text
 projects/      子项目（抽象层 / 实现层 / 服务 / Web 客户端）
-docs/          架构与上下文（ARCHITECTURE / CONTEXT-LAYER / ACP-RUNTIME / SYSTEM-DESIGN）+ 截图
+docs/          架构、上下文与最佳实践（ARCHITECTURE / CONTEXT-LAYER / ACP-RUNTIME / SYSTEM-DESIGN / BEST-PRACTICES）+ 截图
 scripts/       启动/停止、E2E、验证脚本、mock ACP 适配器进程、示例配置
 references/    历史参考材料（不参与运行）
 templates/     新子项目模板

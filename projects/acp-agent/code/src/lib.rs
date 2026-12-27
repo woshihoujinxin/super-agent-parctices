@@ -34,7 +34,9 @@ pub const ACP_KIND: &str = "acp";
 pub const ACP_AGENT_HEADER: &str = "x-acp-agent";
 /// Per-job header pinning the model for the selected ACP adapter.
 pub const ACP_MODEL_HEADER: &str = "x-acp-model";
-const DEFAULT_TIMEOUT_MS: u64 = 900_000;
+/// Per-job HTTP timeout for the gateway call; must not cut off healthy long
+/// worker runs (gateway idle/hard-cap governs execution). 1h default.
+const DEFAULT_TIMEOUT_MS: u64 = 3_600_000;
 const PLANNER_ENDPOINT: &str = "/api/planner/decide";
 const WORKER_ENDPOINT: &str = "/api/worker/execute";
 
@@ -61,7 +63,7 @@ pub struct AcpAgentSpec {
     /// Optional gateway base URL override; defaults to the supplied gateway URL.
     #[serde(default)]
     pub base_url: Option<String>,
-    /// Per-request timeout in milliseconds (default 900s, minimum 50ms).
+    /// Per-request HTTP timeout in milliseconds (default 1h, minimum 50ms).
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
 }
@@ -460,6 +462,7 @@ mod tests {
                 reply: Some("hello from gateway".into()),
                 question: None,
                 hints: vec![],
+                instruction: None,
                 rationale: Some("mock".into()),
                 assumptions: vec![],
                 title: None,

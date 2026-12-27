@@ -1,0 +1,42 @@
+{
+    "id": "com.superagent.mattermost",
+    "name": "Super Agent Tasks",
+    "description": "Super Agent task panel embedded in Mattermost: live DAG progress, artifacts, tool call traces and delivery actions.",
+    "homepage_url": "https://github.com/super-agent",
+    "support_url": "https://github.com/super-agent",
+    "release_notes_url": "https://github.com/super-agent",
+    "icon_path": "assets/icon.svg",
+    "version": "0.1.0",
+    "min_server_version": "12.0.0",
+    "server": {
+        "executables": {
+            "linux-amd64": "server/dist/plugin-linux-amd64"
+        }
+    },
+    "webapp": {
+        "bundle_path": "webapp/dist/main.js"
+    },
+    "settings_schema": {
+        "header": "Super Agent Bridge 连接设置（由 Mattermost 插件服务端代理调用，浏览器不直连内部服务）",
+        "footer": "",
+        "settings": [
+            {
+                "key": "BridgeURL",
+                "display_name": "Bridge URL",
+                "type": "text",
+                "help_text": "Super Agent IM Bridge 地址（容器内可访问宿主机时使用 http://host.docker.internal:8090）。",
+                "placeholder": "http://host.docker.internal:8090",
+                "default": "http://host.docker.internal:8090"
+            },
+            {
+                "key": "IntegrationToken",
+                "display_name": "Integration Token",
+                "type": "text",
+                "help_text": "可选：与 Bridge 配置 integration.token 一致，通过 X-SuperAgent-Token 传递。",
+                "placeholder": "",
+                "default": "",
+                "secret": true
+            }
+        ]
+    }
+}

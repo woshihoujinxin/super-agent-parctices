@@ -82,9 +82,9 @@ sequenceDiagram
 
 - **用户消息来源**：gateway 不直连 IM；用户消息由 `AgentTrigger.text` 经 orchestrator 转为 `PlannerRequest.text` 后随 `/api/planner/decide` 请求体传入（并附 `history`、`shared_context`、`instructions`）。完整传播链见 [ARCHITECTURE.md](ARCHITECTURE.md) §4.0。
 - Prompt：系统角色（planner，不执行文件/命令）+ 最近对话历史 + `SharedContext` + 可选原生会话 + AgentDefinition instructions + 会话信息 + `req.text`（`## 当前用户消息`）+ 决策/拆分规则 + 严格 JSON 输出契约。
-- 输出 `{decision: reply|confirm|plan, ...}`；`plan` 节点 1–8 个，`key/title/description/instruction/kind/deps`；`acceptance` 为 `auto|rule|human`。gateway 校验 JSON、key 唯一、未知依赖、环；非法输出带错误重试（`GATEWAY_PLANNER_MAX_ATTEMPTS`，默认 2，最大 3）。
-- 拆分规则（prompt + 默认 persona）：`reply` 闲聊/问答；`confirm` 缺关键信息（1 个问题 + 2–4 个建议）；`plan` 复杂工作，单节点只做一个可独立验收的交付物/文件/阶段，避免把“调研+对比+写报告”或“后端+前端+测试+部署”塞进一个节点；调研/对比按对象/维度并行拆 2–4 个资料节点 → 对比/汇总 → 报告；文档/报告按“收集 → 分析/对比 → 撰写 → 校验”；复杂软件按设计、后端、前端、测试、自动部署、部署验证、文档分阶段；单节点默认 1–3 个外部来源，预计超过 5–6 分钟或来源 >3 时继续拆分；每个调研对象一个 collect 节点（可并行，`max_parallel` 建议 2–4）。
-- 返回 `PlannerResponse{decision, reply/question/hints, rationale, assumptions, title, acceptance, max_parallel, nodes[], source="acp:<agent>", agent, acp_session_id, trace[]}`。
+- 输出 `{decision: reply|confirm|act|plan, ...}`；`act` 直接执行（`instruction` 为给 worker 的直接执行指令，不经 DAG 拆分与依赖校验）；`plan` 节点 1–8 个，`key/title/description/instruction/kind/deps`；`acceptance` 为 `auto|rule|human`。gateway 校验 JSON、key 唯一、未知依赖、环；先把节点 `kind` 归一为规范值（`build/test/doc/verify/act/...`，模型常输出 `backend/frontend/testing/deploy/docs` 等同义词或省略 kind，与 orchestrator 归一规则一致）；对 `plan` 的**依赖完整性**（多节点不允许全空 `deps`；`test`→`build`；写 `deploy.json` 的部署节点→全部 `build`；部署后验证→部署节点；`doc`/README→build/test；独立 `design` 节点必须有下游依赖，引用其设计文档如 `docs/design.md` 的节点必须依赖它）先按阶段规则**自动补齐缺失/竞态依赖边**（写入 stderr 并在 `rationale` 末尾注明「平台已按阶段规则自动补齐依赖边」，避免真实模型忽略 prompt 时整单失败），再做依赖完整性校验；结构性非法（JSON 非法、未知依赖、环等）带具体错误生成 retry prompt 让 planner 重写（`GATEWAY_PLANNER_MAX_ATTEMPTS`，默认 2，最大 3）。
+- 拆分规则（prompt + 默认 persona）：`reply` 闲聊/问答；`confirm` 缺关键信息（1 个问题 + 2–4 个建议）；**`act` 快速通道**：探测/检查/验证/诊断/单目标小任务（SSH/端口连通性、配置/日志检查、单会话 ≤3 分钟、外部调用 ≤3–5 次）默认 `act`，直接执行并回答，不拆 DAG、不强制报告/文件；禁止把探测类任务拆成 inspect→probe×N→report、禁止在用户没要求报告时自动加 `doc`/`produce` 汇总节点；`plan` 复杂工作，单节点只做一个可独立验收的交付物/文件/阶段，避免把“调研+对比+写报告”或“后端+前端+测试+部署”塞进一个节点；调研/对比按对象/维度并行拆 2–4 个资料节点 → 汇总/对比 → 报告；文档/报告按“收集 → 分析/对比 → 撰写 → 校验”；软件按（可选）设计契约 → 后端 → 前端 → 测试 → 自动部署 → 部署后验证 → 文档分阶段，设计契约推荐内联进实现节点 instruction（保留独立 design 节点时所有实现节点必须依赖它）；依赖边（`deps`）按真实前后置补齐（见上）；单节点默认 1–3 个外部来源，预计超过 5–6 分钟或来源 >3 时继续拆分；每个调研对象一个 collect 节点（可并行）；`max_parallel` 取 DAG 最宽一层可并行节点数（2–4，不固定写 1），orchestrator 默认 4 并会把 planner 给的值提升到不低于 DAG 并行宽度（`plan_parallel_width`，上限 4）。完整路由矩阵/过度拆分红线见 [BEST-PRACTICES.md](BEST-PRACTICES.md)。
+- 返回 `PlannerResponse{decision, reply/question/hints, instruction?, rationale, assumptions, title, acceptance, max_parallel, nodes[], source="acp:<agent>", agent, acp_session_id, trace[]}`。
 - 失败：bridge 不可达/超时/非法输出重试耗尽 → HTTP 502 `{error:"planner agent failed: ..."}`；orchestrator 记录 `plan.failed`。
 
 ## 5. Worker 通道规则
@@ -94,6 +94,7 @@ sequenceDiagram
 - WorkItem：`root`、`node key · title (kind)`、`attempt`；共享上下文（与工作区 `AGENT_CONTEXT.md` 一致）；可选原生会话；AgentDefinition instructions；原始用户需求；本节点 `instruction`；节点说明；前置节点结果；驳回修订意见；工作区已有文件；交付/输出契约。
 - 若上次失败留下 `RESUME_<key>.md`：prompt 注入“断点续跑”段，要求先检查 `partial_files` 中已写文件，只续写缺失/修复部分，不重写已有完整文件，结束时输出 fenced JSON `summary/checks`。
 - 约束：只在共享工作区（`workspaces/<root_id>/`）写交付文件；不修改 `AGENT_CONTEXT.md`、`RESUME_*.md`；调研类任务限制请求超时/重试/并发、缓存 `data/raw/`、每来源立即落盘（由 persona/instruction 约束）；数据库/持久化数据置于工作区 `data/`。
+- **`kind=act` 快速通道**：prompt 注入「快速通道 act（直接执行，不拆 DAG）」段，要求直接用工具完成用户需求，把面向用户的结论、关键证据、未覆盖/风险写进最终 `summary`；不强制写文件/报告（确有需要才写出的文件仍会被收集为产物）。
 
 ### 5.2 产物收集规则
 
@@ -106,7 +107,7 @@ sequenceDiagram
 - 解析 agent 末尾 fenced JSON 的 `summary` 与 `checks`；无 JSON 时从输出尾部回退摘要。
 - gateway 强制补齐：
   - 有产物 → 加「产物文件已落盘」/「交付物文件已落盘」通过检查（若缺失）；
-  - 文件产出类节点（draft/produce/doc/build/code/research/collect/analyze）无产物 → 强制失败检查「交付物文件已落盘」；
+  - 文件产出类节点（draft/produce/doc/build/code/research/collect/analyze）无产物 → 强制失败检查「交付物文件已落盘」；`kind=act` 不属于文件产出类，无产物不判失败（仅保留 agent 自报/兜底检查）；
   - `stop_reason=refusal` → 加「agent 正常结束」失败检查；
   - 无 checks 且无需强制项 → 加「agent 完成执行」通过检查。
 - orchestrator 质量闸：`status=="done"` 且所有 checks `passed=true` 才上传产物；否则节点失败重试/返工（不回退 Agent）。
@@ -129,9 +130,10 @@ gateway 在 worker 执行期间每 300ms 轮询 bridge `/api/acp/live/{id}`，�
 Node 运行后若工作区根 `deploy.json` 新增/修改，gateway 自动执行：
 
 1. 解析 manifest：`{name, start: [program, ...args], port?, health_url?, env?, version?}`；`start` 首项仅允许白名单 `node / python / python3 / cargo / rustc`（直接 spawn，无 shell）；`port` 与 `health_url` 至少一个。
-2. 若已有部署先停止旧进程；启动新进程（输出写 gateway 数据目录日志）。
+2. 若已有部署先停止旧进程；启动新进程（输出写 gateway 数据目录日志）；子进程继承 `manifest.env` 与 `PORT`，并设置 `HOST`（manifest 显式 `HOST` 优先，否则 `GATEWAY_DEPLOY_HOST`，默认 `0.0.0.0`，使部署链接本机与 LAN 均可直接访问）。
 3. 轮询健康（`GATEWAY_DEPLOY_HEALTH_TIMEOUT_MS`，默认 20s）；记录 `DeploymentRecord{root_id, name, pid, status, detail, port, url, health_url, log_tail, ...}` 到 `deployments.json` 和内存。
-4. 将部署成功/失败作为 `deployment` 输出与 checks 合并进 `ExecuteResponse`；启动失败/端口被占用/程序不在白名单给出明确错误并记录 log tail。
+4. 将部署成功/失败作为 `deployment` 输出（`{name, status, url, health_url, port, pid, command, log_path, detail, started_at}`）与 checks 合并进 `ExecuteResponse`；启动失败/端口被占用/程序不在白名单给出明确错误并记录 log tail。
+5. orchestrator 在 `DeliveryCard.deployment`（`DeploymentInfo{name, status, url, health_url, port, detail}`）中带出最近一次节点输出里的部署信息；Web 交付卡片与工作台直接渲染「已部署 · 运行中」和可点击访问链接（页面经 LAN 打开时自动把 `127.0.0.1` 换成当前主机名），用户无需翻 workspace 或手工查 `/api/deployments`。
 
 ## 7. 适配器与启动解析
 
@@ -143,6 +145,6 @@ Node 运行后若工作区根 `deploy.json` 新增/修改，gateway 自动执行
 ## 8. 错误映射与验证
 
 - **`AcpAgent` 错误分类**：HTTP 4xx → `Rejected`；5xx/连接失败 → `Unavailable`；请求超时 → `Timeout`；其他传输错误 → `Transport`；非法响应 JSON/ROLE 不匹配 → `Protocol`；未注册 hint/未配置 → `UnknownAgent`/`NotConfigured`。只有 `Err` 触发 AgentRegistry 回退。
-- **单测**（当前工作树共 72 passed / clippy 0 warnings）：`acp-gateway`（21 tests：prompt 注入、产物/checks/trace、headers、部署、live/runtime 聚合、启动从历史 `gateway-runs.jsonl` 恢复 live/runs（含 node_key/attempt）、持久化/恢复等）、`acp-bridge`（6 tests：真实 stdio mock 握手/权限/tool_call、超时终止、HTTP API 记录、PATH/.cmd 规范化、live/cancel）、`acp-agent`（3 tests）、`agent-orchestrator`（16 tests：含 `/api/runtime` 与 `/api/roots/{id}/history` 回放数据）。
+- **单测**（当前工作树共 78 passed / clippy 0 warnings）：`acp-gateway`（24 tests：prompt 注入、产物/checks/trace、headers、部署、live/runtime 聚合、启动从历史 `gateway-runs.jsonl` 恢复 live/runs（含 node_key/attempt）、planner 四档决策与 `act` 解析、依赖完整性校验/自动修复、`act` worker prompt/免产物检查、持久化/恢复等）、`acp-bridge`（6 tests：真实 stdio mock 握手/权限/tool_call、超时终止、HTTP API 记录、PATH/.cmd 规范化、live/cancel）、`acp-agent`（3 tests）、`agent-orchestrator`（19 tests：含 `/api/runtime` 与 `/api/roots/{id}/history` 回放数据、`plan_parallel_width`/`max_parallel` 提升、`act`→单节点 direct/act 映射）。
 - **真实 opencode 基线（2026-12-26）**：`verify-opencode.ps1 -NoBuild` → **62 checks PASS**（root `wi_be42495c7cbe`：planner 10.9s、root 43.4s、2 节点、7 次真实工具调用、7 项 checks、2 产物、3 次 ACP 会话、无 `agent.fallback`、共享上下文与 `AGENT_CONTEXT.md` 通过）。
 - **多 ACP 适配器进程**：dsh / codex-acp / kode-acp 已具备适配器注册与握手能力验证；真实任务需要本机凭证/模型配置，未做完整真实 E2E。

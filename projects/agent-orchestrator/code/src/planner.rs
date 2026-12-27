@@ -9,6 +9,8 @@
 //!
 //! - `reply`: small talk / pure question, answered directly (no WorkItem).
 //! - `confirm`: a work request lacking key information, asks one focused question.
+//! - `act`: fast path — one direct worker session, no DAG split (mapped to a
+//!   1-node `kind=act` Plan so audit/工单/验收/持久化 stay uniform).
 //! - `plan`: ACP planner agent produced a request-specific DAG (1-8 nodes).
 
 use std::collections::HashMap;
@@ -17,7 +19,9 @@ use serde::Deserialize;
 use super_agent_agent::{AgentAttempt, AgentJob, AgentOutcome, AgentRegistry};
 use super_agent_contracts::{PlannerRequest, PlannerResponse, ToolTraceStep};
 
-use crate::domain::{AcceptancePolicy, Plan, PlannedNode, parse_acceptance, validate_plan};
+use crate::domain::{
+    AcceptancePolicy, Plan, PlannedNode, parse_acceptance, plan_parallel_width, validate_plan,
+};
 
 pub const MAX_PLAN_NODES: usize = 8;
 
@@ -150,6 +154,7 @@ pub fn decision_from_gateway_response(
         title: resp.title,
         acceptance: resp.acceptance,
         max_parallel: resp.max_parallel,
+        instruction: resp.instruction,
         nodes,
     };
     let mut decision = build_decision(&raw, user_text)?;
@@ -185,6 +190,8 @@ struct RawPlannerOutput {
     acceptance: Option<String>,
     #[serde(default)]
     max_parallel: Option<u32>,
+    #[serde(default)]
+    instruction: Option<String>,
     #[serde(default)]
     nodes: Vec<RawPlannerNode>,
 }
@@ -266,8 +273,9 @@ fn normalize_kind(raw_kind: &str, title: &str) -> String {
         "research" => "collect",
         "code" => "build",
         "review" => "verify",
+        "direct" | "quick" => "act",
         "collect" | "compare" | "analyze" | "design" | "build" | "test" | "draft" | "produce"
-        | "doc" | "verify" => kind.as_str(),
+        | "doc" | "verify" | "act" => kind.as_str(),
         _ => "",
     };
     if !canonical.is_empty() {
@@ -275,7 +283,9 @@ fn normalize_kind(raw_kind: &str, title: &str) -> String {
     }
     // Infer from the node title when the model omitted/typoed `kind`.
     let lower = title.to_lowercase();
-    if lower.contains("测试") || lower.contains("验证") {
+    if lower.contains("直接执行") || lower.contains("快速通道") {
+        "act".into()
+    } else if lower.contains("测试") || lower.contains("验证") {
         "test".into()
     } else if lower.contains("文档") || lower.contains("说明") || lower.contains("报告") {
         "doc".into()
@@ -372,6 +382,55 @@ fn build_decision(raw: &RawPlannerOutput, user_text: &str) -> Result<PlannerDeci
                 },
             })
         }
+        "act" => {
+            // Fast path: one direct worker session, no planner DAG split.
+            // Still runs as a 1-node RootWork so audit/工单/验收/持久化 stay uniform.
+            let instruction = raw
+                .instruction
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate(s, 4000))
+                .unwrap_or_else(|| {
+                    format!(
+                        "直接使用可用工具完成用户需求，并给出结论与证据。\n用户需求：{}",
+                        truncate(user_text.trim(), 3000)
+                    )
+                });
+            let plan_title = raw
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate(s, 80))
+                .unwrap_or_else(|| format!("直接执行：{}", truncate(user_text.trim(), 40)));
+            let acceptance = parse_planner_acceptance(raw.acceptance.as_deref(), user_text);
+            let plan = Plan {
+                title: plan_title,
+                acceptance,
+                max_parallel: 1,
+                nodes: vec![PlannedNode {
+                    key: "direct".into(),
+                    title: "直接执行".into(),
+                    description: "快速通道 act：单 Agent 直接执行，不拆 DAG".into(),
+                    instruction,
+                    kind: "act".into(),
+                    deps: vec![],
+                }],
+                source: "acp".into(),
+                rationale: rationale.clone(),
+                assumptions: assumptions.clone(),
+            };
+            validate_plan(&plan).map_err(|e| format!("plan DAG invalid: {e}"))?;
+            Ok(PlannerDecision::Plan {
+                plan,
+                meta: DecisionMeta {
+                    source: "acp".into(),
+                    rationale,
+                    assumptions,
+                },
+            })
+        }
         "plan" => {
             if raw.nodes.is_empty() {
                 return Err("decision=plan requires at least one node".into());
@@ -452,17 +511,21 @@ fn build_decision(raw: &RawPlannerOutput, user_text: &str) -> Result<PlannerDeci
                 .map(|s| truncate(s, 80))
                 .unwrap_or_else(|| format!("任务执行：{}", truncate(user_text.trim(), 40)));
             let acceptance = parse_planner_acceptance(raw.acceptance.as_deref(), user_text);
-            let max_parallel = raw.max_parallel.unwrap_or(2).clamp(1, 4);
-            let plan = Plan {
+            // Default 4; never let a low planner value serialize a DAG that has
+            // genuinely parallel ready nodes (lift to the DAG's parallel width).
+            let requested_parallel = raw.max_parallel.unwrap_or(4).clamp(1, 4);
+            let mut plan = Plan {
                 title: plan_title,
                 acceptance,
-                max_parallel,
+                max_parallel: requested_parallel,
                 nodes,
                 source: "acp".into(),
                 rationale: rationale.clone(),
                 assumptions: assumptions.clone(),
             };
             validate_plan(&plan).map_err(|e| format!("plan DAG invalid: {e}"))?;
+            let width = plan_parallel_width(&plan.nodes, 4);
+            plan.max_parallel = requested_parallel.max(width).clamp(1, 4);
             Ok(PlannerDecision::Plan {
                 plan,
                 meta: DecisionMeta {
@@ -473,7 +536,7 @@ fn build_decision(raw: &RawPlannerOutput, user_text: &str) -> Result<PlannerDeci
             })
         }
         other => Err(format!(
-            "unknown decision `{other}` (expected reply|confirm|plan)"
+            "unknown decision `{other}` (expected reply|confirm|act|plan)"
         )),
     }
 }
@@ -495,6 +558,7 @@ mod tests {
             reply: None,
             question: None,
             hints: vec![],
+            instruction: None,
             rationale: Some("拆成实现与文档两步".into()),
             assumptions: vec!["使用 Node.js".into()],
             title: Some("实现 Node 计算器".into()),
@@ -525,6 +589,60 @@ mod tests {
         }
     }
 
+    fn gateway_act_response() -> PlannerResponse {
+        PlannerResponse {
+            decision: "act".into(),
+            reply: None,
+            question: None,
+            hints: vec![],
+            instruction: Some("检查 ~/.ssh/config，对 ali/ten 执行非交互 ssh 试连并给出结论".into()),
+            rationale: Some("只读探测，单会话可完成".into()),
+            assumptions: vec![],
+            title: Some("SSH 连通性探测".into()),
+            acceptance: Some("auto".into()),
+            max_parallel: None,
+            nodes: vec![],
+            source: "acp:opencode".into(),
+            agent: Some("opencode".into()),
+            acp_session_id: Some("ses_act".into()),
+            trace: vec![],
+        }
+    }
+
+    #[test]
+    fn gateway_act_response_maps_to_single_direct_node() {
+        let decision = decision_from_gateway_response(gateway_act_response(), "能连上服务器吗")
+            .unwrap();
+        assert_eq!(decision.intent(), "plan"); // fast path executes as a 1-node Plan
+        match decision {
+            PlannerDecision::Plan { plan, meta } => {
+                assert_eq!(meta.source, "acp:opencode");
+                assert_eq!(plan.title, "SSH 连通性探测");
+                assert_eq!(plan.max_parallel, 1);
+                assert_eq!(plan.acceptance, AcceptancePolicy::Auto);
+                assert_eq!(plan.nodes.len(), 1);
+                assert_eq!(plan.nodes[0].key, "direct");
+                assert_eq!(plan.nodes[0].kind, "act");
+                assert_eq!(plan.nodes[0].deps, Vec::<String>::new());
+                assert!(plan.nodes[0].instruction.contains("ssh 试连"));
+            }
+            other => panic!("expected plan, got {other:?}"),
+        }
+
+        // Missing instruction falls back to the user's request text.
+        let mut sparse = gateway_act_response();
+        sparse.instruction = None;
+        sparse.title = None;
+        let decision = decision_from_gateway_response(sparse, "看看本机能不能连上").unwrap();
+        match decision {
+            PlannerDecision::Plan { plan, .. } => {
+                assert!(plan.nodes[0].instruction.contains("看看本机能不能连上"));
+                assert!(plan.title.starts_with("直接执行："));
+            }
+            other => panic!("expected plan, got {other:?}"),
+        }
+    }
+
     #[test]
     fn gateway_response_maps_plan_and_preserves_agent_source() {
         let decision =
@@ -541,6 +659,74 @@ mod tests {
                 assert_eq!(plan.nodes[0].key, "build_impl");
                 assert_eq!(plan.nodes[0].kind, "build");
                 assert_eq!(plan.nodes[1].deps, vec!["build_impl"]);
+            }
+            other => panic!("expected plan, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_max_parallel_defaults_to_four_and_lifts_to_dag_width() {
+        // Planner omitted max_parallel -> default 4.
+        let mut omitted = gateway_plan_response();
+        omitted.max_parallel = None;
+        match decision_from_gateway_response(omitted, "x").unwrap() {
+            PlannerDecision::Plan { plan, .. } => assert_eq!(plan.max_parallel, 4),
+            other => panic!("expected plan, got {other:?}"),
+        }
+
+        // Planner asked for 1, but two roots are parallel -> lifted to DAG width 2.
+        let mut parallel = gateway_plan_response();
+        parallel.max_parallel = Some(1);
+        parallel.nodes = vec![
+            PlannedNodeSpec {
+                key: "build_backend".into(),
+                title: "后端".into(),
+                description: "".into(),
+                instruction: "写 server.js".into(),
+                kind: "build".into(),
+                deps: vec![],
+            },
+            PlannedNodeSpec {
+                key: "build_frontend".into(),
+                title: "前端".into(),
+                description: "".into(),
+                instruction: "写 public/index.html".into(),
+                kind: "build".into(),
+                deps: vec![],
+            },
+            PlannedNodeSpec {
+                key: "write_tests".into(),
+                title: "测试".into(),
+                description: "".into(),
+                instruction: "写 tests 并运行".into(),
+                kind: "test".into(),
+                deps: vec!["build_backend".into()],
+            },
+            PlannedNodeSpec {
+                key: "deploy_config".into(),
+                title: "部署配置".into(),
+                description: "".into(),
+                instruction: "创建 deploy.json 并校验".into(),
+                kind: "verify".into(),
+                deps: vec!["build_backend".into(), "build_frontend".into()],
+            },
+            PlannedNodeSpec {
+                key: "write_readme".into(),
+                title: "文档".into(),
+                description: "".into(),
+                instruction: "写 README.md".into(),
+                kind: "doc".into(),
+                deps: vec!["deploy_config".into(), "write_tests".into()],
+            },
+        ];
+        match decision_from_gateway_response(parallel, "x").unwrap() {
+            PlannerDecision::Plan { plan, .. } => {
+                assert_eq!(plan_parallel_width(&plan.nodes, 4), 2);
+                assert_eq!(plan.max_parallel, 2);
+                assert_eq!(
+                    plan.nodes[3].deps,
+                    vec!["build_backend", "build_frontend"]
+                );
             }
             other => panic!("expected plan, got {other:?}"),
         }

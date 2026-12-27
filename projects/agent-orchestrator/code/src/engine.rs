@@ -38,6 +38,12 @@ pub async fn on_trigger(
         }
     }
     let text = trigger.text.trim().to_string();
+    // Make sure task records (roots.json) are reflected in the planner context
+    // board before building this turn's PlannerRequest.
+    state.recover_contexts().await;
+    // Snapshot the durable context journal BEFORE appending this request, so
+    // planner history can be rebuilt from it even if IM history was lost.
+    let journal_entries = state.conversation_journal(&trigger.conversation_id).await;
     // Record the human request on the shared context board before asking the
     // planner Agent, so the planner sees this request and earlier decisions /
     // worker results in prior turns.
@@ -55,6 +61,45 @@ pub async fn on_trigger(
         .await;
     let planner_def = state.catalog.planner().clone();
     let shared_context = state.conversation_context(&trigger.conversation_id).await;
+    // Merge IM history with the durable planner context journal: entries that
+    // are missing from IM history (e.g. after an IM data reset) are recovered
+    // from the orchestrator-owned journal.
+    let mut merged_history = trigger.history.clone();
+    let mut added_from_journal = 0usize;
+    let recent_journal: Vec<&super_agent_contracts::ContextEntry> =
+        journal_entries.iter().rev().take(40).collect();
+    for entry in recent_journal.into_iter().rev() {
+        let entry_text = entry.text.trim();
+        if entry_text.is_empty() {
+            continue;
+        }
+        let is_human = entry.author.starts_with("human");
+        let already = merged_history.iter().any(|turn| {
+            turn.text == entry_text
+                || turn.text.contains(entry_text)
+                || entry_text.contains(&turn.text)
+        });
+        if already {
+            continue;
+        }
+        merged_history.push(super_agent_contracts::HistoryTurn {
+            role: if is_human { "human" } else { "agent" }.into(),
+            speaker: if is_human {
+                trigger.requester_name.clone()
+            } else {
+                entry.author.clone()
+            },
+            text: entry_text.to_string(),
+        });
+        added_from_journal += 1;
+        if added_from_journal >= 15 {
+            break;
+        }
+    }
+    if merged_history.len() > 45 {
+        let excess = merged_history.len() - 45;
+        merged_history.drain(0..excess);
+    }
     let planner_request = PlannerRequest {
         conversation_id: trigger.conversation_id.clone(),
         conversation_kind: trigger.conversation_kind.clone(),
@@ -62,7 +107,7 @@ pub async fn on_trigger(
         requester_id: trigger.requester_id.clone(),
         requester_name: trigger.requester_name.clone(),
         text: text.clone(),
-        history: trigger.history.clone(),
+        history: merged_history,
         agent: Some(planner_def.agent.clone()),
         model: planner_def.model.clone(),
         instructions: (!planner_def.instructions.trim().is_empty())
@@ -203,6 +248,9 @@ pub async fn on_trigger(
         }
         PlannerDecision::Plan { plan, meta } => {
             validate_plan(&plan).map_err(|e| format!("invalid plan: {e}"))?;
+            // Fast path: planner decision=act is mapped to a single direct node
+            // (`kind=act`, no DAG split) but keeps the same RootWork/ticket/audit flow.
+            let direct_mode = plan.nodes.len() == 1 && plan.nodes[0].kind == "act";
             let plan_source = if plan.source.trim().is_empty() {
                 meta.source.clone()
             } else {
@@ -241,7 +289,8 @@ pub async fn on_trigger(
                 "plan.decided",
                 None,
                 json!({
-                    "decision": "plan",
+                    "decision": if direct_mode { "act" } else { "plan" },
+                    "execution_mode": if direct_mode { "act" } else { "dag" },
                     "source": plan_source,
                     "agent_runtime": planner_runtime,
                     "agent": planner_agent,
@@ -282,6 +331,9 @@ pub async fn on_trigger(
                     attempt: 0,
                     result: None,
                     last_error: None,
+                    started_at: None,
+                    finished_at: None,
+                    duration_ms: None,
                 })
                 .collect();
             let node_count = nodes.len();
@@ -314,9 +366,13 @@ pub async fn on_trigger(
                 revision_note: None,
                 rejection_reason: None,
                 shared_context: shared_context.clone(),
+                started_at: Some(now.clone()),
+                finished_at: None,
+                duration_ms: None,
                 created_at: now.clone(),
                 updated_at: now,
             };
+            root.mark_started();
             // Root snapshot keeps the whole shared context, including this plan.
             context_board::push_limited(&mut root.shared_context, plan_entry.clone());
             // Materialize the DAG into the 工单 component (root ticket + child
@@ -343,6 +399,7 @@ pub async fn on_trigger(
                     "title": plan.title,
                     "acceptance": plan.acceptance.as_str(),
                     "nodes": node_count,
+                    "execution_mode": if direct_mode { "act" } else { "dag" },
                     "plan_source": plan_source,
                     "ticket_code": root_ticket_code,
                 }),
@@ -350,12 +407,20 @@ pub async fn on_trigger(
             .await;
 
             let planner_label = format!("acp:{planner_agent}");
-            let initial_text = format!(
-                "收到需求，已由 planner agent（{planner_label}）动态拆解为 {node_count} 个步骤并开始调度 Agent worker 执行（验收策略：{}，并行上限：{}）。",
-                plan.acceptance.as_str(),
-                plan.max_parallel
-            );
+            let initial_text = if direct_mode {
+                format!(
+                    "收到需求，已由 planner agent（{planner_label}）判定为可直接执行（快速通道 act），正在调用 Agent worker 直接完成并回报结论（不拆 DAG；验收策略：{}）。",
+                    plan.acceptance.as_str()
+                )
+            } else {
+                format!(
+                    "收到需求，已由 planner agent（{planner_label}）动态拆解为 {node_count} 个步骤并开始调度 Agent worker 执行（验收策略：{}，并行上限：{}）。",
+                    plan.acceptance.as_str(),
+                    plan.max_parallel
+                )
+            };
             let initial_text = match root_ticket_code.as_deref() {
+                Some(code) if direct_mode => format!("{initial_text}\n已在工单组件创建工单 {code}。"),
                 Some(code) => format!(
                     "{initial_text}\n已在工单组件创建根工单 {code} 与 {node_count} 个子工单（blocks 依赖边构成 DAG）。"
                 ),
@@ -381,7 +446,7 @@ pub async fn on_trigger(
             ensure_root_running(state, &root_id).await;
             TriggerResponse {
                 accepted: true,
-                intent: "plan".into(),
+                intent: if direct_mode { "act".into() } else { "plan".into() },
                 root_work_item_id: Some(root_id),
             }
         }
@@ -399,6 +464,7 @@ pub async fn on_action(state: &AppState, action: AgentAction) -> Result<ActionRe
         "accept" => accept_delivery(state, action).await,
         "reject" => reject_delivery(state, action).await,
         "cancel" => cancel_root(state, action).await,
+        "retry" => retry_failed_root(state, action).await,
         other => Err(format!("unsupported action: {other}")),
     }
 }
@@ -481,15 +547,14 @@ async fn run_root(state: &AppState, root_id: &str) -> Result<(), String> {
             if root.state != RootState::Running {
                 return Ok(());
             }
+            root.ensure_lifecycle_timestamps();
             for key in &dispatch {
                 let node = root
                     .nodes
                     .iter_mut()
                     .find(|n| &n.key == key)
                     .ok_or_else(|| format!("node {key} not found"))?;
-                node.status = NodeStatus::Running;
-                node.attempt += 1;
-                node.last_error = None;
+                node.begin_attempt();
                 started_events.push((node.key.clone(), node.id.clone(), node.attempt));
             }
             for key in &dispatch {
@@ -622,8 +687,8 @@ async fn run_root(state: &AppState, root_id: &str) -> Result<(), String> {
                                 "checks": result.checks.clone(),
                             }),
                         ));
-                        node.status = NodeStatus::Done;
                         node.last_error = None;
+                        node.finish_attempt(NodeStatus::Done);
                         node.result = Some(result);
                     }
                     Err(err) => {
@@ -635,8 +700,12 @@ async fn run_root(state: &AppState, root_id: &str) -> Result<(), String> {
                             context_board::node_failed_text(node.attempt, final_failure, &err),
                         ));
                         node.last_error = Some(err.clone());
+                        node.finish_attempt(if final_failure {
+                            NodeStatus::Failed
+                        } else {
+                            NodeStatus::Pending
+                        });
                         if final_failure {
-                            node.status = NodeStatus::Failed;
                             ticket_updates.push((
                                 node.id.clone(),
                                 "mark_failed",
@@ -653,7 +722,6 @@ async fn run_root(state: &AppState, root_id: &str) -> Result<(), String> {
                                 "error": err,
                             }));
                         } else {
-                            node.status = NodeStatus::Pending;
                             retries_scheduled = true;
                             ticket_updates.push((
                                 node.id.clone(),
@@ -885,6 +953,7 @@ async fn finalize_root(state: &AppState, root_id: &str) -> Result<(), String> {
                 reason,
             });
         } else {
+            let direct_mode = root.nodes.len() == 1 && root.nodes[0].kind == "act";
             let mut artifacts: Vec<ArtifactMeta> = Vec::new();
             let mut checks: Vec<CheckResult> = Vec::new();
             let mut node_summaries: Vec<NodeSummary> = Vec::new();
@@ -912,10 +981,11 @@ async fn finalize_root(state: &AppState, root_id: &str) -> Result<(), String> {
             }
             if deliverable_summary.is_none() {
                 // Custom LLM-planned DAGs may not use the conventional `doc` kind;
-                // fall back to the last node that actually produced files.
+                // fall back to the last node that actually produced files, then to
+                // the last node's summary (e.g. fast-path `act` nodes without files).
                 deliverable_summary = root.nodes.iter().rev().find_map(|node| {
                     node.result.as_ref().and_then(|result| {
-                        (!result.artifacts.is_empty()).then(|| result.summary.clone())
+                        (!result.artifacts.is_empty() || direct_mode).then(|| result.summary.clone())
                     })
                 });
             }
@@ -926,17 +996,23 @@ async fn finalize_root(state: &AppState, root_id: &str) -> Result<(), String> {
                     detail: format!("{} 个节点均已完成并提交结果", root.nodes.len()),
                 });
             }
-            let summary = format!(
-                "{}{}共完成 {} 个节点，产出 {} 个交付产物。",
-                deliverable_summary.unwrap_or_else(|| root.title.clone()),
-                if root.revision_note.is_some() {
-                    "（已按驳回意见修订）"
-                } else {
-                    ""
-                },
-                root.nodes.len(),
-                artifacts.len()
-            );
+            let summary = if direct_mode {
+                deliverable_summary
+                    .clone()
+                    .unwrap_or_else(|| root.title.clone())
+            } else {
+                format!(
+                    "{}{}共完成 {} 个节点，产出 {} 个交付产物。",
+                    deliverable_summary.unwrap_or_else(|| root.title.clone()),
+                    if root.revision_note.is_some() {
+                        "（已按驳回意见修订）"
+                    } else {
+                        ""
+                    },
+                    root.nodes.len(),
+                    artifacts.len()
+                )
+            };
             root.bundle = Some(DeliveryBundle {
                 summary: summary.clone(),
                 artifacts,
@@ -953,6 +1029,7 @@ async fn finalize_root(state: &AppState, root_id: &str) -> Result<(), String> {
                     root.state = RootState::Closed;
                     root.acceptance_state = AcceptanceState::Accepted;
                     root.acceptance_by = Some("bfa:auto".into());
+                    root.mark_finished();
                     acceptance_entry = Some(context_board::make_entry(
                         "system",
                         "acceptance",
@@ -967,6 +1044,7 @@ async fn finalize_root(state: &AppState, root_id: &str) -> Result<(), String> {
                     root.state = RootState::Closed;
                     root.acceptance_state = AcceptanceState::Accepted;
                     root.acceptance_by = Some("bfa:rule:checks-passed".into());
+                    root.mark_finished();
                     acceptance_entry = Some(context_board::make_entry(
                         "system",
                         "acceptance",
@@ -984,7 +1062,11 @@ async fn finalize_root(state: &AppState, root_id: &str) -> Result<(), String> {
             } else {
                 "delivery_bundle"
             };
-            let text = root.delivery_summary();
+            let text = if direct_mode && root.state == RootState::Closed {
+                summary.clone()
+            } else {
+                root.delivery_summary()
+            };
             let delivery_card = root.delivery_card_message();
             delivery_plan = Some(DeliveryDispatch::Delivery {
                 root_id: root.id.clone(),
@@ -1118,7 +1200,7 @@ async fn fail_root(state: &AppState, root_id: &str, reason: &str) {
             return;
         }
         root.state = RootState::Failed;
-        root.updated_at = now_iso();
+        root.mark_finished();
         (
             root.conversation_id.clone(),
             root.card_message_id.clone(),
@@ -1171,7 +1253,7 @@ async fn accept_delivery(state: &AppState, action: AgentAction) -> Result<Action
         root.state = RootState::Closed;
         root.acceptance_state = AcceptanceState::Accepted;
         root.acceptance_by = Some(format!("user:{}", action.user_name));
-        root.updated_at = now_iso();
+        root.mark_finished();
         (
             root.conversation_id.clone(),
             root.card_message_id.clone(),
@@ -1294,6 +1376,7 @@ async fn reject_delivery(state: &AppState, action: AgentAction) -> Result<Action
         root.rejection_reason = Some(reason.clone());
         root.revision_note = Some(reason.clone());
         root.bundle = None;
+        root.mark_started();
         // Re-run every node that produced artifacts, every verification node,
         // and all their descendants. Pure analysis/research nodes without
         // artifacts stay valid because the DAG edges never change.
@@ -1328,6 +1411,9 @@ async fn reject_delivery(state: &AppState, action: AgentAction) -> Result<Action
                 node.result = None;
                 node.attempt = 0;
                 node.last_error = None;
+                node.started_at = None;
+                node.finished_at = None;
+                node.duration_ms = None;
             }
         }
         root.updated_at = now_iso();
@@ -1391,6 +1477,85 @@ async fn reject_delivery(state: &AppState, action: AgentAction) -> Result<Action
     })
 }
 
+/// Manually retry a failed root: reset failed nodes to pending (attempt=0) and
+/// let the scheduler re-run them. Automatic node retries (`ORCH_MAX_ATTEMPTS`)
+/// happen before a root ever reaches `failed`.
+async fn retry_failed_root(state: &AppState, action: AgentAction) -> Result<ActionResult, String> {
+    let (conv, work_msg, work_card, root_id, reset_ticket_ids) = {
+        let mut roots = state.roots.write().await;
+        let root = roots
+            .get_mut(&action.root_work_item_id)
+            .ok_or_else(|| "task not found".to_string())?;
+        if root.state != RootState::Failed {
+            return Err("只有失败的任务可以重试".into());
+        }
+        root.state = RootState::Running;
+        root.acceptance_state = AcceptanceState::NotRequired;
+        root.mark_started();
+        let mut reset_ids = Vec::new();
+        for node in &mut root.nodes {
+            if node.status == NodeStatus::Failed {
+                reset_ids.push(node.id.clone());
+                node.status = NodeStatus::Pending;
+                node.result = None;
+                node.attempt = 0;
+                node.last_error = None;
+                node.started_at = None;
+                node.finished_at = None;
+                node.duration_ms = None;
+            }
+        }
+        (
+            root.conversation_id.clone(),
+            root.card_message_id.clone(),
+            root.work_card(),
+            root.id.clone(),
+            reset_ids,
+        )
+    };
+    state.persist_roots().await;
+    crate::workitems::sync_root(state, &root_id).await;
+    state
+        .append_root_context(
+            &root_id,
+            context_board::make_entry(
+                format!("human:{}", action.user_id),
+                "retry",
+                None,
+                format!("{} 触发失败任务重试。", action.user_name),
+            ),
+        )
+        .await;
+    for ticket_id in &reset_ticket_ids {
+        crate::workitems::reset_node(state, &root_id, ticket_id).await;
+    }
+    record_event(
+        state,
+        "root.retried",
+        Some(&root_id),
+        json!({
+            "user_id": action.user_id,
+            "user_name": action.user_name,
+            "reset_nodes": reset_ticket_ids.len()
+        }),
+    )
+    .await;
+    push_progress(
+        state,
+        &root_id,
+        &conv,
+        work_msg.as_deref(),
+        "已触发重试，重新调度失败节点。",
+        Card::Work(work_card),
+    )
+    .await;
+    ensure_root_running(state, &root_id).await;
+    Ok(ActionResult {
+        ok: true,
+        message: "已触发重试".into(),
+    })
+}
+
 async fn cancel_root(state: &AppState, action: AgentAction) -> Result<ActionResult, String> {
     let (conv, work_msg, work_card, title, root_id, cancelled_tickets) = {
         let mut roots = state.roots.write().await;
@@ -1405,11 +1570,19 @@ async fn cancel_root(state: &AppState, action: AgentAction) -> Result<ActionResu
         }
         root.state = RootState::Cancelled;
         root.acceptance_state = AcceptanceState::NotRequired;
-        root.updated_at = now_iso();
+        root.mark_finished();
+        let now = now_iso();
         let mut cancelled_tickets: Vec<(String, u32)> = Vec::new();
         for node in &mut root.nodes {
             if matches!(node.status, NodeStatus::Pending | NodeStatus::Running) {
                 node.status = NodeStatus::Cancelled;
+                node.finished_at = Some(now.clone());
+                if node.duration_ms.is_none() {
+                    node.duration_ms = Some(crate::domain::duration_between_ms(
+                        node.started_at.as_deref(),
+                        Some(now.as_str()),
+                    ));
+                }
                 cancelled_tickets.push((node.id.clone(), node.attempt));
             }
         }

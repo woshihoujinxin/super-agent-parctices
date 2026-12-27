@@ -42,10 +42,14 @@ impl AppState {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        let base = public_base_url.trim_end_matches('/').to_string();
         let mut map = HashMap::new();
-        for meta in metas {
+        for mut meta in metas {
             let file = dir.join(format!("{}.blob", meta.id));
             if let Ok(content) = std::fs::read_to_string(file) {
+                // Keep download URLs valid when the public base URL changes
+                // (e.g. switching from 127.0.0.1 to a LAN address).
+                meta.url = format!("{base}/api/artifacts/{}/download", meta.id);
                 map.insert(meta.id.clone(), StoredArtifact { meta, content });
             }
         }

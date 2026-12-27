@@ -477,6 +477,7 @@ mod tests {
             reply: Some("hi".into()),
             question: None,
             hints: vec![],
+            instruction: None,
             rationale: None,
             assumptions: vec![],
             title: None,

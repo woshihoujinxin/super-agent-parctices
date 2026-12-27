@@ -7,8 +7,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use super_agent_contracts::{
     AcceptanceInfo, ArtifactMeta, Card, CheckResult, DeliveryCard, NodeCard, ToolTraceStep,
-    WorkCard,
+    WorkCard, now_iso,
 };
+
+/// Parse an RFC3339 timestamp into Unix milliseconds.
+pub fn parse_iso_ms(text: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|dt| dt.timestamp_millis())
+}
+
+/// Elapsed milliseconds between two RFC3339 timestamps (saturating at 0).
+pub fn duration_between_ms(start: Option<&str>, end: Option<&str>) -> u64 {
+    match (start.and_then(parse_iso_ms), end.and_then(parse_iso_ms)) {
+        (Some(a), Some(b)) if b >= a => (b - a) as u64,
+        _ => 0,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -82,6 +97,43 @@ pub struct Plan {
     /// Assumptions the planner made (recorded for audit / later review).
     #[serde(default)]
     pub assumptions: Vec<String>,
+}
+
+/// DAG parallel width: the maximum number of nodes on the same dependency
+/// level (longest-path depth from roots), clamped to `1..=cap`.
+pub fn plan_parallel_width(nodes: &[PlannedNode], cap: u32) -> u32 {
+    fn depth_of<'a>(
+        key: &'a str,
+        nodes: &'a [PlannedNode],
+        memo: &mut HashMap<&'a str, u32>,
+    ) -> u32 {
+        if let Some(&d) = memo.get(key) {
+            return d;
+        }
+        let Some(node) = nodes.iter().find(|n| n.key == key) else {
+            return 0;
+        };
+        let d = node
+            .deps
+            .iter()
+            .map(|dep| depth_of(dep.as_str(), nodes, memo).saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        memo.insert(key, d);
+        d
+    }
+    let mut memo: HashMap<&str, u32> = HashMap::new();
+    let mut levels: HashMap<u32, u32> = HashMap::new();
+    for node in nodes {
+        let d = depth_of(node.key.as_str(), nodes, &mut memo);
+        *levels.entry(d).or_insert(0) += 1;
+    }
+    levels
+        .values()
+        .copied()
+        .max()
+        .unwrap_or(1)
+        .clamp(1, cap.max(1))
 }
 
 /// Validate DAG structure: unique keys, known dependencies, no cycles.
@@ -218,6 +270,35 @@ pub struct WorkNode {
     pub attempt: u32,
     pub result: Option<NodeResult>,
     pub last_error: Option<String>,
+    /// RFC3339 start time of the current / latest attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    /// RFC3339 finish time of the latest attempt (done / failed / retry).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    /// Duration of the latest finished attempt in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+impl WorkNode {
+    /// Transition Pending -> Running for a new attempt, recording start time.
+    pub fn begin_attempt(&mut self) {
+        self.status = NodeStatus::Running;
+        self.attempt += 1;
+        self.last_error = None;
+        self.started_at = Some(now_iso());
+        self.finished_at = None;
+        self.duration_ms = None;
+    }
+
+    /// Finish the current attempt (Done / Failed / Pending for scheduled retry).
+    pub fn finish_attempt(&mut self, status: NodeStatus) {
+        let now = now_iso();
+        self.duration_ms = Some(duration_between_ms(self.started_at.as_deref(), Some(&now)));
+        self.finished_at = Some(now);
+        self.status = status;
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -272,8 +353,52 @@ pub struct RootWork {
     /// plan, prior node results/failures, human rejection feedback).
     #[serde(default)]
     pub shared_context: Vec<super_agent_contracts::ContextEntry>,
+    /// RFC3339 time when the task first started running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    /// RFC3339 terminal time (closed / cancelled / failed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    /// Total wall-clock duration between start and terminal state (ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+impl RootWork {
+    pub fn ensure_lifecycle_timestamps(&mut self) {
+        if self.started_at.is_none() {
+            self.started_at = Some(self.created_at.clone());
+        }
+    }
+
+    /// Mark the task as actively running (creation / retry / rework).
+    pub fn mark_started(&mut self) {
+        self.ensure_lifecycle_timestamps();
+        self.finished_at = None;
+        self.duration_ms = None;
+        self.updated_at = now_iso();
+    }
+
+    /// Mark a terminal transition (closed / cancelled / failed) with timing.
+    pub fn mark_finished(&mut self) {
+        self.ensure_lifecycle_timestamps();
+        let now = now_iso();
+        self.finished_at = Some(now.clone());
+        self.duration_ms = Some(duration_between_ms(self.started_at.as_deref(), Some(&now)));
+        self.updated_at = now;
+    }
+
+    /// Elapsed milliseconds up to now (or up to `finished_at` when terminal).
+    pub fn elapsed_ms_now(&self) -> u64 {
+        let now = now_iso();
+        let end = self.finished_at.as_deref().unwrap_or(now.as_str());
+        duration_between_ms(
+            self.started_at.as_deref().or(Some(self.created_at.as_str())),
+            Some(end),
+        )
+    }
 }
 
 impl RootWork {
@@ -379,6 +504,37 @@ impl RootWork {
             },
             node_count: self.nodes.len(),
             rejection_reason: self.rejection_reason.clone(),
+            deployment: self.latest_deployment(),
+        })
+    }
+
+    /// Latest deployment recorded in node outputs (`NodeResult.output.deployment`
+    /// from gateway `deploy.json` handling), if any node deployed a service.
+    pub fn latest_deployment(&self) -> Option<super_agent_contracts::DeploymentInfo> {
+        let value = self.nodes.iter().rev().find_map(|node| {
+            node.result
+                .as_ref()
+                .and_then(|result| result.output.get("deployment"))
+                .filter(|deployment| deployment.is_object())
+        })?;
+        let text = |key: &str| {
+            value
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        Some(super_agent_contracts::DeploymentInfo {
+            name: text("name").unwrap_or_else(|| "deployed service".into()),
+            status: text("status").unwrap_or_else(|| "unknown".into()),
+            url: text("url"),
+            health_url: text("health_url"),
+            port: value
+                .get("port")
+                .and_then(|v| v.as_u64())
+                .and_then(|p| u16::try_from(p).ok()),
+            detail: text("detail"),
         })
     }
 
@@ -498,6 +654,26 @@ mod tests {
     }
 
     #[test]
+    fn plan_parallel_width_counts_widest_level() {
+        let plan = sample_plan();
+        assert_eq!(plan_parallel_width(&plan.nodes, 4), 2);
+        let serial = vec![
+            node("a", "A", "build", &[]),
+            node("b", "B", "test", &["a"]),
+            node("c", "C", "doc", &["b"]),
+        ];
+        assert_eq!(plan_parallel_width(&serial, 4), 1);
+        let wide = vec![
+            node("a", "A", "build", &[]),
+            node("b", "B", "build", &[]),
+            node("c", "C", "build", &[]),
+            node("d", "D", "doc", &["a", "b", "c"]),
+        ];
+        assert_eq!(plan_parallel_width(&wide, 4), 3);
+        assert_eq!(plan_parallel_width(&wide, 2), 2);
+    }
+
+    #[test]
     fn ready_nodes_respect_dependencies() {
         let plan = sample_plan();
         let now = now_iso();
@@ -531,6 +707,9 @@ mod tests {
                     attempt: 0,
                     result: None,
                     last_error: None,
+                    started_at: None,
+                    finished_at: None,
+                    duration_ms: None,
                 })
                 .collect(),
             plan_source: plan.source.clone(),
@@ -543,6 +722,9 @@ mod tests {
             revision_note: None,
             rejection_reason: None,
             shared_context: vec![],
+            started_at: None,
+            finished_at: None,
+            duration_ms: None,
             created_at: now.clone(),
             updated_at: now,
         };
@@ -571,5 +753,35 @@ mod tests {
         assert!(card.plan_rationale.is_some());
         assert_eq!(card.nodes[3].tool_steps, 1);
         assert_eq!(card.nodes[3].trace[0].tool, "read_file");
+
+        // Delivery card surfaces the latest deployment (URL/health/port) from node outputs.
+        root.bundle = Some(DeliveryBundle {
+            summary: "done".into(),
+            artifacts: vec![],
+            checks: vec![],
+            node_summaries: vec![],
+        });
+        root.nodes[2].result = Some(NodeResult {
+            summary: "deployed".into(),
+            output: json!({
+                "deployment": {
+                    "name": "todolist",
+                    "status": "healthy",
+                    "url": "http://127.0.0.1:18420",
+                    "health_url": "http://127.0.0.1:18420/api/health",
+                    "port": 18420,
+                    "detail": "health OK"
+                }
+            }),
+            artifacts: vec![],
+            checks: vec![],
+            trace: vec![],
+        });
+        let delivery = root.delivery_card().expect("delivery card");
+        let deployment = delivery.deployment.expect("deployment info");
+        assert_eq!(deployment.name, "todolist");
+        assert_eq!(deployment.status, "healthy");
+        assert_eq!(deployment.url.as_deref(), Some("http://127.0.0.1:18420"));
+        assert_eq!(deployment.port, Some(18420));
     }
 }

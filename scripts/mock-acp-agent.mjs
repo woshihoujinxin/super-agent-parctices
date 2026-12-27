@@ -103,6 +103,19 @@ function plannerDecision(message) {
   let title;
   let nodes;
 
+  // Fast path: probe/check/diagnose requests are executed directly by one
+  // worker session (decision=act), without splitting into a DAG.
+  if (/探测|试连|连通性|能连上|ssh.*(是否|能否|连通|配置)|检查.*(端口|服务|连接|是否可达)/i.test(message)) {
+    return {
+      decision: "act",
+      title: `直接执行：${topic}`,
+      instruction: `直接使用可用工具完成用户需求，给出结论、关键证据与未覆盖/风险；不要为了凑产物写文件或报告。原始需求：${message}`,
+      acceptance: "auto",
+      rationale: "mock ACP planner：探测/检查类任务走 act 快速通道直接执行，不拆 DAG",
+      assumptions: [],
+    };
+  }
+
   if (/调研|对比报告|对比.*报告|研究|分析.*框架/.test(message)) {
     title = `调研与报告：${topic}`;
     nodes = [
@@ -250,6 +263,22 @@ function workerReport(prompt) {
   );
   const revision = revisionRaw && revisionRaw !== "无" ? revisionRaw : "";
 
+  if (kind === "act" || key === "act" || key === "direct") {
+    return {
+      key,
+      deliverable: false,
+      files: [],
+      summary: `直接执行完成：已用工具完成用户需求并给出结论与证据（mock act，attempt ${attempt}）`,
+      checks: [
+        {
+          name: "快速通道执行完成",
+          passed: true,
+          detail: `act 直接执行，不强制文件产物（attempt ${attempt}）`,
+        },
+      ],
+    };
+  }
+
   const deliverable =
     ["draft", "produce", "doc"].includes(kind) || ["draft", "produce", "doc"].includes(key);
   const files = [];
@@ -316,7 +345,10 @@ async function handleWorker(sessionId, cwd, prompt) {
     n += 1;
     toolCall(sessionId, `${sessionId}_call_${n}`, "write_file", `write_file ${file.name}`, "edit");
   }
-  if (report.files.length < 2) {
+  if (report.files.length === 0) {
+    n += 1;
+    toolCall(sessionId, `${sessionId}_call_${n}`, "shell", "act 直接执行（mock）", "shell");
+  } else if (report.files.length < 2) {
     n += 1;
     const name = report.files[0].name;
     toolCall(sessionId, `${sessionId}_call_${n}`, "read_file", `read_file ${name}`, "read");

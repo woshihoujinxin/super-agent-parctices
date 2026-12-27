@@ -7,13 +7,14 @@ Acceptance E2E for the full closed loop in a GROUP CHAT:
   artifacts, gateway deployment health, Web page, CRUD API and SQLite rows.
 
 Usage:
-  pwsh scripts/verify-todolist.ps1 -NoBuild            # run + cleanup at the end
-  pwsh scripts/verify-todolist.ps1 -NoBuild -KeepAlive # keep stack + deployed app running
+  pwsh scripts/verify-todolist.ps1 -NoBuild            # run; keep stack + deployed app running and print access links
+  pwsh scripts/verify-todolist.ps1 -NoBuild -StopAfter # stop stack + deployed app at the end
 Requires `opencode` installed/authenticated. Takes several minutes (real agents).
 #>
 param(
   [switch]$NoBuild,
-  [switch]$KeepAlive,
+  [switch]$StopAfter,
+  [switch]$KeepAlive, # legacy flag; keeping the stack alive is now the default
   [int]$StepDelayMs = 80
 )
 
@@ -44,24 +45,32 @@ try {
   node scripts/todolist-e2e.mjs
   $code = $LASTEXITCODE
 } finally {
-  if (-not $KeepAlive) {
-    # Stop any locally deployed app processes recorded by the gateway first.
-    try {
-      $deps = (Invoke-RestMethod http://127.0.0.1:8085/api/deployments -TimeoutSec 3).deployments
-      foreach ($dep in @($deps)) {
-        if ($dep -and $dep.root_id) {
-          try {
-            Invoke-RestMethod -Method Post "http://127.0.0.1:8085/api/deployments/$($dep.root_id)/stop" -TimeoutSec 5 | Out-Null
-          } catch { }
-        }
-      }
-    } catch { }
+  if ($StopAfter) {
     & (Join-Path $PSScriptRoot "stop-all.ps1") -Quiet
   }
 }
 
 if ($code -ne 0) { exit $code }
-Write-Host "[verify-todolist] group-chat TodoList build + deploy E2E passed"
-if ($KeepAlive) {
-  Write-Host "[verify-todolist] kept alive: IM http://127.0.0.1:8081 · deployed app http://127.0.0.1:18420"
+$lanIp = $env:SUPER_AGENT_LAN_IP
+if (-not $lanIp) {
+  try {
+    $candidates = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop |
+      Where-Object {
+        $_.IPAddress -notlike "127.*" -and
+        $_.IPAddress -notlike "169.254.*" -and
+        $_.PrefixOrigin -ne "WellKnown" -and
+        $_.InterfaceAlias -notmatch 'vEthernet|WSL|Hyper-V|VMware|VMnet|VirtualBox|Docker|Loopback|TAP|TUN'
+      }
+    $lanIp = ($candidates | Where-Object { $_.IPAddress -like "192.168.*" } | Sort-Object InterfaceMetric | Select-Object -First 1 -ExpandProperty IPAddress)
+    if (-not $lanIp) {
+      $lanIp = ($candidates | Sort-Object InterfaceMetric | Select-Object -First 1 -ExpandProperty IPAddress)
+    }
+  } catch { $lanIp = $null }
 }
+$webLan = if ($lanIp) { "http://${lanIp}:8081" } else { "http://127.0.0.1:8081" }
+$appLan = if ($lanIp) { "http://${lanIp}:18420" } else { "http://127.0.0.1:18420" }
+Write-Host "[verify-todolist] group-chat TodoList build + deploy E2E passed"
+Write-Host "[verify-todolist] services are RUNNING - open directly:"
+Write-Host "[verify-todolist]   平台 Web / 群聊: http://127.0.0.1:8081   LAN: $webLan"
+Write-Host "[verify-todolist]   TodoList 应用:   http://127.0.0.1:18420  LAN: $appLan"
+Write-Host "[verify-todolist] stop later with: pwsh scripts/stop-all.ps1"

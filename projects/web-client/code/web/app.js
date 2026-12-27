@@ -9,10 +9,31 @@
     messages: {}, // conversationId -> ChatMessage[]
     activeConvId: null,
     selectedRootId: null,
+    selectedNodeKey: null,
     followLatest: true,
     ws: null,
     modalMode: "group",
     unread: new Set(),
+    instanceId: null,
+    // Live runtime overview (polled from /api/runtime)
+    runtime: null,
+    runtimeError: null,
+    runtimeInFlight: false,
+    runtimeModalOpen: false,
+    rtSelected: null, // { rootId, key } selected DAG node inside runtime overlay
+    ticketGraphs: {},
+    ticketLoading: {},
+    dagZoom: { insp: 1, rt: 1, replay: 1 },
+    dagDraggedAt: 0,
+    rtView: "tasks", // tasks | agents | replay
+    rtAgentFilter: "all",
+    rtHistory: null, // { rootId, loading, error, events, runs, fetchedAt }
+    replayRootId: null,
+    replayRootPinned: false, // true only after the user picks a task in the replay dropdown
+    replayIndex: null,
+    replayPlaying: false,
+    replayTimer: null,
+    replayNodeKey: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -145,6 +166,7 @@
       state.users = boot.users || [];
       state.conversations = boot.conversations || [];
       state.messages = boot.recent_messages || {};
+      state.instanceId = boot.instance_id || null;
       renderConvList();
       connectWs();
       const preferred =
@@ -156,6 +178,13 @@
         renderMessages();
         renderInspector();
       }
+      refreshRuntime();
+      setInterval(() => {
+        if (!document.hidden) refreshRuntime();
+      }, 1200);
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) refreshRuntime();
+      });
     } catch (err) {
       console.error(err);
       $("messages").innerHTML = `<div class="empty-chat"><div class="big-emoji">⚠️</div><h3>无法连接 IM 服务</h3><p>${escapeHtml(err.message)}</p></div>`;
@@ -189,8 +218,61 @@
     };
   }
 
+  async function resyncFromBootstrap(showToast) {
+    try {
+      const boot = await api("/api/bootstrap");
+      state.me = boot.me || state.me;
+      state.users = boot.users || [];
+      state.conversations = boot.conversations || [];
+      state.messages = boot.recent_messages || {};
+      const changed = boot.instance_id && state.instanceId && boot.instance_id !== state.instanceId;
+      state.instanceId = boot.instance_id || state.instanceId;
+      state.selectedRootId = null;
+      state.selectedNodeKey = null;
+      state.rtSelected = null;
+      state.replayRootPinned = false;
+      state.replayRootId = null;
+      state.rtHistory = null;
+      state.replayIndex = null;
+      state.replayNodeKey = null;
+      stopReplay();
+      state.ticketGraphs = {};
+      const conv = state.conversations.find((c) => c.id === state.activeConvId) ||
+        state.conversations.find((c) => c.id === "c_agent") ||
+        state.conversations[0];
+      if (conv) {
+        state.activeConvId = conv.id;
+        state.selectedRootId = latestRootInConversation(conv.id);
+        renderConvList();
+        renderHeader();
+        renderMessages();
+        renderQuickPrompts();
+        renderInspector();
+      } else {
+        renderConvList();
+        renderMessages();
+        renderInspector();
+      }
+      refreshRuntime();
+      if (showToast && changed) toast("检测到服务端重启 / 数据重载，已同步最新会话状态");
+    } catch (err) {
+      console.warn("bootstrap resync failed", err);
+    }
+  }
+
   function handleEvent(evt) {
     if (!evt || !evt.type) return;
+    if (evt.type === "hello") {
+      const remote = evt.data && evt.data.instance_id;
+      if (remote) {
+        if (!state.instanceId) {
+          state.instanceId = remote;
+        } else if (remote !== state.instanceId) {
+          resyncFromBootstrap(true);
+        }
+      }
+      return;
+    }
     if (evt.type === "conversation.created") {
       upsertConversation(evt.data);
       return;
@@ -228,6 +310,7 @@
         if (isNew && state.followLatest) state.selectedRootId = msg.card.root_id;
         renderMessages();
         renderInspector();
+        refreshRuntime();
       } else if (isNew) {
         renderMessages();
       }
@@ -243,6 +326,7 @@
     state.activeConvId = id;
     state.unread.delete(id);
     state.followLatest = true;
+    state.selectedNodeKey = null;
     state.selectedRootId = latestRootInConversation(id);
     renderConvList();
     renderHeader();
@@ -493,6 +577,43 @@
       </div>`;
   }
 
+  function lanAwareUrl(raw) {
+    if (!raw) return "";
+    try {
+      const u = new URL(raw, window.location.origin);
+      const host = window.location.hostname;
+      if (
+        (u.hostname === "127.0.0.1" || u.hostname === "localhost") &&
+        host &&
+        host !== "127.0.0.1" &&
+        host !== "localhost"
+      ) {
+        u.hostname = host;
+      }
+      return u.toString();
+    } catch {
+      return raw;
+    }
+  }
+
+  function renderDeploymentBox(dep) {
+    if (!dep) return "";
+    const url = dep.url ? lanAwareUrl(dep.url) : "";
+    const health = dep.health_url ? lanAwareUrl(dep.health_url) : "";
+    if (!url && !health) return "";
+    const healthy = dep.status === "healthy";
+    return `<div class="deploy-box ${healthy ? "ok" : "bad"}">
+      <div class="deploy-head">
+        <span class="pill ${healthy ? "green" : "red"}">${healthy ? "已部署 · 运行中" : escapeHtml(dep.status || "部署状态未知")}</span>
+        <strong>${escapeHtml(dep.name || "deployed service")}</strong>
+        ${dep.port ? `<span class="deploy-port">:${escapeHtml(dep.port)}</span>` : ""}
+      </div>
+      ${url ? `<a class="deploy-link" href="${escapeHtml(url)}" target="_blank" rel="noopener">🚀 直接访问应用：${escapeHtml(url)}</a>` : ""}
+      ${health ? `<div class="deploy-health">健康检查：<a href="${escapeHtml(health)}" target="_blank" rel="noopener">${escapeHtml(health)}</a></div>` : ""}
+      ${dep.detail ? `<div class="deploy-detail">${escapeHtml(dep.detail)}</div>` : ""}
+    </div>`;
+  }
+
   function renderDeliveryCard(card) {
     const acceptance = card.acceptance || { policy: "auto", state: "accepted", by: null };
     const pending = acceptance.state === "pending";
@@ -521,6 +642,7 @@
       </div>
       <div class="card-body">
         <div class="summary-text">${escapeHtml(card.summary)}</div>
+        ${renderDeploymentBox(card.deployment)}
         ${renderArtifacts(card.artifacts)}
         ${renderChecks(card.checks)}
         ${rejectNote}
@@ -639,6 +761,1272 @@
   }
 
   // -------------------------------------------------------------------------
+  // Live runtime + interactive DAG graph
+  // -------------------------------------------------------------------------
+
+  const ROLE_LABEL = { planner: "Planner Agent", worker: "Worker Agent" };
+  const PHASE_LABEL = {
+    queued: "排队中",
+    running: "Agent 执行中",
+    collecting: "收集产物",
+    deploying: "部署服务",
+    done: "已结束",
+  };
+
+  function truncateText(text, max) {
+    const s = String(text == null ? "" : text).replace(/\s+/g, " ").trim();
+    return s.length > max ? `${s.slice(0, Math.max(0, max - 1))}…` : s;
+  }
+
+  function formatDuration(ms) {
+    if (ms == null) return "-";
+    const s = Math.max(0, Number(ms) / 1000);
+    if (s < 60) return `${s.toFixed(1)}s`;
+    const m = Math.floor(s / 60);
+    return `${m}m${String(Math.floor(s % 60)).padStart(2, "0")}s`;
+  }
+
+  function safeId(value) {
+    return String(value || "x").replace(/[^a-zA-Z0-9_-]/g, "_");
+  }
+
+  function fmtClock(iso) {
+    if (!iso) return "-";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    return d.toLocaleTimeString([], { hour12: false });
+  }
+
+  function estimateRemaining(nodes, root) {
+    const list = nodes || [];
+    const done = list.filter((n) => nodeStatusForCss(n.status) === "done");
+    const remaining = list.filter((n) => ["pending", "blocked", "ready", "running"].includes(nodeStatusForCss(n.status)));
+    if (!remaining.length || !done.length) return null;
+    const durations = done.map((n) => Number(n.duration_ms || n.elapsed_ms || 0)).filter((v) => v > 0);
+    if (!durations.length) return null;
+    const avg = durations.reduce((a, b) => a + b, 0) / durations.length;
+    const parallel = Math.max(1, Number(root && root.max_parallel) || 1);
+    const running = list.filter((n) => nodeStatusForCss(n.status) === "running").length;
+    // Remaining work split across up to `parallel` slots; already-running nodes
+    // occupy slots, so serialize the overflow.
+    const slots = Math.min(parallel, Math.max(1, remaining.length));
+    const activeLeft = Math.max(0, (running ? 1 : 0));
+    const estimate = avg * Math.max(1, Math.ceil(remaining.length / slots) - (activeLeft ? 0.3 : 0));
+    return Math.max(0, estimate);
+  }
+
+  function runtimeRoots() {
+    return (state.runtime && state.runtime.roots) || [];
+  }
+
+  function runtimeRoot(rootId) {
+    return runtimeRoots().find((root) => root.id === rootId) || null;
+  }
+
+  function runtimeLiveRuns() {
+    const rt = state.runtime || {};
+    if (rt.gateway_live && Array.isArray(rt.gateway_live.runs)) return rt.gateway_live.runs;
+    return Array.isArray(rt.live_runs) ? rt.live_runs : [];
+  }
+
+  function mapRuntimeNode(node) {
+    const result = node.result || {};
+    return {
+      key: node.key,
+      title: node.title || node.key,
+      description: node.description || "",
+      instruction: node.instruction || "",
+      kind: node.kind || "",
+      status: node.status || "pending",
+      attempt: node.attempt || 0,
+      deps: node.deps || [],
+      ticket_code: node.ticket_code || null,
+      summary: result.summary || null,
+      error: node.last_error || null,
+      artifacts: result.artifacts || [],
+      checks: result.checks || [],
+      trace: result.trace || [],
+      output: result.output || null,
+      live: node.live || null,
+      executing: node.executing || null,
+      planned_agent: node.planned_agent || null,
+      elapsed_ms: node.elapsed_ms != null ? node.elapsed_ms : null,
+      started_at: node.started_at || null,
+      finished_at: node.finished_at || null,
+      duration_ms: node.duration_ms != null ? node.duration_ms : null,
+    };
+  }
+
+  function mapCardNode(node) {
+    return {
+      key: node.key,
+      title: node.title || node.key,
+      description: node.description || "",
+      instruction: "",
+      kind: "",
+      status: node.status || "blocked",
+      attempt: node.attempt || 0,
+      deps: node.depends_on || [],
+      ticket_code: node.ticket_code || null,
+      ticket_id: node.ticket_id || null,
+      summary: node.summary || null,
+      error: null,
+      artifacts: [],
+      checks: [],
+      trace: node.trace || [],
+      output: null,
+      live: null,
+      executing: null,
+      planned_agent: null,
+      elapsed_ms: null,
+      started_at: null,
+      finished_at: null,
+      duration_ms: null,
+    };
+  }
+
+  function nodeStatusForCss(status) {
+    const s = String(status || "pending");
+    if (["pending", "blocked", "ready", "running", "done", "failed", "cancelled"].includes(s)) return s;
+    return "pending";
+  }
+
+  function statusPillClass(status) {
+    if (status === "done") return "green";
+    if (status === "running") return "amber";
+    if (status === "failed") return "red";
+    if (status === "ready") return "blue";
+    if (status === "cancelled") return "gray";
+    return "gray";
+  }
+
+  function dagLayout(nodes) {
+    const W = 186;
+    const H = 78;
+    const GAP_X = 52;
+    const GAP_Y = 14;
+    const PAD = 18;
+    const list = (nodes || []).filter((n) => n && n.key);
+    const byKey = new Map(list.map((n) => [n.key, n]));
+    const cache = new Map();
+    function layerOf(key, seen) {
+      if (cache.has(key)) return cache.get(key);
+      if (seen.has(key)) return 0;
+      seen.add(key);
+      const node = byKey.get(key);
+      const deps = (node && Array.isArray(node.deps) ? node.deps : []).filter((d) => byKey.has(d));
+      const layer = deps.length ? 1 + Math.max(...deps.map((d) => layerOf(d, seen))) : 0;
+      cache.set(key, layer);
+      seen.delete(key);
+      return layer;
+    }
+    const layers = [];
+    for (const node of list) {
+      const l = layerOf(node.key, new Set());
+      if (!layers[l]) layers[l] = [];
+      layers[l].push(node);
+    }
+    const actualLayers = layers.filter(Boolean);
+    const maxRows = Math.max(1, ...actualLayers.map((l) => l.length));
+    const width = PAD * 2 + actualLayers.length * W + Math.max(0, actualLayers.length - 1) * GAP_X;
+    const height = PAD * 2 + maxRows * H + Math.max(0, maxRows - 1) * GAP_Y;
+    const pos = new Map();
+    actualLayers.forEach((layer, col) => {
+      const offsetY = ((maxRows - layer.length) * (H + GAP_Y)) / 2;
+      layer.forEach((node, row) => {
+        pos.set(node.key, {
+          x: PAD + col * (W + GAP_X),
+          y: PAD + offsetY + row * (H + GAP_Y),
+          w: W,
+          h: H,
+          col,
+          row,
+        });
+      });
+    });
+    return { list, byKey, pos, width, height, metrics: { W, H, GAP_X, GAP_Y, PAD } };
+  }
+
+  function renderDagSvg(nodes, opts = {}) {
+    const list = (nodes || []).filter((n) => n && n.key);
+    if (!list.length) return "";
+    const layout = dagLayout(list);
+    const { byKey, pos, width, height, metrics } = layout;
+    const scope = opts.scope || "insp";
+    const zoom = opts.zoom != null ? opts.zoom : state.dagZoom[scope] || 1;
+    const markerId = `${opts.markerId || "dag"}-arrow`;
+    const rootIdAttr = escapeHtml(opts.rootId || "");
+    const selectedKey = opts.selectedKey || null;
+    const edges = [];
+    for (const node of list) {
+      const target = pos.get(node.key);
+      const deps = (node.deps || []).filter((d) => byKey.has(d));
+      for (const dep of deps) {
+        const source = pos.get(dep);
+        if (!source || !target) continue;
+        const x1 = source.x + source.w;
+        const y1 = source.y + source.h / 2;
+        const x2 = target.x;
+        const y2 = target.y + target.h / 2;
+        const dx = Math.max(30, (x2 - x1) * 0.45);
+        const targetStatus = nodeStatusForCss(node.status);
+        let edgeClass = "idle";
+        if (targetStatus === "running") edgeClass = "active";
+        else if (targetStatus === "done") edgeClass = "done";
+        else if (targetStatus === "failed") edgeClass = "failed";
+        const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+        edges.push(`<path class="dag-edge ${edgeClass}" d="${d}" marker-end="url(#${markerId})" />`);
+      }
+    }
+    const nodeHtml = list
+      .map((node) => {
+        const p = pos.get(node.key);
+        const status = nodeStatusForCss(node.status);
+        const live = node.live;
+        const acp = live && live.acp ? live.acp : null;
+        const selected = selectedKey && selectedKey === node.key;
+        const running = status === "running";
+        const metaParts = [];
+        if (node.ticket_code) metaParts.push(node.ticket_code);
+        if (node.kind) metaParts.push(node.kind);
+        if (node.attempt > 1) metaParts.push(`第${node.attempt}次`);
+        const elapsedMs = live && live.elapsed_ms != null ? live.elapsed_ms : node.elapsed_ms;
+        const liveHint = running
+          ? ` · ${formatDuration(elapsedMs)}${live && live.tool_calls ? ` · 工具${live.tool_calls}` : ""}`
+          : node.status === "done" && (node.duration_ms != null || elapsedMs != null)
+            ? ` · ${formatDuration(node.duration_ms != null ? node.duration_ms : elapsedMs)}`
+            : "";
+        const title = truncateText(node.title || node.key, 15);
+        const sub = truncateText(metaParts.join(" · ") || node.key, 18);
+        const statusText =
+          running && acp && acp.activity
+            ? truncateText(acp.activity, 12)
+            : statusLabelFor(node.status);
+        const titleAttr = `${node.title || node.key} · ${statusLabelFor(node.status)}${live && live.activity ? ` · ${live.activity}` : ""}`;
+        return `<g class="dag-node status-${status}${running ? " is-running" : ""}${selected ? " selected" : ""}" data-dag-node="${escapeHtml(node.key)}" data-dag-root="${rootIdAttr}" tabindex="0" role="button" aria-label="${escapeHtml(titleAttr)}">
+          <title>${escapeHtml(titleAttr)}</title>
+          <rect class="dag-box" x="${p.x}" y="${p.y}" width="${p.w}" height="${p.h}" rx="13" />
+          <circle class="dag-dot" cx="${p.x + 18}" cy="${p.y + 22}" r="5.5" />
+          <text class="dag-icon" x="${p.x + 18}" y="${p.y + 26}" text-anchor="middle">${escapeHtml(nodeIcon(status))}</text>
+          <text class="dag-title" x="${p.x + 32}" y="${p.y + 26}">${escapeHtml(title)}</text>
+          <text class="dag-sub" x="${p.x + 14}" y="${p.y + 48}">${escapeHtml(sub)}</text>
+          <text class="dag-status-text" x="${p.x + 14}" y="${p.y + 65}">${escapeHtml(statusText)}</text>
+          <text class="dag-live-text" x="${p.x + p.w - 12}" y="${p.y + 65}" text-anchor="end">${escapeHtml(liveHint)}</text>
+        </g>`;
+      })
+      .join("");
+    return `<div class="dag-wrap" style="--dag-zoom:${zoom}">
+      <div class="dag-shell" data-dag-scope="${escapeHtml(scope)}">
+        <div class="dag-toolbar">
+          <span class="dag-toolbar-label">DAG</span>
+          <button type="button" class="dag-tool" data-dag-zoom="out" data-dag-scope="${escapeHtml(scope)}" title="缩小（Ctrl+滚轮）">−</button>
+          <span class="dag-zoom-label">${Math.round(zoom * 100)}%</span>
+          <button type="button" class="dag-tool" data-dag-zoom="in" data-dag-scope="${escapeHtml(scope)}" title="放大（Ctrl+滚轮）">＋</button>
+          <button type="button" class="dag-tool" data-dag-zoom="fit" data-dag-scope="${escapeHtml(scope)}" title="适应容器宽度">适应</button>
+          <button type="button" class="dag-tool" data-dag-zoom="reset" data-dag-scope="${escapeHtml(scope)}" title="恢复 100%">100%</button>
+          <span class="dag-toolbar-hint">Ctrl+滚轮缩放 · 拖拽平移 · 点击节点</span>
+        </div>
+        <div class="dag-scroll" data-dag-scroll="${escapeHtml(scope)}" data-dag-width="${width}">
+          <svg class="dag-svg" xmlns="http://www.w3.org/2000/svg" width="${Math.round(width * zoom)}" height="${Math.round(height * zoom)}" viewBox="0 0 ${width} ${height}" style="--dag-base-w:${width}" role="img" aria-label="任务 DAG 运行图">
+            <defs>
+              <marker id="${markerId}" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 0 L 10 5 L 0 10 z" fill="#b9b1a4"></path>
+              </marker>
+            </defs>
+            ${edges.join("")}
+            ${nodeHtml}
+          </svg>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function rerenderDagScope(scope) {
+    if (scope === "insp") {
+      renderInspector();
+    } else {
+      renderRuntimeOverlay();
+    }
+  }
+
+  function setDagZoom(scope, next) {
+    const clamped = Math.max(0.3, Math.min(2.5, Math.round(next * 100) / 100));
+    state.dagZoom[scope] = clamped;
+    rerenderDagScope(scope);
+  }
+
+  function handleDagZoomClick(btn) {
+    const scope = btn.getAttribute("data-dag-scope") || "insp";
+    const op = btn.getAttribute("data-dag-zoom");
+    const cur = state.dagZoom[scope] || 1;
+    if (op === "in") setDagZoom(scope, cur + 0.15);
+    else if (op === "out") setDagZoom(scope, cur - 0.15);
+    else if (op === "reset") setDagZoom(scope, 1);
+    else if (op === "fit") {
+      const shell = btn.closest(".dag-shell");
+      const scroll = shell ? shell.querySelector(".dag-scroll") : null;
+      const baseWidth = scroll ? Number(scroll.getAttribute("data-dag-width") || 0) : 0;
+      const avail = scroll ? Math.max(120, scroll.clientWidth - 8) : 0;
+      const next = baseWidth && avail ? avail / baseWidth : 1;
+      setDagZoom(scope, Math.max(0.3, Math.min(1.5, next)));
+    }
+  }
+
+  function statusLabelFor(status) {
+    const s = String(status || "pending");
+    if (s === "pending") return "待执行";
+    return NODE_LABEL[s] || s;
+  }
+
+  function renderDagLegend() {
+    const items = [
+      ["pending", "待执行"],
+      ["ready", "就绪"],
+      ["running", "执行中"],
+      ["done", "完成"],
+      ["failed", "失败"],
+      ["cancelled", "已取消"],
+    ];
+    return `<div class="dag-legend">${items
+      .map(([s, label]) => `<span class="dag-legend-item"><span class="dag-legend-dot status-${s}"></span>${label}</span>`)
+      .join("")}</div>`;
+  }
+
+  function renderToolsHtml(steps) {
+    if (!Array.isArray(steps) || !steps.length) return "";
+    return `<div class="rt-tool-list">${steps
+      .map((step) => {
+        const status = step.status || (step.ok ? "completed" : "failed");
+        const icon = status === "completed" || step.ok === true ? "✓" : status === "failed" ? "✗" : status === "in_progress" ? "◌" : "○";
+        const ms = step.duration_ms != null ? ` · ${step.duration_ms}ms` : "";
+        return `<div class="rt-tool-step ${escapeHtml(status)}">
+          <span class="rt-tool-icon">${icon}</span>
+          <span class="rt-tool-name">${escapeHtml(step.tool || "tool")}</span>
+          <span class="rt-tool-summary" title="${escapeHtml(step.summary || "")}">${escapeHtml(truncateText(step.summary || "", 70))}${escapeHtml(ms)}</span>
+        </div>`;
+      })
+      .join("")}</div>`;
+  }
+
+  function renderEventsHtml(events, max = 12) {
+    if (!Array.isArray(events) || !events.length) return "";
+    const shown = events.slice(-max);
+    return `<div class="rt-event-list">${shown
+      .map((evt) => {
+        const kind = evt.kind || evt.type || "event";
+        return `<div class="rt-event-item">
+          <span class="rt-event-time">${escapeHtml(fmtTime(evt.at || evt.created_at))}</span>
+          <span class="rt-event-kind">${escapeHtml(kind)}</span>
+          <span class="rt-event-text">${escapeHtml(truncateText(evt.text || evt.summary || "", 180))}</span>
+        </div>`;
+      })
+      .join("")}</div>`;
+  }
+
+  function renderGatewayLiveHtml(live) {
+    if (!live) return "";
+    const acp = live.acp || {};
+    const status = live.status || "running";
+    const phase = live.phase || acp.status || "running";
+    const toolSteps = acp.tool_steps || [];
+    const combinedEvents = []
+      .concat(Array.isArray(acp.events) ? acp.events : [])
+      .concat(
+        Array.isArray(live.events)
+          ? live.events.map((evt) => ({ at: evt.at, kind: "gateway", text: evt.text }))
+          : [],
+      )
+      .sort((a, b) => String(a.at || "").localeCompare(String(b.at || "")));
+    const lastText = String(acp.last_text || live.last_text || "").trim();
+    const elapsed = live.elapsed_ms != null ? live.elapsed_ms : acp.elapsed_ms;
+    const agentLabel = `acp:${live.agent || acp.agent || "?"}${live.model ? ` · ${live.model}` : ""}`;
+    const tokens =
+      acp.context_tokens != null
+        ? `${acp.context_tokens}${acp.context_window ? ` / ${acp.context_window}` : ""} tokens`
+        : "";
+    const metaParts = [
+      live.acp_session_id || acp.acp_session_id ? `session ${live.acp_session_id || acp.acp_session_id}` : "",
+      acp.agent_name || acp.agent_version ? `${acp.agent_name || ""}${acp.agent_version ? ` v${acp.agent_version}` : ""}` : "",
+      tokens,
+      `输出 ${acp.output_chars != null ? acp.output_chars : live.output_chars || 0} 字`,
+      `工具 ${acp.tool_count != null ? acp.tool_count : (live.tool_calls || 0)} 次${acp.active_tools ? `（${acp.active_tools} 个进行中）` : ""}`,
+    ].filter(Boolean);
+    return `<div class="rt-live-block ${escapeHtml(status)}">
+      <div class="rt-live-meta-line">${metaParts.map((m) => `<span>${escapeHtml(m)}</span>`).join("")}</div>
+      <div class="rt-activity">${status === "running" ? '<span class="rt-spinner"></span>' : ""}<span>${escapeHtml(live.activity || acp.activity || PHASE_LABEL[phase] || phase || "")}</span></div>
+      ${renderToolsHtml(toolSteps)}
+      ${
+        lastText
+          ? `<div class="rt-stream-wrap"><div class="rt-stream-label">Agent 实时输出（末尾片段）</div><pre class="rt-stream">${escapeHtml(lastText)}</pre></div>`
+          : ""
+      }
+      ${combinedEvents.length ? `<details class="rt-details" open><summary>执行事件（${combinedEvents.length}）</summary>${renderEventsHtml(combinedEvents, 16)}</details>` : ""}
+      ${live.error || acp.error ? `<div class="rt-error">${escapeHtml(live.error || acp.error)}</div>` : ""}
+      ${live.summary ? `<div class="rt-summary-line">结果：${escapeHtml(truncateText(live.summary, 220))}</div>` : ""}
+    </div>`;
+  }
+
+  function renderNodeDetail(node) {
+    const status = nodeStatusForCss(node.status);
+    const live = node.live;
+    const executing = node.executing;
+    const agentBits = [];
+    if (live && live.agent) {
+      agentBits.push(`<span class="agent-chip">acp:${escapeHtml(live.agent)}</span>`);
+      if (live.model) agentBits.push(`<span class="agent-chip soft">${escapeHtml(live.model)}</span>`);
+      if (live.acp_session_id || (live.acp && live.acp.acp_session_id)) {
+        agentBits.push(`<span class="agent-chip soft">${escapeHtml(live.acp_session_id || live.acp.acp_session_id)}</span>`);
+      }
+    } else if (executing && executing.definition_id) {
+      agentBits.push(`<span class="agent-chip">${escapeHtml(executing.definition_id)}</span>`);
+      if (executing.runtime) agentBits.push(`<span class="agent-chip soft">${escapeHtml(executing.runtime)}</span>`);
+    } else if (node.planned_agent && node.planned_agent.definition_id) {
+      agentBits.push(`<span class="agent-chip soft">计划 ${escapeHtml(node.planned_agent.definition_id)}</span>`);
+    }
+    const timingBits = [];
+    if (node.started_at) timingBits.push(`开始 ${fmtClock(node.started_at)}`);
+    if (node.finished_at) timingBits.push(`结束 ${fmtClock(node.finished_at)}`);
+    const elapsedShown = status === "running" ? node.elapsed_ms : node.duration_ms != null ? node.duration_ms : node.elapsed_ms;
+    if (elapsedShown != null) timingBits.push(`${status === "running" ? "已运行" : "耗时"} ${formatDuration(elapsedShown)}`);
+    return `<div class="node-detail" data-node-detail="${escapeHtml(node.key)}">
+      <div class="node-detail-head">
+        <div class="node-detail-title">${escapeHtml(node.title || node.key)}</div>
+        <span class="pill ${statusPillClass(status)}">${escapeHtml(statusLabelFor(status))}</span>
+      </div>
+      <div class="node-detail-meta">
+        key <code>${escapeHtml(node.key)}</code>${node.kind ? ` · ${escapeHtml(node.kind)}` : ""}${node.ticket_code ? ` · ${escapeHtml(node.ticket_code)}` : ""}${node.attempt ? ` · attempt ${node.attempt}` : ""}
+      </div>
+      ${timingBits.length ? `<div class="node-timing">${timingBits.map((t) => `<span>${escapeHtml(t)}</span>`).join("")}</div>` : ""}
+      ${agentBits.length ? `<div class="node-agent-line">执行 Agent：${agentBits.join(" ")}</div>` : ""}
+      ${node.deps && node.deps.length ? `<div class="node-deps">依赖：${node.deps.map((d) => `<code>${escapeHtml(d)}</code>`).join(" ")}</div>` : ""}
+      ${node.instruction ? `<div class="node-instruction"><div class="node-sub-label">节点指令</div><div class="node-instruction-text">${nl2br(node.instruction)}</div></div>` : node.description ? `<div class="node-instruction"><div class="node-sub-label">说明</div><div class="node-instruction-text">${nl2br(node.description)}</div></div>` : ""}
+      ${node.error ? `<div class="rt-error">错误：${escapeHtml(node.error)}</div>` : ""}
+      ${live ? renderGatewayLiveHtml(live) : ""}
+      ${node.summary ? `<div class="node-result-summary"><div class="node-sub-label">结果摘要</div>${escapeHtml(node.summary)}</div>` : ""}
+      ${node.artifacts && node.artifacts.length ? `<div class="node-sub-label">产物（${node.artifacts.length}）</div>${renderArtifacts(node.artifacts, false)}` : ""}
+      ${node.checks && node.checks.length ? `<div class="node-sub-label">检查（${node.checks.filter((c) => c.passed).length}/${node.checks.length} 通过）</div>${renderChecks(node.checks, false)}` : ""}
+      ${node.trace && node.trace.length ? `<div class="node-sub-label">工具 trace（${node.trace.length} 步）</div>${renderTraceChips(node.trace, 20)}` : ""}
+      ${node.output && Object.keys(node.output).length ? `<details class="rt-details"><summary>执行输出 JSON</summary><pre class="rt-json">${escapeHtml(JSON.stringify(node.output, null, 2))}</pre></details>` : ""}
+    </div>`;
+  }
+
+  function renderLiveRunCard(run) {
+    const status = run.status || "running";
+    const phase = run.phase || "running";
+    const scope =
+      run.kind === "planner"
+        ? `会话 <code>${escapeHtml(run.conversation_id || "-")}</code>${run.trigger_id ? ` · trigger ${escapeHtml(run.trigger_id)}` : ""}`
+        : `任务 <code>${escapeHtml(run.root_work_item_id || "-")}</code> · 节点 <strong>${escapeHtml(run.node_title || run.node_key || "")}</strong> <code>${escapeHtml(run.node_key || "")}</code>${run.attempt ? ` · attempt ${run.attempt}` : ""}`;
+    return `<div class="rt-live-card ${escapeHtml(status)}">
+      <div class="rt-live-head">
+        <span class="rt-kind-badge ${escapeHtml(run.kind || "worker")}">${run.kind === "planner" ? "PLANNER" : "WORKER"}</span>
+        <span class="rt-live-agent">acp:${escapeHtml(run.agent || "?")}${run.model ? ` · ${escapeHtml(run.model)}` : ""}</span>
+        <span class="pill ${status === "error" ? "red" : status === "done" ? "green" : "amber"}">${escapeHtml(PHASE_LABEL[phase] || phase)}</span>
+        <span class="rt-elapsed">${formatDuration(run.elapsed_ms)}</span>
+      </div>
+      <div class="rt-live-scope">${scope}</div>
+      ${renderGatewayLiveHtml(run)}
+    </div>`;
+  }
+
+  function renderAgentsSection() {
+    const rt = state.runtime || {};
+    const agents = rt.agents || [];
+    const definitions = rt.definitions || [];
+    const defsByRuntime = {};
+    for (const def of definitions) {
+      if (!defsByRuntime[def.runtime]) defsByRuntime[def.runtime] = [];
+      defsByRuntime[def.runtime].push(def);
+    }
+    if (!agents.length && !definitions.length) {
+      return `<div class="rt-empty-inline">暂无已注册的 Agent（检查 orchestrator 的 ACP gateway 配置）。</div>`;
+    }
+    const agentCards = agents
+      .map((agent) => {
+        const health = agent.health || {};
+        const defs = defsByRuntime[agent.id] || [];
+        return `<div class="rt-agent-card">
+          <div class="rt-agent-head">
+            <span class="rt-health-dot ${health.ok ? "ok" : "down"}"></span>
+            <strong>${escapeHtml(agent.name || agent.id)}</strong>
+            <span class="pill ${health.ok ? "green" : "red"}">${health.ok ? "在线" : "异常"}</span>
+            <span class="rt-agent-id">${escapeHtml(agent.id)}</span>
+          </div>
+          <div class="rt-agent-meta">
+            <span>kind: ${escapeHtml(agent.kind || "-")}</span>
+            <span>agent: ${escapeHtml(agent.agent || "-")}</span>
+            ${agent.endpoint ? `<span>endpoint: ${escapeHtml(agent.endpoint)}</span>` : ""}
+            ${health.detail ? `<span>健康：${escapeHtml(health.detail)}</span>` : ""}
+          </div>
+          ${
+            defs.length
+              ? `<div class="rt-defs">${defs
+                  .map(
+                    (def) => `<div class="rt-def-item">
+                      <span class="rt-kind-badge ${escapeHtml(def.role)}">${escapeHtml(ROLE_LABEL[def.role] || def.role)}</span>
+                      <span class="rt-def-id">${escapeHtml(def.id)}</span>
+                      <span class="rt-def-meta">runtime ${escapeHtml(def.runtime)} · agent ${escapeHtml(def.agent)}${def.model ? ` · model ${escapeHtml(def.model)}` : ""} · shared_context=${def.shared_context ? "true" : "false"}</span>
+                      ${
+                        def.instructions
+                          ? `<details class="rt-def-inst-details" open><summary>Persona / 指令（${def.instructions.length} 字，注入 ACP agent prompt）</summary><div class="rt-def-inst">${nl2br(def.instructions)}</div></details>`
+                          : `<span class="rt-def-inst">（未配置额外指令，使用 gateway prompt 契约）</span>`
+                      }
+                    </div>`,
+                  )
+                  .join("")}</div>`
+              : ""
+          }
+        </div>`;
+      })
+      .join("");
+    const ps = rt.persona_sources || {};
+    return `${agentCards}
+      <div class="rt-persona-note">
+        <div class="rt-persona-title">Persona / 人设如何生效</div>
+        <div class="rt-inline-note">Planner 人设来源：<strong>${escapeHtml(ps.planner || "内置默认 Planner 人设")}</strong> · Worker 人设来源：<strong>${escapeHtml(ps.worker || "内置默认 Worker 人设")}</strong></div>
+        <div class="rt-inline-note">${escapeHtml(ps.injection || "AgentDefinition.instructions → 请求 instructions → acp-gateway 注入 ACP agent prompt")}</div>
+        <div class="rt-inline-note">如需自定义 opencode 人设：设置环境变量 <code>PLANNER_INSTRUCTIONS</code> / <code>WORKER_INSTRUCTIONS</code>（全局覆盖，重启 start-all 生效），或用 <code>ACP_AGENTS_CONFIG</code> 给某个 agent 单独配 <code>instructions</code>；也可以修改 opencode 自己的 AGENTS.md，但本系统不依赖它。</div>
+      </div>
+      <div class="rt-inline-note">默认执行绑定：<code>${escapeHtml(rt.default_agent || "-")}</code>${(rt.fallbacks || []).length ? ` · fallbacks: ${escapeHtml((rt.fallbacks || []).join(" → "))}` : " · 无 fallback"} · Agent SPI <code>${escapeHtml(rt.spi || "-")}</code> · driver <code>${escapeHtml(rt.driver || "-")}</code></div>`;
+  }
+
+  function renderSharedContextHtml(entries) {
+    if (!Array.isArray(entries) || !entries.length) return "";
+    return `<details class="rt-details"><summary>共享上下文（${entries.length} 条）</summary>
+      <div class="rt-context-list">${entries
+        .slice()
+        .reverse()
+        .map(
+          (entry) => `<div class="rt-context-item">
+            <div class="rt-context-head"><span class="rt-context-author">${escapeHtml(entry.author || "")}</span><span class="rt-context-kind">${escapeHtml(entry.kind || "")}</span>${entry.node_key ? `<span class="rt-context-node">node=${escapeHtml(entry.node_key)}</span>` : ""}<span class="rt-context-time">${escapeHtml(fmtTime(entry.at))}</span></div>
+            <div class="rt-context-text">${nl2br(entry.text || "")}</div>
+          </div>`,
+        )
+        .join("")}</div>
+    </details>`;
+  }
+
+  function renderTaskCard(root, opts = {}) {
+    const nodes = (root.nodes || []).map((n) => ({ ...mapRuntimeNode(n), _raw: n }));
+    const done = nodes.filter((n) => nodeStatusForCss(n.status) === "done").length;
+    const runningNode = nodes.find((n) => nodeStatusForCss(n.status) === "running");
+    const stateKey = root.state || "running";
+    const pillClass = ROOT_STATE_PILL[stateKey] || "gray";
+    const selectedKey = opts.selectedKey || null;
+    const selectedNode = selectedKey ? nodes.find((n) => n.key === selectedKey) : null;
+    const plannerLabel = plannerLabelFor(root.plan_source);
+    const rootElapsed = root.elapsed_ms != null ? root.elapsed_ms : null;
+    const isActiveTask = ["running", "verifying"].includes(stateKey);
+    const etaMs = isActiveTask ? estimateRemaining(nodes, root) : null;
+    const rootStarted = root.started_at || root.created_at;
+    const timingText = `${
+      stateKey === "running" ? "已运行" : stateKey === "verifying" ? "等待验收 · 总耗时" : "总耗时"
+    } ${formatDuration(rootElapsed)}${
+      rootStarted ? ` · 开始 ${fmtClock(rootStarted)}` : ""
+    }${root.finished_at ? ` · 结束 ${fmtClock(root.finished_at)}` : ""}${
+      stateKey === "running"
+        ? etaMs != null
+          ? ` · 预计剩余约 ${formatDuration(etaMs)}（按已完成节点平均耗时估算）`
+          : " · 预计剩余：等待首个节点完成后估算"
+        : ""
+    }`;
+    const liveForRoot = runtimeLiveRuns().filter((run) => run.root_work_item_id === root.id && run.status === "running");
+    const liveSummary = liveForRoot.length
+      ? liveForRoot
+          .map((run) => `<span class="agent-chip">acp:${escapeHtml(run.agent || "?")}${run.node_key ? ` · ${escapeHtml(run.node_key)}` : ""}</span>`)
+          .join(" ")
+      : "";
+    return `<div class="rt-task ${escapeHtml(stateKey)}" data-rt-root="${escapeHtml(root.id)}">
+      <div class="rt-task-head">
+        <div class="rt-task-title-wrap">
+          <div class="rt-task-title">${root.ticket_code ? `<span class="ticket-tag root">${escapeHtml(root.ticket_code)}</span>` : ""}${escapeHtml(root.title || root.id)}</div>
+          <div class="rt-task-meta">root ${escapeHtml(root.id)} · ${escapeHtml(POLICY_LABEL[root.acceptance] || root.acceptance || "")} · ${escapeHtml(done)}/${nodes.length} 节点完成${root.max_parallel ? ` · max_parallel ${root.max_parallel}` : ""}${plannerLabel ? ` · ${escapeHtml(plannerLabel)}` : ""}</div>
+          <div class="rt-task-timing">⏱ ${escapeHtml(timingText)}</div>
+          ${root.plan_rationale ? `<div class="rt-task-rationale" title="${escapeHtml(root.plan_rationale)}">${escapeHtml(truncateText(root.plan_rationale, 200))}</div>` : ""}
+          ${root.plan_assumptions && root.plan_assumptions.length ? `<div class="rt-task-assumptions">假设：${escapeHtml(root.plan_assumptions.join("；"))}</div>` : ""}
+        </div>
+        <div class="rt-task-side">
+          <span class="pill ${pillClass}">${escapeHtml(ROOT_STATE_LABEL[stateKey] || stateKey)}</span>
+          <button class="small-btn" type="button" data-action="rt-open-root" data-root="${escapeHtml(root.id)}">在右侧工作台查看 →</button>
+        </div>
+      </div>
+      <div class="rt-task-agents">
+        <span class="rt-label">执行 Agent</span>
+        <span class="agent-chip soft">planner ${escapeHtml(root.plan_source || "acp:opencode")}</span>
+        <span class="agent-chip soft">${escapeHtml((nodes[0] && nodes[0].planned_agent && nodes[0].planned_agent.definition_id) || "worker:opencode")}</span>
+        ${liveSummary}
+        ${runningNode ? `<span class="rt-running-hint"><span class="rt-spinner"></span>正在执行：${escapeHtml(runningNode.title)}</span>` : ""}
+      </div>
+      ${renderDagLegend()}
+      ${renderDagSvg(nodes, { selectedKey, markerId: `rt-${safeId(root.id)}`, rootId: root.id, scope: "rt" })}
+      ${selectedNode ? renderNodeDetail(selectedNode) : `<div class="dag-hint">点击 DAG 节点查看执行 Agent、节点指令、实时工具调用、产物与检查结果</div>`}
+      ${renderSharedContextHtml(root.shared_context)}
+      ${
+        root.bundle
+          ? `<details class="rt-details"><summary>交付汇总 · ${escapeHtml(root.bundle.summary || "")}</summary>
+              ${root.bundle.artifacts && root.bundle.artifacts.length ? renderArtifacts(root.bundle.artifacts) : ""}
+              ${root.bundle.checks && root.bundle.checks.length ? renderChecks(root.bundle.checks) : ""}
+            </details>`
+          : ""
+      }
+    </div>`;
+  }
+
+  function stopReplay() {
+    if (state.replayTimer) {
+      clearInterval(state.replayTimer);
+      state.replayTimer = null;
+    }
+    state.replayPlaying = false;
+  }
+
+  function renderViewTabs() {
+    const tabs = [
+      ["tasks", "任务视图", "Agent 池 · 执行实况 · 任务 DAG"],
+      ["agents", "Agent 视角", "按 Agent 聚合运行与负责节点"],
+      ["replay", "运行回放", "按审计事件回放 DAG 状态"],
+    ];
+    return `<div class="rt-tabs">${tabs
+      .map(
+        ([id, label, hint]) =>
+          `<button type="button" class="rt-tab${state.rtView === id ? " active" : ""}" data-action="rt-view" data-view="${id}">${label}<span>${hint}</span></button>`,
+      )
+      .join("")}</div>`;
+  }
+
+  function agentLabel(agent) {
+    return agent ? `acp:${agent}` : "acp:?";
+  }
+
+  function renderAgentPerspective() {
+    const rt = state.runtime || {};
+    const liveRuns = runtimeLiveRuns();
+    const roots = runtimeRoots();
+    const agents = new Set();
+    for (const a of rt.agents || []) {
+      const id = a.agent || String(a.id || "").replace(/^acp:/, "");
+      if (id) agents.add(id);
+    }
+    for (const run of liveRuns) if (run.agent) agents.add(run.agent);
+    for (const root of roots) {
+      for (const node of root.nodes || []) {
+        const agent =
+          (node.live && node.live.agent) ||
+          (node.executing && node.executing.agent) ||
+          (node.planned_agent && node.planned_agent.agent);
+        if (agent) agents.add(agent);
+      }
+    }
+    const list = [...agents].sort();
+    let activeFilter = state.rtAgentFilter || "all";
+    if (activeFilter !== "all" && !list.includes(activeFilter)) activeFilter = "all";
+    const chips = `<div class="rt-agent-filter">
+      <button type="button" class="${activeFilter === "all" ? "active" : ""}" data-action="rt-agent-filter" data-agent="all">全部 Agent（${list.length}）</button>
+      ${list
+        .map(
+          (agent) =>
+            `<button type="button" class="${activeFilter === agent ? "active" : ""}" data-action="rt-agent-filter" data-agent="${escapeHtml(agent)}">acp:${escapeHtml(agent)}</button>`,
+        )
+        .join("")}
+    </div>`;
+    const selected = activeFilter === "all" ? list : [activeFilter];
+    if (!selected.length) return `${chips}<div class="rt-empty-inline">暂无 Agent 执行信息。</div>`;
+    const cards = selected
+      .map((agent) => {
+        const descriptor = (rt.agents || []).find(
+          (a) => (a.agent || String(a.id || "").replace(/^acp:/, "")) === agent,
+        );
+        const health = (descriptor && descriptor.health) || {};
+        const defs = (rt.definitions || []).filter((def) => def.agent === agent);
+        const runs = liveRuns
+          .filter((run) => run.agent === agent)
+          .slice()
+          .sort((a, b) => {
+            const rank = (r) => (r.status === "running" ? 0 : 1);
+            return rank(a) - rank(b) || String(b.started_at || "").localeCompare(String(a.started_at || ""));
+          });
+        const running = runs.filter((run) => run.status === "running");
+        const done = runs.filter((run) => run.status === "done");
+        const failed = runs.filter((run) => run.status === "error");
+        const finished = done.concat(failed).filter((run) => run.elapsed_ms != null);
+        const avg = finished.length
+          ? Math.round(finished.reduce((sum, run) => sum + Number(run.elapsed_ms || 0), 0) / finished.length)
+          : null;
+        const nodeRows = [];
+        for (const root of roots) {
+          for (const node of root.nodes || []) {
+            const nodeAgent =
+              (node.live && node.live.agent) ||
+              (node.executing && node.executing.agent) ||
+              (node.planned_agent && node.planned_agent.agent);
+            if (nodeAgent === agent) nodeRows.push({ root, node });
+          }
+        }
+        const defHtml = defs.length
+          ? `<div class="rt-defs">${defs
+              .map(
+                (def) => `<div class="rt-def-item">
+                  <span class="rt-kind-badge ${escapeHtml(def.role)}">${escapeHtml(ROLE_LABEL[def.role] || def.role)}</span>
+                  <span class="rt-def-id">${escapeHtml(def.id)}</span>
+                  <span class="rt-def-meta">runtime ${escapeHtml(def.runtime)} · agent ${escapeHtml(def.agent)}${def.model ? ` · model ${escapeHtml(def.model)}` : ""} · shared_context=${def.shared_context ? "true" : "false"}</span>
+                  ${
+                    def.instructions
+                      ? `<details class="rt-def-inst-details"><summary>Persona / 指令（${def.instructions.length} 字）</summary><div class="rt-def-inst">${nl2br(def.instructions)}</div></details>`
+                      : ""
+                  }
+                </div>`,
+              )
+              .join("")}</div>`
+          : "";
+        return `<div class="rt-agent-view">
+          <div class="rt-agent-view-head">
+            <span class="rt-health-dot ${health.ok ? "ok" : "down"}"></span>
+            <strong>${escapeHtml(agentLabel(agent))}</strong>
+            <span class="pill ${health.ok ? "green" : "red"}">${health.ok ? "在线" : "离线/未知"}</span>
+            <span class="rt-agent-id">${escapeHtml(descriptor ? descriptor.id || agentLabel(agent) : agentLabel(agent))}</span>
+            ${descriptor && descriptor.endpoint ? `<span class="rt-agent-id">${escapeHtml(descriptor.endpoint)}</span>` : ""}
+          </div>
+          <div class="rt-agent-stats">
+            <span class="rt-stat-chip running">执行中 ${running.length}</span>
+            <span class="rt-stat-chip done">完成 ${done.length}</span>
+            <span class="rt-stat-chip failed">失败 ${failed.length}</span>
+            <span class="rt-stat-chip">累计运行 ${runs.length}</span>
+            ${avg != null ? `<span class="rt-stat-chip">平均耗时 ${formatDuration(avg)}</span>` : ""}
+            ${health.detail ? `<span class="rt-stat-chip">健康：${escapeHtml(health.detail)}</span>` : ""}
+          </div>
+          ${defHtml}
+          <div class="rt-section-sub-title">该 Agent 负责的节点（${nodeRows.length}）</div>
+          <div class="rt-agent-node-list">${
+            nodeRows.length
+              ? nodeRows
+                  .map(({ root, node }) => {
+                    const status = nodeStatusForCss(node.status);
+                    const elapsed = node.elapsed_ms != null ? node.elapsed_ms : node.duration_ms;
+                    return `<div class="rt-agent-node-row">
+                      <span class="pill ${statusPillClass(status)}">${escapeHtml(statusLabelFor(node.status))}</span>
+                      <span class="rt-agent-node-main"><strong>${escapeHtml(node.title || node.key)}</strong> <code>${escapeHtml(node.key)}</code> · ${escapeHtml(root.title || root.id)}</span>
+                      <span class="rt-agent-node-meta">${node.kind ? `${escapeHtml(node.kind)} · ` : ""}attempt ${node.attempt || 0}${elapsed != null ? ` · ${formatDuration(elapsed)}` : ""}${node.live && node.live.activity ? ` · ${escapeHtml(truncateText(node.live.activity, 30))}` : ""}</span>
+                      <button type="button" class="small-btn" data-action="rt-open-root" data-root="${escapeHtml(root.id)}">工作台查看</button>
+                    </div>`;
+                  })
+                  .join("")
+              : `<div class="rt-empty-inline">暂无该 Agent 负责的节点。</div>`
+          }</div>
+          <div class="rt-section-sub-title">运行记录（实时 + 历史，${runs.length}）</div>
+          ${
+            runs.length
+              ? runs.slice(0, 20).map((run) => renderLiveRunCard(run)).join("")
+              : `<div class="rt-empty-inline">暂无运行记录。</div>`
+          }
+        </div>`;
+      })
+      .join("");
+    return `${chips}<div class="rt-agent-views">${cards}</div>`;
+  }
+
+  const REPLAY_HISTORY_TTL_MS = 1500;
+
+  function ensureReplayHistory(rootId, opts = {}) {
+    if (!rootId) return;
+    const cur = state.rtHistory;
+    const sameRoot = Boolean(cur && cur.rootId === rootId);
+    const age = sameRoot && cur.fetchedAt ? Date.now() - cur.fetchedAt : Infinity;
+    if (sameRoot && cur.loading) return;
+    if (sameRoot && !opts.force && age < REPLAY_HISTORY_TTL_MS) return;
+    const prevEvents = sameRoot && Array.isArray(cur.events) ? cur.events : [];
+    const prevRuns = sameRoot && Array.isArray(cur.runs) ? cur.runs : [];
+    const wasAtEnd =
+      sameRoot && prevEvents.length
+        ? state.replayIndex == null || state.replayIndex >= prevEvents.length - 1
+        : true;
+    if (!sameRoot) {
+      state.replayIndex = null;
+      state.replayNodeKey = null;
+    }
+    state.rtHistory = {
+      rootId,
+      loading: prevEvents.length === 0,
+      error: null,
+      events: prevEvents,
+      runs: prevRuns,
+      runs_error: sameRoot ? cur.runs_error || null : null,
+      fetchedAt: sameRoot ? cur.fetchedAt || 0 : 0,
+    };
+    api(`/api/roots/${encodeURIComponent(rootId)}/history`)
+      .then((data) => {
+        if (!state.rtHistory || state.rtHistory.rootId !== rootId) return;
+        const events = data.events || [];
+        state.rtHistory = {
+          rootId,
+          loading: false,
+          error: null,
+          events,
+          runs: data.runs || [],
+          runs_error: data.runs_error || null,
+          fetchedAt: Date.now(),
+        };
+        if (wasAtEnd || state.replayIndex == null) {
+          state.replayIndex = Math.max(0, events.length - 1);
+        } else {
+          state.replayIndex = Math.min(state.replayIndex, Math.max(0, events.length - 1));
+        }
+        if (state.runtimeModalOpen && state.rtView === "replay") renderRuntimeOverlay();
+      })
+      .catch((err) => {
+        if (!state.rtHistory || state.rtHistory.rootId !== rootId) return;
+        if (prevEvents.length) {
+          state.rtHistory = {
+            rootId,
+            loading: false,
+            error: null,
+            events: prevEvents,
+            runs: prevRuns,
+            runs_error: null,
+            fetchedAt: Date.now(),
+          };
+        } else {
+          state.rtHistory = {
+            rootId,
+            loading: false,
+            error: err.message,
+            events: [],
+            runs: [],
+            runs_error: null,
+            fetchedAt: Date.now(),
+          };
+        }
+        if (state.runtimeModalOpen && state.rtView === "replay") renderRuntimeOverlay();
+      });
+  }
+
+  function computeReplayState(root, events, upto) {
+    const nodes = {};
+    for (const node of (root && root.nodes) || []) {
+      nodes[node.key] = { status: "pending", attempt: 0, error: null, summary: null };
+    }
+    let rootState = "running";
+    const limit = Math.max(0, Math.min(upto, (events || []).length - 1));
+    for (let i = 0; i <= limit; i++) {
+      const evt = events[i] || {};
+      const kind = evt.kind || "";
+      const data = evt.data || {};
+      const key = data.node_key;
+      const node = key && nodes[key] ? nodes[key] : null;
+      if (kind === "root.failed") rootState = "failed";
+      else if (kind === "root.cancelled") rootState = "cancelled";
+      else if (kind === "root.verify_ready") rootState = "verifying";
+      else if (kind === "root.closed" || kind === "acceptance.accepted") rootState = "closed";
+      else if (kind === "acceptance.rejected" || kind === "root.retried") {
+        rootState = "running";
+        if (kind === "root.retried") {
+          for (const n of Object.values(nodes)) {
+            if (n.status === "failed") {
+              n.status = "pending";
+              n.error = null;
+            }
+          }
+        }
+      } else if (kind === "root.created") rootState = "running";
+      if (!node) continue;
+      if (kind === "node.started") {
+        node.status = "running";
+        node.attempt = data.attempt || node.attempt + 1;
+        node.error = null;
+      } else if (kind === "node.completed") {
+        node.status = "done";
+        node.summary = data.summary || node.summary;
+        node.error = null;
+      } else if (kind === "node.retry_scheduled") {
+        node.status = "pending";
+        node.error = data.error || node.error;
+        node.attempt = data.attempt || node.attempt;
+      } else if (kind === "node.failed") {
+        node.status = "failed";
+        node.error = data.error || node.error;
+        node.attempt = data.attempt || node.attempt;
+      }
+    }
+    return { nodes, rootState };
+  }
+
+  function replayEventsBrief(evt) {
+    const data = evt.data || {};
+    const parts = [];
+    if (data.node_key) parts.push(`node=${data.node_key}`);
+    if (data.attempt) parts.push(`attempt ${data.attempt}`);
+    if (data.summary) parts.push(truncateText(data.summary, 90));
+    if (data.error) parts.push(truncateText(data.error, 120));
+    if (data.from || data.to) parts.push(`${data.from || "?"} → ${data.to || "?"}`);
+    if (data.decision) parts.push(`decision=${data.decision}`);
+    if (data.title) parts.push(data.title);
+    if (data.reason) parts.push(truncateText(data.reason, 90));
+    return parts.join(" · ");
+  }
+
+  function renderReplayView() {
+    const roots = runtimeRoots()
+      .slice()
+      .sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")));
+    if (!roots.length) return `<div class="rt-empty-inline">还没有可回放的历史任务。</div>`;
+    const selectedId =
+      state.selectedRootId && roots.some((r) => r.id === state.selectedRootId) ? state.selectedRootId : null;
+    let rootId = state.replayRootId;
+    // Follow the task currently selected in the workspace (new task / new
+    // conversation / message card) unless the user explicitly picked another
+    // task from the replay dropdown.
+    if (selectedId && !state.replayRootPinned && rootId !== selectedId) {
+      rootId = selectedId;
+      state.replayRootId = rootId;
+      state.replayIndex = null;
+      state.replayNodeKey = null;
+      state.rtHistory = null;
+      stopReplay();
+    }
+    if (!rootId || !roots.some((r) => r.id === rootId)) {
+      rootId = selectedId || roots[0].id;
+      state.replayRootId = rootId;
+      state.replayIndex = null;
+      state.replayNodeKey = null;
+      state.rtHistory = null;
+    }
+    ensureReplayHistory(rootId);
+    const root = roots.find((r) => r.id === rootId) || roots[0];
+    const hist = state.rtHistory && state.rtHistory.rootId === rootId ? state.rtHistory : null;
+    const selector = `<div class="replay-controls">
+      <label class="replay-label">任务
+        <select id="replay-root-select" class="replay-select">
+          ${roots
+            .map(
+              (r) =>
+                `<option value="${escapeHtml(r.id)}"${r.id === rootId ? " selected" : ""}>${escapeHtml(
+                  r.ticket_code ? `${r.ticket_code} · ` : "",
+                )}${escapeHtml(r.title || r.id)}</option>`,
+            )
+            .join("")}
+        </select>
+      </label>
+    </div>`;
+    if (!hist || (hist.loading && !hist.events.length)) {
+      return `${selector}<div class="rt-empty-inline">正在加载该任务的历史事件…</div>`;
+    }
+    if (hist.error) return `${selector}<div class="rt-error">加载历史失败：${escapeHtml(hist.error)}</div>`;
+    const events = hist.events || [];
+    if (!events.length) {
+      return `${selector}<div class="rt-empty-inline">该任务还没有可回放的审计事件。</div>`;
+    }
+    let index = state.replayIndex;
+    if (index == null || index < 0 || index >= events.length) index = events.length - 1;
+    state.replayIndex = index;
+    const { nodes: computedNodes, rootState } = computeReplayState(root, events, index);
+    const replayNodes = (root.nodes || []).map((n) => {
+      const comp = computedNodes[n.key] || {};
+      const useCurrent = index === events.length - 1;
+      const status = useCurrent ? n.status || comp.status : comp.status || n.status || "pending";
+      const mapped = mapRuntimeNode({
+        ...n,
+        status,
+        attempt: useCurrent ? n.attempt : comp.attempt || 0,
+        last_error: useCurrent ? n.last_error : comp.error || null,
+        result: n.result
+          ? { ...n.result, summary: useCurrent ? n.result.summary : comp.summary || n.result.summary }
+          : null,
+        live: null,
+        executing: null,
+      });
+      return mapped;
+    });
+    const selectedKey = state.replayNodeKey;
+    const selectedNode = replayNodes.find((n) => n.key === selectedKey) || null;
+    const evt = events[index];
+    const shownEvents = events.slice(Math.max(0, index - 12), index + 1);
+    const runs = (hist.runs || [])
+      .slice()
+      .sort((a, b) => String(a.created_at || "").localeCompare(String(b.created_at || "")));
+    const replayRootStateLabel = ROOT_STATE_LABEL[rootState] || rootState;
+    const controls = `<div class="replay-playback">
+      <button type="button" class="small-btn" data-action="replay-prev" ${index <= 0 ? "disabled" : ""}>◀ 上一步</button>
+      <button type="button" class="small-btn primary" data-action="replay-toggle-play">${state.replayPlaying ? "⏸ 暂停" : "▶ 播放"}</button>
+      <button type="button" class="small-btn" data-action="replay-next" ${index >= events.length - 1 ? "disabled" : ""}>下一步 ▶</button>
+      <button type="button" class="small-btn" data-action="replay-end">跳到最新</button>
+      <span class="replay-frame">第 ${index + 1} / ${events.length} 帧 · 根状态 ${escapeHtml(replayRootStateLabel)}</span>
+    </div>
+    <div class="replay-slider-row">
+      <input id="replay-slider" class="replay-slider" type="range" min="0" max="${events.length - 1}" value="${index}" step="1" />
+      <span class="replay-current-event"><span class="rt-event-time">${escapeHtml(fmtClock(evt.at))}</span> <span class="rt-event-kind">${escapeHtml(evt.kind || "")}</span> ${escapeHtml(replayEventsBrief(evt))}</span>
+    </div>`;
+    const runsHtml = runs.length
+      ? `<div class="replay-runs">${runs
+          .map((run) => {
+            const status = run.status || "";
+            const label = status === "done" ? "完成" : status === "error" ? "失败" : status;
+            return `<div class="replay-run-row">
+              <span class="pill ${status === "done" ? "green" : status === "error" ? "red" : "amber"}">${escapeHtml(label)}</span>
+              <span class="rt-kind-badge ${escapeHtml(run.kind || "worker")}">${escapeHtml(String(run.kind || "").toUpperCase())}</span>
+              ${run.node_key ? `<code>${escapeHtml(run.node_key)}</code>` : ""}
+              <span>acp:${escapeHtml(run.agent || "?")}</span>
+              ${run.attempt ? `<span>attempt ${run.attempt}</span>` : ""}
+              <span>${formatDuration(run.duration_ms)}</span>
+              <span>工具 ${run.tool_calls || 0}</span>
+              ${run.acp_session_id ? `<code>${escapeHtml(run.acp_session_id)}</code>` : ""}
+              ${run.error ? `<span class="rt-error-inline" title="${escapeHtml(run.error)}">${escapeHtml(truncateText(run.error, 80))}</span>` : ""}
+            </div>`;
+          })
+          .join("")}</div>`
+      : `<div class="rt-empty-inline">暂无 gateway 运行记录${hist.runs_error ? `：${escapeHtml(hist.runs_error)}` : "。"}</div>`;
+    return `${selector}
+      ${controls}
+      <div class="rt-section">
+        <div class="rt-section-title">DAG 回放 <span class="rt-section-sub">第 ${index + 1}/${events.length} 帧 · 点击节点查看该时刻详情</span></div>
+        <div class="replay-stage">
+          ${renderDagLegend()}
+          ${renderDagSvg(replayNodes, { selectedKey, markerId: `replay-${safeId(root.id)}`, rootId: root.id, scope: "replay", zoom: state.dagZoom.replay })}
+          ${selectedNode ? renderNodeDetail(selectedNode) : `<div class="dag-hint">拖动时间滑块或点击播放，查看 DAG 节点随事件变化；点击节点查看该帧状态与详情。</div>`}
+        </div>
+      </div>
+      <div class="rt-replay-grid">
+        <div class="rt-section">
+          <div class="rt-section-title">事件回放（截至当前帧）</div>
+          <div class="rt-event-list replay-events">${shownEvents
+            .map(
+              (e) => `<div class="rt-event-item${e === evt ? " current" : ""}">
+                <span class="rt-event-time">${escapeHtml(fmtClock(e.at))}</span>
+                <span class="rt-event-kind">${escapeHtml(e.kind || "")}</span>
+                <span class="rt-event-text">${escapeHtml(replayEventsBrief(e))}</span>
+              </div>`,
+            )
+            .join("")}</div>
+        </div>
+        <div class="rt-section">
+          <div class="rt-section-title">Gateway 运行历史（${runs.length}）</div>
+          ${runsHtml}
+        </div>
+      </div>`;
+  }
+
+  // Preserve <details> open state when polling replaces a container's innerHTML.
+  function captureOpenDetails(container) {
+    const states = [];
+    if (!container) return states;
+    const counts = new Map();
+    container.querySelectorAll("details").forEach((d) => {
+      const summary = (d.querySelector("summary") ? d.querySelector("summary").textContent : "").trim().slice(0, 100);
+      const seen = counts.get(summary) || 0;
+      counts.set(summary, seen + 1);
+      states.push({ key: summary + "|" + seen, open: d.open });
+    });
+    return states;
+  }
+
+  function restoreOpenDetails(container, states) {
+    if (!container || !states || !states.length) return;
+    const openByKey = new Map(states.map((s) => [s.key, s.open]));
+    const counts = new Map();
+    container.querySelectorAll("details").forEach((d) => {
+      const summary = (d.querySelector("summary") ? d.querySelector("summary").textContent : "").trim().slice(0, 100);
+      const seen = counts.get(summary) || 0;
+      counts.set(summary, seen + 1);
+      const key = summary + "|" + seen;
+      if (openByKey.has(key)) d.open = openByKey.get(key);
+    });
+  }
+
+  function renderRuntimeOverlay() {
+    const body = $("rt-body");
+    if (!body) return;
+    const rt = state.runtime;
+    if (!rt) {
+      body.innerHTML = `<div class="rt-empty">${
+        state.runtimeError ? `无法获取运行实况：${escapeHtml(state.runtimeError)}` : "正在加载运行实况…"
+      }</div>`;
+      return;
+    }
+    const scrollTop = body.scrollTop;
+    const roots = rt.roots || [];
+    const liveRuns = runtimeLiveRuns();
+    const activeRoots = roots.filter((root) => ["running", "verifying"].includes(root.state));
+    const runningNodes = roots.reduce(
+      (sum, root) => sum + (root.nodes || []).filter((n) => nodeStatusForCss(n.status) === "running").length,
+      0,
+    );
+    const busy = liveRuns.filter((run) => run.status === "running");
+    const agents = rt.agents || [];
+    const onlineAgents = agents.filter((agent) => agent.health && agent.health.ok).length;
+    const selected = state.rtSelected;
+    const sortedRoots = roots.slice().sort((a, b) => {
+      const activeA = ["running", "verifying"].includes(a.state) ? 0 : 1;
+      const activeB = ["running", "verifying"].includes(b.state) ? 0 : 1;
+      if (activeA !== activeB) return activeA - activeB;
+      return String(b.created_at || "").localeCompare(String(a.created_at || ""));
+    });
+    const sortedLive = liveRuns.slice().sort((a, b) => {
+      const rank = (r) => (r.status === "running" ? 0 : 1);
+      if (rank(a) !== rank(b)) return rank(a) - rank(b);
+      return String(b.started_at || "").localeCompare(String(a.started_at || ""));
+    });
+    const events = (rt.events || []).slice().reverse();
+    const summaryHtml = `<div class="rt-summary">
+      <div class="rt-stat"><div class="rt-stat-num">${activeRoots.length}</div><div class="rt-stat-label">活跃任务</div></div>
+      <div class="rt-stat"><div class="rt-stat-num">${runningNodes}</div><div class="rt-stat-label">运行中节点</div></div>
+      <div class="rt-stat"><div class="rt-stat-num">${busy.length}</div><div class="rt-stat-label">执行中 Agent 调用</div></div>
+      <div class="rt-stat"><div class="rt-stat-num">${onlineAgents}/${agents.length}</div><div class="rt-stat-label">在线 Agent 后端</div></div>
+      <div class="rt-stat wide"><div class="rt-stat-num small">${escapeHtml(rt.default_agent || "-")}</div><div class="rt-stat-label">默认执行绑定</div></div>
+    </div>`;
+    const liveSection = sortedLive.length
+      ? sortedLive.map((run) => renderLiveRunCard(run)).join("")
+      : `<div class="rt-empty-inline">暂无 planner / worker 执行记录（gateway /api/live 不可用${rt.gateway_error ? `：${escapeHtml(rt.gateway_error)}` : ""}）。</div>`;
+    const taskSection = sortedRoots.length
+      ? sortedRoots
+          .slice(0, 20)
+          .map((root) => {
+            const sel = selected && selected.rootId === root.id ? selected.key : null;
+            return renderTaskCard(root, { selectedKey: sel });
+          })
+          .join("")
+      : `<div class="rt-empty-inline">还没有任务。在会话里让「超级助手」拆解一个 DAG 后，这里会实时显示。</div>`;
+    const eventsSection = events.length
+      ? events
+          .slice(0, 40)
+          .map((evt) => {
+            const data = evt.data || {};
+            const brief =
+              data.node_key ||
+              data.decision ||
+              data.title ||
+              data.reason ||
+              data.error ||
+              (data.actions ? "" : "");
+            return `<div class="rt-event-item">
+              <span class="rt-event-time">${escapeHtml(fmtTime(evt.at))}</span>
+              <span class="rt-event-kind">${escapeHtml(evt.kind || "")}</span>
+              <span class="rt-event-text">${escapeHtml(brief ? `${brief}` : "")}${evt.root_work_item_id ? ` <code>${escapeHtml(evt.root_work_item_id)}</code>` : ""}</span>
+            </div>`;
+          })
+          .join("")
+      : `<div class="rt-empty-inline">暂无编排事件。</div>`;
+    const tabsHtml = renderViewTabs();
+    let viewHtml;
+    if (state.rtView === "agents") {
+      viewHtml = `<div class="rt-section">
+        <div class="rt-section-title">Agent 视角 <span class="rt-section-sub">按 acp:<agent> 聚合：谁在执行、执行了什么、进度与历史</span></div>
+        ${renderAgentPerspective()}
+      </div>`;
+    } else if (state.rtView === "replay") {
+      viewHtml = renderReplayView();
+    } else {
+      viewHtml = `
+      <div class="rt-section">
+        <div class="rt-section-title">Agent 池与角色定义 <span class="rt-section-sub">哪些 Agent 可以执行 Planner / Worker</span></div>
+        ${renderAgentsSection()}
+      </div>
+      <div class="rt-section">
+        <div class="rt-section-title">Agent 执行实况 <span class="rt-section-sub">planner / worker 调用 · opencode 实时工具调用与输出</span></div>
+        ${liveSection}
+      </div>
+      <div class="rt-section">
+        <div class="rt-section-title">任务与 DAG 运行图 <span class="rt-section-sub">点击节点查看指令、Agent、工具调用与验收</span></div>
+        ${taskSection}
+      </div>
+      <div class="rt-section">
+        <div class="rt-section-title">编排审计事件 <span class="rt-section-sub">orchestrator events.jsonl 最近记录</span></div>
+        <div class="rt-timeline">${eventsSection}</div>
+      </div>`;
+    }
+    const openDetails = captureOpenDetails(body);
+    body.innerHTML = `
+      ${summaryHtml}
+      ${tabsHtml}
+      ${state.runtimeError ? `<div class="rt-error">运行实况刷新异常：${escapeHtml(state.runtimeError)}</div>` : ""}
+      ${viewHtml}`;
+    restoreOpenDetails(body, openDetails);
+    body.scrollTop = scrollTop;
+    const sub = $("rt-sub");
+    if (sub) {
+      sub.textContent = `每 1.2 秒刷新 · 最近刷新 ${new Date().toLocaleTimeString()} · 数据源 orchestrator /api/runtime + gateway /api/live + bridge /api/acp/live`;
+    }
+  }
+
+  function updateRuntimeBadge() {
+    const badge = $("runtime-badge");
+    const entry = $("btn-runtime");
+    if (!badge || !entry) return;
+    const rt = state.runtime;
+    let count = 0;
+    if (rt) {
+      const roots = rt.roots || [];
+      count += roots.filter((root) => ["running", "verifying"].includes(root.state)).length;
+      count += runtimeLiveRuns().filter((run) => run.status === "running").length;
+    }
+    entry.classList.toggle("is-live", count > 0);
+    if (count > 0) {
+      badge.textContent = String(count);
+      badge.classList.remove("hidden");
+    } else {
+      badge.classList.add("hidden");
+    }
+  }
+
+  function renderRuntimeAware() {
+    updateRuntimeBadge();
+    renderInspector();
+    if (state.runtimeModalOpen) renderRuntimeOverlay();
+  }
+
+  async function refreshRuntime() {
+    if (state.runtimeInFlight) return;
+    state.runtimeInFlight = true;
+    try {
+      const data = await api("/api/runtime");
+      state.runtime = data || {};
+      state.runtimeError = null;
+      renderRuntimeAware();
+    } catch (err) {
+      state.runtimeError = err.message;
+      updateRuntimeBadge();
+      if (state.runtimeModalOpen) renderRuntimeOverlay();
+    } finally {
+      state.runtimeInFlight = false;
+    }
+  }
+
+  function openRuntimeModal() {
+    state.runtimeModalOpen = true;
+    // Reopening the overlay always follows the currently selected task unless
+    // the user changes the task inside the replay dropdown.
+    state.replayRootPinned = false;
+    if (state.selectedRootId && state.replayRootId !== state.selectedRootId) {
+      state.replayRootId = state.selectedRootId;
+      state.rtHistory = null;
+      state.replayIndex = null;
+      state.replayNodeKey = null;
+      stopReplay();
+    }
+    const overlay = $("runtime-overlay");
+    if (overlay) overlay.classList.remove("hidden");
+    renderRuntimeOverlay();
+    refreshRuntime();
+  }
+
+  function closeRuntimeModal() {
+    stopReplay();
+    state.runtimeModalOpen = false;
+    const overlay = $("runtime-overlay");
+    if (overlay) overlay.classList.add("hidden");
+  }
+
+  function selectDagNode(rootId, key, inOverlay) {
+    if (inOverlay) {
+      state.rtSelected = rootId && key ? { rootId, key } : null;
+      renderRuntimeOverlay();
+      return;
+    }
+    if (rootId) state.selectedRootId = rootId;
+    state.selectedNodeKey = key;
+    state.followLatest = false;
+    renderMessages();
+    renderInspector();
+  }
+
+  // -------------------------------------------------------------------------
   // Inspector (DAG + delivery workbench)
   // -------------------------------------------------------------------------
 
@@ -664,23 +2052,31 @@
 
   function renderInspector() {
     const body = $("inspector-body");
+    if (!body) return;
     const roots = collectRoots();
-    let record = state.selectedRootId ? roots.get(state.selectedRootId) : null;
-    if (!record) {
-      // Prefer the latest root in the active conversation, then any conversation.
-      let fallback = null;
+    const rtRoots = runtimeRoots();
+    let rootId = state.selectedRootId || null;
+    if (rootId && !roots.has(rootId) && !runtimeRoot(rootId)) rootId = null;
+    if (!rootId) {
+      let fallbackId = null;
       for (const conv of state.conversations) {
         const list = messagesOf(conv.id);
         for (let i = list.length - 1; i >= 0; i--) {
           const card = list[i].card;
           if (card && card.root_id) {
-            fallback = roots.get(card.root_id);
+            fallbackId = card.root_id;
             break;
           }
         }
-        if (fallback) break;
+        if (fallbackId) break;
       }
-      record = fallback;
+      if (!fallbackId && rtRoots.length) fallbackId = rtRoots[0].id;
+      rootId = fallbackId;
+    }
+    let record = rootId ? roots.get(rootId) : null;
+    const rd = rootId ? runtimeRoot(rootId) : null;
+    if (!record && rd) {
+      record = { rootId: rd.id, work: null, delivery: null, convId: rd.conversation_id, ts: rd.created_at };
     }
     if (!record) {
       body.innerHTML = `<div class="insp-empty">
@@ -701,81 +2097,137 @@
       return;
     }
 
+    const rid = record.rootId;
     const work = record.work;
     const delivery = record.delivery;
-    const title = (work && work.title) || (delivery && delivery.title) || "任务";
-    let stateKey = (work && work.state) || (delivery && delivery.acceptance && delivery.acceptance.state === "pending" ? "verifying" : "closed");
-    if (delivery && delivery.acceptance && delivery.acceptance.state === "pending") stateKey = "verifying";
-    if (work && work.state === "running" && delivery && delivery.acceptance && delivery.acceptance.state === "rejected") stateKey = "running";
+    const rootData = rd || runtimeRoot(rid);
+    const title = (rootData && rootData.title) || (work && work.title) || (delivery && delivery.title) || "任务";
+    let stateKey =
+      (rootData && rootData.state) ||
+      (work && work.state) ||
+      (delivery && delivery.acceptance && delivery.acceptance.state === "pending" ? "verifying" : "closed");
+    if (!(rootData && rootData.state)) {
+      if (delivery && delivery.acceptance && delivery.acceptance.state === "pending") stateKey = "verifying";
+      if (work && work.state === "running" && delivery && delivery.acceptance && delivery.acceptance.state === "rejected") stateKey = "running";
+    }
     const pillClass = ROOT_STATE_PILL[stateKey] || "gray";
     const stateLabel = ROOT_STATE_LABEL[stateKey] || stateKey;
-    const policy = (work && work.acceptance_policy) || (delivery && delivery.acceptance && delivery.acceptance.policy) || "auto";
-
-    const nodes = (work && work.nodes) || delivery && delivery.nodes || [];
-    const nodeHtml = nodes
-      .map((node) => {
-        const status = node.status || "blocked";
-        const traceHtml = renderTraceChips(node.trace, 4);
-        const ticketTag = node.ticket_code
-          ? `<span class="ticket-tag" title="工单 ${escapeHtml(node.ticket_id || "")}">${escapeHtml(node.ticket_code)}</span>`
-          : "";
-        return `<div class="insp-node">
-          <div class="node-dot ${escapeHtml(status)}">${nodeIcon(status)}</div>
-          <div class="node-main">
-            <div class="insp-node-title">${ticketTag}${escapeHtml(node.title)}</div>
-            <div class="insp-node-desc">${escapeHtml(node.description || "")}${node.summary ? ` · ${escapeHtml(node.summary)}` : ""}</div>
-            ${traceHtml}
-          </div>
-        </div>`;
-      })
-      .join("");
-
-    const planSource = (work && work.plan_source) || "";
-    const planRationale = (work && work.plan_rationale) || "";
+    const policy =
+      (rootData && rootData.acceptance) ||
+      (work && work.acceptance_policy) ||
+      (delivery && delivery.acceptance && delivery.acceptance.policy) ||
+      "auto";
+    const planSource = (rootData && rootData.plan_source) || (work && work.plan_source) || "";
+    const planRationale = (rootData && rootData.plan_rationale) || (work && work.plan_rationale) || "";
     const plannerLabel = plannerLabelFor(planSource);
+    const nodes = rootData ? (rootData.nodes || []).map(mapRuntimeNode) : ((work && work.nodes) || []).map(mapCardNode);
+    const doneCount = nodes.filter((n) => nodeStatusForCss(n.status) === "done").length;
+    const pct = nodes.length ? Math.round((doneCount / nodes.length) * 100) : 0;
+    const selectedKey = state.selectedNodeKey;
+    const selectedNode = nodes.find((n) => n.key === selectedKey) || null;
+    const rootElapsed = rootData && rootData.elapsed_ms != null ? rootData.elapsed_ms : null;
+    const etaMs = stateKey === "running" ? estimateRemaining(nodes, rootData || { max_parallel: rootData && rootData.max_parallel }) : null;
+    const rootStarted = rootData && (rootData.started_at || rootData.created_at);
+    const rootFinished = rootData && rootData.finished_at;
+    const timingText = `${
+      stateKey === "running" ? "已运行" : stateKey === "verifying" ? "等待验收 · 总耗时" : "总耗时"
+    } ${formatDuration(rootElapsed)}${
+      rootStarted ? ` · 开始 ${fmtClock(rootStarted)}` : ""
+    }${rootFinished ? ` · 结束 ${fmtClock(rootFinished)}` : ""}${
+      stateKey === "running"
+        ? etaMs != null
+          ? ` · 预计剩余约 ${formatDuration(etaMs)}（估算）`
+          : " · 预计剩余：等待首个节点完成后估算"
+        : ""
+    }`;
+    const pendingAccept = delivery && delivery.acceptance && delivery.acceptance.state === "pending";
+    const deliveryInfo =
+      delivery ||
+      (rootData && rootData.bundle
+        ? {
+            summary: rootData.bundle.summary,
+            artifacts: rootData.bundle.artifacts || [],
+            checks: rootData.bundle.checks || [],
+            acceptance: {
+              policy: rootData.acceptance || policy,
+              state: rootData.acceptance_state || "",
+              by: rootData.acceptance_by || null,
+            },
+          }
+        : null);
+    const rootTicket = (rootData && rootData.ticket_code) || (work && work.ticket_code) || "";
     let html = `<div class="insp-card">
-      <div class="insp-card-title">${escapeHtml(title)}</div>
-      <div class="insp-card-meta">root ${escapeHtml(record.rootId)} · ${escapeHtml(POLICY_LABEL[policy] || policy)}${plannerLabel ? ` · ${escapeHtml(plannerLabel)}` : ""}</div>
+      <div class="insp-card-title">${rootTicket ? `<span class="ticket-tag root">${escapeHtml(rootTicket)}</span>` : ""}${escapeHtml(title)}</div>
+      <div class="insp-card-meta">root ${escapeHtml(rid)} · ${escapeHtml(POLICY_LABEL[policy] || policy)}${plannerLabel ? ` · ${escapeHtml(plannerLabel)}` : ""}${state.runtime ? ` · <span class="insp-live-flag"><span class="rt-live-dot"></span>实时</span>` : ""}</div>
       ${planRationale ? `<div class="insp-plan-note" title="${escapeHtml(planRationale)}">${escapeHtml(planRationale)}</div>` : ""}
+      ${rootData && rootData.plan_assumptions && rootData.plan_assumptions.length ? `<div class="insp-plan-assumptions">${escapeHtml(rootData.plan_assumptions.join("；"))}</div>` : ""}
       <div class="acceptance-row" style="border-top:0;padding-top:6px;margin-top:6px">
         <span class="pill ${pillClass}">${escapeHtml(stateLabel)}</span>
-        <span>${nodes.length} 个节点</span>
+        <span>${nodes.length} 个节点 · ${doneCount} 完成</span>
       </div>
-      ${nodeHtml ? `<div class="insp-nodes">${nodeHtml}</div>` : ""}
+      <div class="progress-track"><div class="progress-fill ${doneCount === nodes.length && nodes.length ? "done" : ""}" style="width:${pct}%"></div></div>
+      <div class="insp-timing">⏱ ${escapeHtml(timingText)}</div>
+      <div class="insp-section">
+        <div class="insp-section-title">DAG 运行图 <span class="insp-section-hint">点击节点查看详情</span></div>
+        ${
+          nodes.length
+            ? `${renderDagLegend()}${renderDagSvg(nodes, { selectedKey, markerId: `insp-${safeId(rid)}`, rootId: rid, scope: "insp" })}`
+            : `<div class="insp-empty" style="font-size:11.5px">暂无节点</div>`
+        }
+        ${selectedNode ? renderNodeDetail(selectedNode) : `<div class="dag-hint">点击上方节点查看执行 Agent、实时工具调用、产物与检查结果</div>`}
+      </div>
+      <div class="card-actions">
+        ${stateKey === "running" ? `<button class="small-btn danger" type="button" data-action="cancel" data-root="${escapeHtml(rid)}">取消任务</button>` : ""}
+        ${stateKey === "failed" ? `<button class="small-btn primary" type="button" data-action="retry" data-root="${escapeHtml(rid)}">重试失败任务</button>` : ""}
+        <button class="small-btn" type="button" data-action="open-runtime" data-root="${escapeHtml(rid)}">打开运行实况</button>
+      </div>
       ${
-        work && work.state === "running"
-          ? `<div class="card-actions"><button class="small-btn danger" type="button" data-action="cancel" data-root="${escapeHtml(record.rootId)}">取消任务</button></div>`
-          : ""
-      }
-      ${
-        delivery && delivery.acceptance && delivery.acceptance.state === "pending"
+        pendingAccept
           ? `<div class="card-actions">
-               <button class="small-btn primary" type="button" data-action="accept" data-root="${escapeHtml(record.rootId)}">接受交付</button>
-               <button class="small-btn danger" type="button" data-action="reject" data-root="${escapeHtml(record.rootId)}">驳回并返工</button>
+               <button class="small-btn primary" type="button" data-action="accept" data-root="${escapeHtml(rid)}">接受交付</button>
+               <button class="small-btn danger" type="button" data-action="reject" data-root="${escapeHtml(rid)}">驳回并返工</button>
              </div>`
           : ""
       }
+      ${rootData && rootData.rejection_reason ? `<div class="acceptance-row"><span class="pill red">已驳回</span><span>${escapeHtml(rootData.rejection_reason)}</span></div>` : ""}
     </div>`;
 
-    if (delivery) {
-      if (delivery.summary) {
-        html += `<div class="insp-section"><div class="insp-section-title">交付摘要</div><div class="summary-text" style="font-size:12.5px">${escapeHtml(delivery.summary)}</div></div>`;
+    const deploymentInfo =
+      (deliveryInfo && deliveryInfo.deployment) ||
+      (rootData &&
+        (rootData.nodes || [])
+          .slice()
+          .reverse()
+          .map((n) => n && n.result && n.result.output && n.result.output.deployment)
+          .find(Boolean)) ||
+      null;
+    if (deploymentInfo) {
+      html += `<div class="insp-section"><div class="insp-section-title">已部署服务</div>${renderDeploymentBox(deploymentInfo)}</div>`;
+    }
+    if (deliveryInfo) {
+      if (deliveryInfo.summary) {
+        html += `<div class="insp-section"><div class="insp-section-title">交付摘要</div><div class="summary-text" style="font-size:12.5px">${escapeHtml(deliveryInfo.summary)}</div></div>`;
       }
-      if (delivery.artifacts && delivery.artifacts.length) {
-        html += `<div class="insp-section"><div class="insp-section-title">交付物</div>${renderArtifacts(delivery.artifacts, false)}</div>`;
+      if (deliveryInfo.artifacts && deliveryInfo.artifacts.length) {
+        html += `<div class="insp-section"><div class="insp-section-title">交付物</div>${renderArtifacts(deliveryInfo.artifacts, false)}</div>`;
       }
-      if (delivery.checks && delivery.checks.length) {
-        html += `<div class="insp-section"><div class="insp-section-title">自检结果</div>${renderChecks(delivery.checks, false)}</div>`;
+      if (deliveryInfo.checks && deliveryInfo.checks.length) {
+        html += `<div class="insp-section"><div class="insp-section-title">自检结果</div>${renderChecks(deliveryInfo.checks, false)}</div>`;
       }
+    }
+    if (rootData) {
+      html += `<div class="insp-section insp-context-section">${renderSharedContextHtml(rootData.shared_context)}</div>`;
     }
     html += `<div class="insp-section" id="insp-tickets-section">
       <div class="insp-section-title">工单组件 · WorkItem + blocks DAG</div>
-      <div id="insp-tickets-body" class="ticket-list"><div class="insp-empty" style="font-size:11.5px">加载工单组件…</div></div>
+      <div id="insp-tickets-body" class="ticket-list">${renderTicketGraphHtml(rid)}</div>
     </div>`;
     html += `<hr class="insp-divider" />
-      <div class="insp-empty" style="font-size:11.5px">任务状态实时同步自 orchestrator；工单与 blocks 关系来自 workitem-service；产物由 artifact-service 独立存储并按 SHA-256 校验。</div>`;
+      <div class="insp-empty" style="font-size:11.5px">任务状态实时同步自 orchestrator（每 1.2s 轮询 /api/runtime）；实时 Agent 执行来自 gateway /api/live 与 bridge /api/acp/live；工单来自 workitem-service；产物由 artifact-service 按 SHA-256 存储。</div>`;
+    const openDetails = captureOpenDetails(body);
     body.innerHTML = html;
-    loadTicketGraph(record.rootId);
+    restoreOpenDetails(body, openDetails);
+    ensureTicketGraph(rid);
   }
 
   const TICKET_STATUS_LABEL = {
@@ -786,70 +2238,84 @@
     cancelled: "已取消",
   };
 
-  async function loadTicketGraph(rootId) {
-    try {
-      const graph = await api(`/api/roots/${encodeURIComponent(rootId)}/tickets`);
-      if (state.selectedRootId && state.selectedRootId !== rootId) return;
-      const target = $("insp-tickets-body");
-      if (!target) return;
-      const root = graph.root || {};
-      const tasks = graph.items || [];
-      const all = [root, ...tasks].filter((item) => item && item.id);
-      const codeById = {};
-      for (const item of all) codeById[item.id] = item.code || item.id;
-      const ready = new Set(graph.ready_ids || []);
-      const rows = all
-        .map((item) => {
-          const isRoot = item.kind === "root";
-          const blocks = (item.blocks || []).map((id) => codeById[id] || id);
-          const blockText = blocks.length
-            ? `blocks 前驱：${blocks.join("、")} → 本工单`
-            : isRoot
-              ? "根工单（验收容器 + DAG 根）"
-              : "无前置依赖（根节点）";
-          const isReady = !isRoot && ready.has(item.id);
-          const statusKey = isRoot ? item.root_state || item.status : isReady ? "ready" : item.status;
-          const label = isRoot
-            ? ROOT_STATE_LABEL[item.root_state] || TICKET_STATUS_LABEL[item.status] || item.status || ""
-            : isReady
-              ? "就绪"
-              : TICKET_STATUS_LABEL[item.status] || item.status || "";
-          const pill = isRoot
-            ? ROOT_STATE_PILL[item.root_state] || "gray"
-            : item.status === "done"
-              ? "green"
-              : item.status === "failed"
-                ? "red"
-                : item.status === "running"
-                  ? "amber"
-                  : isReady
-                    ? "blue"
-                    : "gray";
-          const attempt = item.attempt > 0 ? ` · attempt ${item.attempt}` : "";
-          return `<div class="ticket-item ${escapeHtml(item.kind || "")} ${escapeHtml(item.status || "")}" data-ticket="${escapeHtml(item.code || "")}">
-            <div class="ticket-head">
-              <span class="ticket-code">${escapeHtml(item.code || "")}</span>
-              <span class="ticket-kind">${isRoot ? "根工单" : "子工单"}</span>
-              <span class="pill ${pill}">${escapeHtml(label)}</span>
-            </div>
-            <div class="ticket-title">${escapeHtml(item.title || "")}</div>
-            <div class="ticket-meta">${escapeHtml(blockText)}${escapeHtml(attempt)}</div>
-          </div>`;
-        })
-        .join("");
-      const blockEdges = (graph.relations || [])
-        .filter((rel) => rel.kind === "blocks")
-        .map((rel) => `${codeById[rel.from_id] || rel.from_id} → ${codeById[rel.to_id] || rel.to_id}`);
-      const readyCodes = [...ready].map((id) => codeById[id] || id);
-      target.innerHTML =
-        rows +
-        `<div class="ticket-edges">blocks 依赖边（DAG）：${blockEdges.length ? escapeHtml(blockEdges.join(" · ")) : "无"}<br>ready 集合：${readyCodes.length ? escapeHtml(readyCodes.join("、")) : "（无）"}</div>`;
-    } catch (err) {
-      const target = $("insp-tickets-body");
-      if (target) {
-        target.innerHTML = `<div class="insp-empty" style="font-size:11.5px">工单组件不可用：${escapeHtml(err.message)}</div>`;
-      }
+  function renderTicketGraphHtml(rootId) {
+    const cached = state.ticketGraphs[rootId];
+    if (!cached) return `<div class="insp-empty" style="font-size:11.5px">加载工单组件…</div>`;
+    if (cached.status === "error") {
+      return `<div class="insp-empty" style="font-size:11.5px">工单组件不可用：${escapeHtml(cached.error)}</div>`;
     }
+    const graph = cached.graph || {};
+    const root = graph.root || {};
+    const tasks = graph.items || [];
+    const all = [root, ...tasks].filter((item) => item && item.id);
+    const codeById = {};
+    for (const item of all) codeById[item.id] = item.code || item.id;
+    const ready = new Set(graph.ready_ids || []);
+    const rows = all
+      .map((item) => {
+        const isRoot = item.kind === "root";
+        const blocks = (item.blocks || []).map((id) => codeById[id] || id);
+        const blockText = blocks.length
+          ? `blocks 前驱：${blocks.join("、")} → 本工单`
+          : isRoot
+            ? "根工单（验收容器 + DAG 根）"
+            : "无前置依赖（根节点）";
+        const isReady = !isRoot && ready.has(item.id);
+        const label = isRoot
+          ? ROOT_STATE_LABEL[item.root_state] || TICKET_STATUS_LABEL[item.status] || item.status || ""
+          : isReady
+            ? "就绪"
+            : TICKET_STATUS_LABEL[item.status] || item.status || "";
+        const pill = isRoot
+          ? ROOT_STATE_PILL[item.root_state] || "gray"
+          : item.status === "done"
+            ? "green"
+            : item.status === "failed"
+              ? "red"
+              : item.status === "running"
+                ? "amber"
+                : isReady
+                  ? "blue"
+                  : "gray";
+        const attempt = item.attempt > 0 ? ` · attempt ${item.attempt}` : "";
+        return `<div class="ticket-item ${escapeHtml(item.kind || "")} ${escapeHtml(item.status || "")}" data-ticket="${escapeHtml(item.code || "")}">
+          <div class="ticket-head">
+            <span class="ticket-code">${escapeHtml(item.code || "")}</span>
+            <span class="ticket-kind">${isRoot ? "根工单" : "子工单"}</span>
+            <span class="pill ${pill}">${escapeHtml(label)}</span>
+          </div>
+          <div class="ticket-title">${escapeHtml(item.title || "")}</div>
+          <div class="ticket-meta">${escapeHtml(blockText)}${escapeHtml(attempt)}</div>
+        </div>`;
+      })
+      .join("");
+    const blockEdges = (graph.relations || [])
+      .filter((rel) => rel.kind === "blocks")
+      .map((rel) => `${codeById[rel.from_id] || rel.from_id} → ${codeById[rel.to_id] || rel.to_id}`);
+    const readyCodes = [...ready].map((id) => codeById[id] || id);
+    return (
+      rows +
+      `<div class="ticket-edges">blocks 依赖边（DAG）：${blockEdges.length ? escapeHtml(blockEdges.join(" · ")) : "无"}<br>ready 集合：${readyCodes.length ? escapeHtml(readyCodes.join("、")) : "（无）"}</div>`
+    );
+  }
+
+  function ensureTicketGraph(rootId) {
+    if (!rootId) return;
+    const cached = state.ticketGraphs[rootId];
+    const fresh = cached && Date.now() - (cached.fetchedAt || 0) < 4000;
+    if (fresh || state.ticketLoading[rootId]) return;
+    state.ticketLoading[rootId] = true;
+    api(`/api/roots/${encodeURIComponent(rootId)}/tickets`)
+      .then((graph) => {
+        state.ticketGraphs[rootId] = { status: "ok", graph, fetchedAt: Date.now() };
+      })
+      .catch((err) => {
+        state.ticketGraphs[rootId] = { status: "error", error: err.message, fetchedAt: Date.now() };
+      })
+      .finally(() => {
+        state.ticketLoading[rootId] = false;
+        renderInspector();
+      });
   }
 
   // -------------------------------------------------------------------------
@@ -902,6 +2368,8 @@
         }),
       });
       if (result && result.message) toast(result.message);
+      refreshRuntime();
+      setTimeout(refreshRuntime, 600);
     } catch (err) {
       toast(err.message);
     }
@@ -1007,6 +2475,25 @@
   }
 
   document.addEventListener("click", (event) => {
+    const zoomBtn = event.target.closest && event.target.closest("[data-dag-zoom]");
+    if (zoomBtn) {
+      handleDagZoomClick(zoomBtn);
+      return;
+    }
+    const dagEl = event.target.closest && event.target.closest("[data-dag-node]");
+    if (dagEl) {
+      if (Date.now() - (state.dagDraggedAt || 0) < 250) return;
+      const shell = dagEl.closest ? dagEl.closest(".dag-shell") : null;
+      const scope = shell ? shell.getAttribute("data-dag-scope") : null;
+      if (scope === "replay") {
+        state.replayNodeKey = dagEl.getAttribute("data-dag-node");
+        renderRuntimeOverlay();
+        return;
+      }
+      const inOverlay = Boolean(dagEl.closest("#runtime-overlay"));
+      selectDagNode(dagEl.getAttribute("data-dag-root") || null, dagEl.getAttribute("data-dag-node"), inOverlay);
+      return;
+    }
     const target = event.target.closest("[data-conv]");
     if (target) {
       selectConversation(target.getAttribute("data-conv"));
@@ -1016,10 +2503,70 @@
     if (actionEl) {
       const action = actionEl.getAttribute("data-action");
       if (action === "inspect") {
-        state.selectedRootId = actionEl.getAttribute("data-root");
+        const nextRoot = actionEl.getAttribute("data-root");
+        if (state.selectedRootId !== nextRoot) state.selectedNodeKey = null;
+        state.selectedRootId = nextRoot;
         state.followLatest = false;
         renderMessages();
         renderInspector();
+      } else if (action === "open-runtime") {
+        if (actionEl.getAttribute("data-root")) state.selectedRootId = actionEl.getAttribute("data-root");
+        openRuntimeModal();
+      } else if (action === "rt-open-root") {
+        const rootId = actionEl.getAttribute("data-root");
+        state.selectedRootId = rootId;
+        state.selectedNodeKey = null;
+        state.followLatest = false;
+        closeRuntimeModal();
+        renderMessages();
+        renderInspector();
+      } else if (action === "rt-view") {
+        const nextView = actionEl.getAttribute("data-view") || "tasks";
+        if (nextView !== "replay") stopReplay();
+        state.rtView = nextView;
+        renderRuntimeOverlay();
+      } else if (action === "rt-agent-filter") {
+        state.rtAgentFilter = actionEl.getAttribute("data-agent") || "all";
+        renderRuntimeOverlay();
+      } else if (action === "replay-prev") {
+        stopReplay();
+        if (state.replayIndex != null) state.replayIndex = Math.max(0, state.replayIndex - 1);
+        renderRuntimeOverlay();
+      } else if (action === "replay-next") {
+        stopReplay();
+        const total = (state.rtHistory && state.rtHistory.events && state.rtHistory.events.length) || 0;
+        if (state.replayIndex != null && total) state.replayIndex = Math.min(total - 1, state.replayIndex + 1);
+        renderRuntimeOverlay();
+      } else if (action === "replay-end") {
+        stopReplay();
+        const total = (state.rtHistory && state.rtHistory.events && state.rtHistory.events.length) || 0;
+        state.replayIndex = Math.max(0, total - 1);
+        renderRuntimeOverlay();
+      } else if (action === "replay-toggle-play") {
+        if (state.replayPlaying) {
+          stopReplay();
+          renderRuntimeOverlay();
+        } else {
+          const events = (state.rtHistory && state.rtHistory.events) || [];
+          if (!events.length) return;
+          if (state.replayIndex == null || state.replayIndex >= events.length - 1) state.replayIndex = 0;
+          state.replayPlaying = true;
+          state.replayTimer = setInterval(() => {
+            const currentEvents = (state.rtHistory && state.rtHistory.events) || [];
+            if (!state.runtimeModalOpen || state.rtView !== "replay") {
+              stopReplay();
+              return;
+            }
+            if (state.replayIndex == null || state.replayIndex >= currentEvents.length - 1) {
+              stopReplay();
+              renderRuntimeOverlay();
+              return;
+            }
+            state.replayIndex += 1;
+            renderRuntimeOverlay();
+          }, 800);
+          renderRuntimeOverlay();
+        }
       } else if (action === "quick") {
         event.preventDefault();
         sendMessage(actionEl.getAttribute("data-text"));
@@ -1032,7 +2579,7 @@
         autoResizeInput();
       } else if (action === "suggest") {
         ensureAgentDirectAndSend(actionEl.getAttribute("data-text"));
-      } else if (action === "accept" || action === "reject" || action === "cancel") {
+      } else if (action === "accept" || action === "reject" || action === "cancel" || action === "retry") {
         doAction(action, actionEl.getAttribute("data-root"));
       }
       return;
@@ -1058,6 +2605,92 @@
   $("modal-backdrop").addEventListener("click", (event) => {
     if (event.target === $("modal-backdrop")) closeModal();
   });
+  const runtimeBtn = $("btn-runtime");
+  if (runtimeBtn) runtimeBtn.addEventListener("click", openRuntimeModal);
+  const runtimeClose = $("rt-close");
+  if (runtimeClose) runtimeClose.addEventListener("click", closeRuntimeModal);
+  const runtimeRefresh = $("rt-refresh");
+  if (runtimeRefresh) {
+    runtimeRefresh.addEventListener("click", () => {
+      state.runtimeInFlight = false;
+      refreshRuntime();
+    });
+  }
+  const runtimeOverlay = $("runtime-overlay");
+  if (runtimeOverlay) {
+    runtimeOverlay.addEventListener("click", (event) => {
+      if (event.target === runtimeOverlay) closeRuntimeModal();
+    });
+  }
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && state.runtimeModalOpen) closeRuntimeModal();
+  });
+  document.addEventListener("change", (event) => {
+    const el = event.target;
+    if (!el) return;
+    if (el.id === "replay-slider") {
+      stopReplay();
+      state.replayIndex = Number(el.value);
+      renderRuntimeOverlay();
+    } else if (el.id === "replay-root-select") {
+      stopReplay();
+      state.replayRootPinned = true;
+      state.replayRootId = el.value;
+      state.replayIndex = null;
+      state.replayNodeKey = null;
+      state.rtHistory = null;
+      renderRuntimeOverlay();
+    }
+  });
+  document.addEventListener(
+    "wheel",
+    (event) => {
+      if (!event.ctrlKey && !event.metaKey) return;
+      const shell = event.target.closest && event.target.closest(".dag-shell");
+      if (!shell) return;
+      event.preventDefault();
+      const scope = shell.getAttribute("data-dag-scope") || "insp";
+      const cur = state.dagZoom[scope] || 1;
+      setDagZoom(scope, cur + (event.deltaY < 0 ? 0.12 : -0.12));
+    },
+    { passive: false },
+  );
+  let dagDrag = null;
+  document.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    const scroll = event.target.closest && event.target.closest(".dag-scroll");
+    if (!scroll) return;
+    dagDrag = {
+      scroll,
+      x: event.clientX,
+      y: event.clientY,
+      left: scroll.scrollLeft,
+      top: scroll.scrollTop,
+      moved: false,
+    };
+  });
+  document.addEventListener("pointermove", (event) => {
+    if (!dagDrag) return;
+    const dx = event.clientX - dagDrag.x;
+    const dy = event.clientY - dagDrag.y;
+    if (!dagDrag.moved && Math.hypot(dx, dy) > 4) {
+      dagDrag.moved = true;
+      dagDrag.scroll.classList.add("dragging");
+    }
+    if (dagDrag.moved) {
+      dagDrag.scroll.scrollLeft = dagDrag.left - dx;
+      dagDrag.scroll.scrollTop = dagDrag.top - dy;
+    }
+  });
+  const endDagDrag = () => {
+    if (dagDrag && dagDrag.moved) {
+      state.dagDraggedAt = Date.now();
+      dagDrag.scroll.classList.remove("dragging");
+    }
+    dagDrag = null;
+  };
+  document.addEventListener("pointerup", endDagDrag);
+  document.addEventListener("pointercancel", endDagDrag);
 
   init();
 })();
