@@ -1,6 +1,19 @@
 [workspace]
 resolver = "3"
-members = ["projects/*/code"]
+members = [
+    "projects/acp-agent/code",
+    "projects/acp-bridge/code",
+    "projects/acp-gateway/code",
+    "projects/agent/code",
+    "projects/agent-context/code",
+    "projects/agent-orchestrator/code",
+    "projects/artifact-service/code",
+    "projects/contracts/code",
+    "projects/im-service/code",
+    "projects/super-agent/code",
+    "projects/web-client/code",
+    "projects/workitem-service/code",
+]
 
 [workspace.package]
 version = "0.1.0"

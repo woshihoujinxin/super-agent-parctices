@@ -11,7 +11,7 @@ Starts the full Super Agent IM stack locally (ACP backend only):
 Planner and worker are both Agent jobs executed through the Agent abstraction
 (`projects/agent`); the concrete backend is ACP (`projects/acp-agent` ->
 acp-gateway -> acp-bridge -> local ACP agent process, default `opencode`).
-Additional ACP agents (dsh / codex adapter / kode ...) are registered through
+Additional ACP agents (dsh / codex / pi / zcode / workbuddy / claudecode ...) are registered through
 BRIDGE_AGENTS_CONFIG + ACP_AGENTS_CONFIG.
 
   pwsh scripts/start-all.ps1                 # default: real ACP agents (opencode planner/worker)
@@ -137,6 +137,18 @@ foreach ($key in @(
   )) {
   $value = [Environment]::GetEnvironmentVariable($key)
   if ($value) { $orchestratorAgentEnv[$key] = $value }
+}
+# Default to the local multi-agent registry (opencode/dsh/codex/pi/zcode)
+# unless the caller explicitly overrides the config or runs deterministic mode.
+if (-not $Deterministic) {
+  if (-not $agentEnv.ContainsKey("BRIDGE_AGENTS_CONFIG")) {
+    $defaultAgents = Join-Path $root "scripts/examples/agents.json"
+    if (Test-Path $defaultAgents) { $agentEnv["BRIDGE_AGENTS_CONFIG"] = "scripts/examples/agents.json" }
+  }
+  if (-not $orchestratorAgentEnv.ContainsKey("ACP_AGENTS_CONFIG")) {
+    $defaultOrchAgents = Join-Path $root "scripts/examples/orchestrator-agents.json"
+    if (Test-Path $defaultOrchAgents) { $orchestratorAgentEnv["ACP_AGENTS_CONFIG"] = "scripts/examples/orchestrator-agents.json" }
+  }
 }
 if ($Deterministic) {
   # Deterministic mode still uses the real ACP driver path

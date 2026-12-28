@@ -1,0 +1,26 @@
+# Super Agent ACP overlay for DeepSeek Harness (dsh).
+# Routes the model through the local Claude Code Router (CCR) using the
+# CUS_API_KEY credential reference (resolved by dsh-acp.mjs wrapper).
+- id: llm-pi-ai
+  config:
+    providers:
+      cus:
+        displayName: cus
+        apiKeyEnv: CUS_API_KEY
+        api: openai-completions
+        baseURL: http://127.0.0.1:3456/v1
+        models:
+          - id: zhipu-anthropic/glm-5.3-flash
+            name: GLM-5.3-Flash
+          - id: zhipu-anthropic/glm-5.3
+            name: GLM-5.3
+
+- id: agent-default-model
+  config:
+    provider: cus
+    model: zhipu-anthropic/glm-5.3-flash
+
+- id: acp
+  config:
+    provider: cus
+    model: zhipu-anthropic/glm-5.3-flash

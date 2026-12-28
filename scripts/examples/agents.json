@@ -4,29 +4,62 @@
       "id": "opencode",
       "name": "OpenCode",
       "command": "opencode",
-      "args": ["acp"],
-      "description": "OpenCode ACP agent (default). Bare command names resolve via PATH; Windows .cmd/.bat shims are wrapped with cmd.exe /C automatically."
+      "args": [
+        "acp"
+      ],
+      "description": "OpenCode ACP agent (default)."
     },
     {
       "id": "dsh",
       "name": "DeepSeek Harness (ACP)",
-      "command": "dsh",
-      "args": ["acp"],
-      "description": "DSH ACP profile (`dsh acp`). Requires DSH provider credentials on the bridge host."
+      "command": "node",
+      "args": [
+        "projects/acp-bridge/code/adapters/dsh-acp.mjs"
+      ],
+      "description": "DeepSeek Harness ACP profile routed via local CCR (CUS provider); wrapper loads ~/.dsh credential refs."
     },
     {
       "id": "codex",
-      "name": "Codex (ACP adapter)",
+      "name": "Codex (ACP)",
       "command": "codex-acp",
       "args": [],
-      "description": "OpenAI Codex via an installed ACP adapter (for example @zed-industries/codex-acp). Point command/args at the adapter on your machine; availability is reported by bridge /api/agents."
+      "description": "Codex via @agentclientprotocol/codex-acp, routed through Claude Code Router (glm-5.3-flash)."
     },
     {
-      "id": "kode",
-      "name": "Kode (ACP)",
-      "command": "kode-acp",
+      "id": "pi",
+      "name": "Pi (ACP)",
+      "command": "node",
+      "args": [
+        "projects/acp-bridge/code/adapters/pi-acp.mjs"
+      ],
+      "description": "Pi coding agent via pi-acp with an isolated PI_CODING_AGENT_DIR routed through local CCR."
+    },
+    {
+      "id": "zcode",
+      "name": "ZCode (ACP)",
+      "command": "node",
+      "args": [
+        "projects/acp-bridge/code/adapters/zcode-acp.mjs"
+      ],
+      "description": "ZCode CLI via Super Agent's zcode-acp adapter (headless zcode -p/-c, native session list/resume from zcode DB)."
+    },
+    {
+      "id": "workbuddy",
+      "name": "WorkBuddy / CodeBuddy (ACP)",
+      "command": "codebuddy",
+      "args": [
+        "--acp",
+        "--model",
+        "custom-local:zhipu-anthropic/glm-5.3-flash"
+      ],
+      "description": "WorkBuddy CodeBuddy Code CLI via ACP stdio, using a custom-local model routed through local CCR (no Tencent login needed)."
+    },
+    {
+      "id": "claudecode",
+      "name": "Claude Code (ACP)",
+      "command": "claude-agent-acp",
       "args": [],
-      "description": "Kode CLI ACP adapter (@shareai-lab/kode)."
+      "description": "Claude Code via @agentclientprotocol/claude-agent-acp (ACP stdio), reusing the local Claude Code / Claude Code Router configuration."
     }
   ]
 }

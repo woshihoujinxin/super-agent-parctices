@@ -3,6 +3,7 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 use acp_bridge::AcpRunResponse;
@@ -52,6 +53,49 @@ pub fn resume_file_name(node_key: &str) -> String {
         })
         .collect();
     format!("RESUME_{clean}.md")
+}
+
+/// Hidden per-workspace session map (`.superagent/sessions.json`) keyed by
+/// `<agent>:<node_key>` so retries/rework of the same node resume its own ACP
+/// session instead of creating a fresh one. Hidden dirs are skipped by
+/// workspace snapshots and never uploaded as deliverables.
+fn session_store_path(workspace: &Path) -> PathBuf {
+    workspace.join(".superagent").join("sessions.json")
+}
+
+fn session_key(node_key: &str, agent: &str) -> String {
+    format!("{agent}:{node_key}")
+}
+
+fn load_session_map(workspace: &Path) -> BTreeMap<String, String> {
+    std::fs::read_to_string(session_store_path(workspace))
+        .ok()
+        .and_then(|text| serde_json::from_str::<BTreeMap<String, String>>(&text).ok())
+        .unwrap_or_default()
+}
+
+pub fn load_session_id(workspace: &Path, node_key: &str, agent: &str) -> Option<String> {
+    load_session_map(workspace)
+        .get(&session_key(node_key, agent))
+        .cloned()
+        .filter(|s| !s.trim().is_empty())
+}
+
+pub fn save_session_id(workspace: &Path, node_key: &str, agent: &str, session_id: &str) {
+    static WRITE_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = load_session_map(workspace);
+    map.insert(session_key(node_key, agent), session_id.to_string());
+    let path = session_store_path(workspace);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&map) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -611,11 +655,14 @@ mod tests {
             agent: "mock".into(),
             role: "worker".into(),
             acp_session_id: Some("ses_1".into()),
+            resumed: true,
+            resume_mode: Some("resume".into()),
             agent_name: Some("Mock".into()),
             agent_version: Some("0.1".into()),
             stop_reason: stop_reason.map(str::to_string),
             output: "done".into(),
-            thought_chars: 0,
+            thought_text: "mock thinking".into(),
+            thought_chars: 13,
             tool_calls: vec![],
             permission_grants: 2,
             permission_denials: 0,

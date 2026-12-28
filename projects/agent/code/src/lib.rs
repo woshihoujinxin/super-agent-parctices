@@ -521,6 +521,7 @@ mod tests {
             model: None,
             instructions: None,
             shared_context: vec![],
+            available_agents: vec![],
         })
     }
 

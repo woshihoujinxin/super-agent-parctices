@@ -9,7 +9,7 @@ ACP 是 `Agent` 抽象的一种实现后端；本文件只描述 ACP 后端自�
 | `projects/acp-agent`（库，orchestrator 内） | 把 `AgentJob` 转成 HTTP 调用 `/api/planner/decide` 或 `/api/worker/execute`；`x-acp-agent`/`x-acp-model`；错误分类 | ACP 协议、prompt、工作区、产物 |
 | `acp-gateway :8085` | 角色端点、prompt/输出契约、上下文物化与注入、工作区/产物/checks/trace、长任务监督、`deploy.json` 部署、运行/live 记录 | Agent 选择/回退（`AgentRegistry`）、DAG/验收、SharedContext 权威存储 |
 | `acp-bridge :8086` | ACP v1 客户端、适配器注册与启动、会话/权限/`session/update`、live 快照、取消进程 | 业务 JSON/角色语义、校验 plan/checks |
-| 外部 ACP 适配器进程 | LLM/工具循环（opencode/dsh/codex-acp/kode-acp/mock） | 平台编排逻辑 |
+| 外部 ACP 适配器进程 | LLM/工具循环（opencode/dsh/codex-acp/pi-acp/zcode-acp/codebuddy/claude-agent-acp/mock） | 平台编排逻辑 |
 
 ## 2. 端点
 
@@ -32,9 +32,10 @@ ACP 是 `Agent` 抽象的一种实现后端；本文件只描述 ACP 后端自�
 |---|---|---|
 | GET | `/health` | 服务状态、适配器数量、最近运行数 |
 | GET | `/api/agents` | 适配器：`id/name/description/command/args/available/is_default`（不泄露 env） |
-| POST | `/api/acp/runs` | 执行一次 ACP 会话：`AcpRunRequest{agent?, role, cwd, prompt, model?, timeout_ms?, auto_approve_permissions?, run_id?}` → `AcpRunResponse{run_id, agent, role, acp_session_id, agent_name, agent_version, stop_reason, output, thought_chars, tool_calls[], permission_grants, permission_denials, context_tokens, context_window, model_requested, duration_ms}`；`run_id` 可选由调用方指定，便于 gateway 轮询 `/api/acp/live/{id}` |
+| POST | `/api/acp/runs` | 执行一次 ACP 会话：`AcpRunRequest{agent?, role, cwd, prompt, model?, timeout_ms?, auto_approve_permissions?, run_id?}` → `AcpRunResponse{run_id, agent, role, acp_session_id, resumed, resume_mode, agent_name, agent_version, stop_reason, output, thought_text, thought_chars, tool_calls[], permission_grants, permission_denials, context_tokens, context_window, model_requested, duration_ms}`；`run_id` 可选由调用方指定，便于 gateway 轮询 `/api/acp/live/{id}` |
 | GET | `/api/acp/runs`、`/api/acp/runs/{id}` | 最近 100 次运行记录（内存）+ `runs.jsonl` |
-| GET | `/api/acp/live`、`/api/acp/live/{id}` | 正在运行的 ACP 会话实时快照（streamed 文本、thought、当前工具、活动、updated_at、tool_calls 状态） |
+| GET | `/api/acp/live`、`/api/acp/live/{id}` | 正在运行的 ACP 会话实时快照（streamed 文本、`thought_text`/`thought_chars`、当前工具、活动、updated_at、tool_calls 状态） |
+| GET | `/api/acp/sessions?agent=&cwd=` | 调所用适配器的 `session/list` 列出原生会话（不发送 prompt；仅声明该能力的适配器支持） |
 | POST | `/api/acp/runs/{id}/cancel` | 取消进行中的 ACP run 并终止对应子进程 |
 
 > Web 的运行实况页不直接连 gateway/bridge，而是请求 `im-service /api/runtime` → `orchestrator /api/runtime` → 聚合 `/api/live` 与任务记录（见 [SYSTEM-DESIGN.md](SYSTEM-DESIGN.md)）。
@@ -61,7 +62,7 @@ sequenceDiagram
     BR->>P: session/prompt {prompt: [{type:"text", text}]}
     loop 直到 prompt 返回或超时/取消
         P-->>BR: session/update：
-        Note over P,BR: agent_message_chunk → output<br/>agent_thought_chunk → thought_chars<br/>tool_call/tool_call_update → ToolTraceStep + activity<br/>usage_update → context_tokens
+        Note over P,BR: agent_message_chunk → output<br/>agent_thought_chunk → thought_chars + thought_text<br/>tool_call/tool_call_update → ToolTraceStep + activity<br/>usage_update → context_tokens
         P-->>BR: session/request_permission
         alt auto_approve_permissions=true
             BR-->>P: allow_once / allow_always（无允许项则 Cancelled）
@@ -74,7 +75,8 @@ sequenceDiagram
     BR->>P: 关闭 stdio / 终止进程（超时或 cancel 时）
 ```
 
-- 一次 HTTP run = 一个 ACP 进程 + 新 session，不持久复用；跨 job 上下文由 gateway prompt 提供。
+- 一次 HTTP run = 一个 ACP 适配器子进程；默认新建 session，也可传 `acp_session_id`（或 `auto_resume=true`）复用已有会话：优先 `session/resume`，失败回退 `session/load`，响应用 `resumed`/`resume_mode` 标明。`session/list` 可查询原生会话；跨 job 上下文仍由 gateway prompt 与共享上下文提供。
+- **思考文本**：`agent_thought_chunk` 除了累计 `thought_chars`，还会保留尾部最多 32K 字符到 `thought_text`（live 快照与 `AcpRunResponse` 都返回），供 H5 折叠展示。
 - `timeout_ms` 解析：请求值限制在 `[1000, BRIDGE_MAX_TIMEOUT_MS]`，否则 `BRIDGE_DEFAULT_TIMEOUT_MS`（默认 1h；最大 24h）。超时会终止进程并返回错误。
 - 权限策略：worker/planner 请求各自设置 `auto_approve_permissions`（worker=true，planner=false）；权限事件与工具调用进入 `tool_calls`。
 
@@ -123,7 +125,7 @@ gateway 在 worker 执行期间每 300ms 轮询 bridge `/api/acp/live/{id}`，�
 - **硬上限**：`GATEWAY_WORKER_HARD_CAP_MS`（默认 4h；0=不限）纯防失控，到点取消。
 - **绝对超时兜底**：`GATEWAY_WORKER_TIMEOUT_MS`（默认 30min，最大 24h）与 bridge 超时（默认 1h，最大 24h）只作最终安全网；健康长任务可超软预算继续运行到硬上限。
 - **失败/超时/取消后的恢复**：gateway 仍做 `snapshot(after)` → 回收已写部分产物（按同规则收集）→ 写 `RESUME_<key>.md`（节点、attempt、failed_at、error、session_id、partial_files、上次输出片段、续跑要求）→ 返回错误响应；下一次 attempt 由 orchestrator 重新派发，prompt 自动读取该文件继续。
-- **当前未实现**：ACP `session/load` 会话级续跑、bridge `POST /api/acp/runs` 异步 202、失败自动拆子节点（这些在计划中，不在当前代码路径）。
+- **已实现** ACP `session/resume`/`session/load` 会话级续跑（`acp-bridge` 支持 `session/list`，gateway planner 自动续接会话、worker 重试按节点续接）；**当前未实现**：bridge `POST /api/acp/runs` 异步 202、失败自动拆子节点。
 
 ## 6. 部署监管（`deploy.json`）
 
@@ -141,10 +143,23 @@ Node 运行后若工作区根 `deploy.json` 新增/修改，gateway 自动执行
 - **启动解析**：裸命令名在 `PATH` 中按 `PATHEXT`（Windows）查找；Windows 下 `.cmd`/`.bat` 自动包成 `cmd.exe /C <shim> ...`；opencode 优先 `ACP_OPENCODE_COMMAND`/`ACP_OPENCODE_ARGS`，否则解析 `opencode acp`（Windows 优先 `node_modules/@opencode/cli/bin/opencode.exe`）。
 - **orchestrator 侧 Agent 绑定**：`PLANNER_AGENT`/`WORKER_AGENT`、`ACP_PLANNER_MODEL`/`ACP_WORKER_MODEL`、`PLANNER_INSTRUCTIONS`/`WORKER_INSTRUCTIONS`，可用 `ACP_AGENTS_CONFIG` 追加/特化 ACP 适配器绑定定义（示例 `scripts/examples/orchestrator-agents.json`）。
 - `/api/agents`（bridge）显示每个适配器的 `available`；未就绪的适配器不影响其他 Agent，调用时返回错误并交 `AgentRegistry` 处理。
+- **内置多 Agent 接入**（配置见 `scripts/examples/agents.json` 与 `scripts/examples/orchestrator-agents.json`，`start-all.ps1` 默认加载）：
+
+| id | 启动命令 / 适配器 | 说明 |
+|---|---|---|
+| `opencode` | `opencode acp` | 默认；本机已登录 opencode |
+| `dsh` | `node projects/acp-bridge/code/adapters/dsh-acp.mjs` | 包装 `dsh --profile acp --patch dsh-acp.patch.yml`，从 `~/.dsh/.credentials.yaml` 读 refs，经本地 CCR 的 CUS provider；ACP 会话写入 `~/.dsh/sessions/...`，原生 `dsh --session-id` 可恢复 |
+| `codex` | `codex-acp` | `@agentclientprotocol/codex-acp`，经本地 CCR；CCR 的 OpenCode Go provider 由 `providerPlugins` 注入正确 `User-Agent`/session 头 |
+| `pi` | `node projects/acp-bridge/code/adapters/pi-acp.mjs` | 隔离 `PI_CODING_AGENT_DIR`（默认 `.run/im-poc/pi-agent`）并写入 CCR provider；会话不落默认 `~/.pi/agent` |
+| `zcode` | `node projects/acp-bridge/code/adapters/zcode-acp.mjs` | headless 调用 `zcode -p/-c`；`session/list` 只读 `~/.zcode/cli/db/db.sqlite`，支持原生会话恢复；无思考流 |
+| `workbuddy` | `codebuddy --acp --model custom-local:zhipu-anthropic/glm-5.3-flash` | 在 `~/.codebuddy/models.json` 增加走 CCR 的 `custom-local` 模型，不依赖腾讯登录 |
+| `claudecode` | `claude-agent-acp` | `@agentclientprotocol/claude-agent-acp@0.120.1`，复用 `~/.claude/settings.json` 的 Claude Code / CCR（`apiKeyHelper` + `ANTHROPIC_BASE_URL`）；实测支持 `session/resume` 与思考流 |
+
+> `trae`（`traecli acp serve`）已移除：TRAE CLI 需要企业版或个人 Lite/Pro/Pro+/Ultra 会员资格，本机无登录态；由 `claudecode` 替代。
 
 ## 8. 错误映射与验证
 
 - **`AcpAgent` 错误分类**：HTTP 4xx → `Rejected`；5xx/连接失败 → `Unavailable`；请求超时 → `Timeout`；其他传输错误 → `Transport`；非法响应 JSON/ROLE 不匹配 → `Protocol`；未注册 hint/未配置 → `UnknownAgent`/`NotConfigured`。只有 `Err` 触发 AgentRegistry 回退。
 - **单测**（当前工作树共 78 passed / clippy 0 warnings）：`acp-gateway`（24 tests：prompt 注入、产物/checks/trace、headers、部署、live/runtime 聚合、启动从历史 `gateway-runs.jsonl` 恢复 live/runs（含 node_key/attempt）、planner 四档决策与 `act` 解析、依赖完整性校验/自动修复、`act` worker prompt/免产物检查、持久化/恢复等）、`acp-bridge`（6 tests：真实 stdio mock 握手/权限/tool_call、超时终止、HTTP API 记录、PATH/.cmd 规范化、live/cancel）、`acp-agent`（3 tests）、`agent-orchestrator`（19 tests：含 `/api/runtime` 与 `/api/roots/{id}/history` 回放数据、`plan_parallel_width`/`max_parallel` 提升、`act`→单节点 direct/act 映射）。
 - **真实 opencode 基线（2026-12-26）**：`verify-opencode.ps1 -NoBuild` → **62 checks PASS**（root `wi_be42495c7cbe`：planner 10.9s、root 43.4s、2 节点、7 次真实工具调用、7 项 checks、2 产物、3 次 ACP 会话、无 `agent.fallback`、共享上下文与 `AGENT_CONTEXT.md` 通过）。
-- **多 ACP 适配器进程**：dsh / codex-acp / kode-acp 已具备适配器注册与握手能力验证；真实任务需要本机凭证/模型配置，未做完整真实 E2E。
+- **多 ACP 适配器进程（2026-12-27）**：opencode / dsh / codex / pi / zcode 已完成 planner+worker 真实端到端验证（均产出工作区文件）；workbuddy ACP 对话（`WORKBUDDY_OK`）与同 session resume 通过；claudecode（`claude-agent-acp@0.120.1`）单轮 ACP（`CLAUDE_ACP_OK`，301 字思考文本）与同 session resume（`CLAUDE_RESUME_OK`，`resume_mode=resume`）通过；trae 已移除。

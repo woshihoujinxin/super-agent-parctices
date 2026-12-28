@@ -21,9 +21,10 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::{
     ConnectionTo,
     schema::{
-        ContentBlock, InitializeRequest, NewSessionRequest, PermissionOptionKind, PromptRequest,
-        RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-        SelectedPermissionOutcome, SessionNotification, SessionUpdate,
+        ContentBlock, InitializeRequest, ListSessionsRequest, LoadSessionRequest,
+        NewSessionRequest, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
+        RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest,
+        SelectedPermissionOutcome, SessionId, SessionNotification, SessionUpdate,
         SetSessionConfigOptionRequest, TextContent, ToolCallStatus, ToolKind,
     },
 };
@@ -32,7 +33,7 @@ use agent_client_protocol::{
 };
 use axum::{
     Json, Router,
-    extract::{Path as AxumPath, State},
+    extract::{Path as AxumPath, Query, State},
     http::StatusCode,
     routing::get,
 };
@@ -68,6 +69,14 @@ pub struct AcpRunRequest {
     /// Optional caller-chosen run id (lets the gateway poll `/api/acp/live/{id}`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// Existing ACP session id to resume/load instead of creating a new session.
+    /// When set, the agent must support `session/resume` or `session/load`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_session_id: Option<String>,
+    /// When true (and no explicit session id is given), pick the most recently
+    /// updated native session for this agent + cwd via `session/list` and resume it.
+    #[serde(default)]
+    pub auto_resume: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,10 +85,19 @@ pub struct AcpRunResponse {
     pub agent: String,
     pub role: String,
     pub acp_session_id: Option<String>,
+    /// Whether this run attached to an existing session instead of creating a new one.
+    #[serde(default)]
+    pub resumed: bool,
+    /// `resume` (ACP session/resume) | `load` (ACP session/load) | None for new.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_mode: Option<String>,
     pub agent_name: Option<String>,
     pub agent_version: Option<String>,
     pub stop_reason: Option<String>,
     pub output: String,
+    /// Collected agent thinking/thought text (bounded tail), if the agent streams it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thought_text: String,
     pub thought_chars: usize,
     pub tool_calls: Vec<ToolTraceStep>,
     pub permission_grants: u32,
@@ -182,6 +200,9 @@ pub struct LiveRun {
     pub stop_reason: Option<String>,
     pub output_chars: usize,
     pub thought_chars: usize,
+    /// Streaming agent thought/thinking text (bounded tail) for UI display.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thought_text: String,
     pub last_text: String,
     pub tool_steps: Vec<LiveToolStep>,
     pub tool_count: usize,
@@ -223,6 +244,7 @@ impl LiveRun {
             stop_reason: None,
             output_chars: 0,
             thought_chars: 0,
+            thought_text: String::new(),
             last_text: String::new(),
             tool_steps: Vec::new(),
             tool_count: 0,
@@ -247,6 +269,18 @@ impl LiveRun {
         }
         if self.is_active() {
             self.updated_at = now_iso();
+        }
+    }
+
+    /// Refresh elapsed time for read-only snapshots WITHOUT bumping
+    /// `updated_at`: progress detectors rely on `updated_at` changing only on
+    /// real agent activity, otherwise every poll looks like progress and idle
+    /// timeouts never fire.
+    pub fn refresh_elapsed(&mut self) {
+        if self.is_active()
+            && let Some(started) = self.started
+        {
+            self.elapsed_ms = started.elapsed().as_millis() as u64;
         }
     }
 
@@ -537,11 +571,18 @@ struct ToolEntry {
 struct Collector {
     output: String,
     thought_chars: usize,
+    thought_text: String,
     entries: Vec<ToolEntry>,
     index: HashMap<String, usize>,
     permission_grants: u32,
     permission_denials: u32,
     session_id: Option<String>,
+    resumed: bool,
+    resume_mode: Option<String>,
+    suppress_updates: bool,
+    load_session_supported: bool,
+    resume_supported: bool,
+    list_sessions_supported: bool,
     stop_reason: Option<String>,
     agent_name: Option<String>,
     agent_version: Option<String>,
@@ -570,6 +611,7 @@ impl Collector {
         guard.stop_reason = self.stop_reason.clone();
         guard.output_chars = self.output.chars().count();
         guard.thought_chars = self.thought_chars;
+        guard.thought_text = self.thought_text.clone();
         guard.last_text = tail_chars(&self.output, 480);
         guard.tool_steps = self.live_tool_steps();
         guard.tool_count = guard.tool_steps.len();
@@ -626,6 +668,9 @@ impl Collector {
     }
 
     fn on_notification(&mut self, notification: SessionNotification) {
+        if self.suppress_updates {
+            return;
+        }
         match notification.update {
             SessionUpdate::AgentMessageChunk(chunk) => {
                 if let ContentBlock::Text(text) = chunk.content {
@@ -637,6 +682,11 @@ impl Collector {
             SessionUpdate::AgentThoughtChunk(chunk) => {
                 if let ContentBlock::Text(text) = chunk.content {
                     self.thought_chars += text.text.chars().count();
+                    self.thought_text.push_str(&text.text);
+                    // Keep the live/UI copy bounded (tail of last 32K chars).
+                    if self.thought_text.len() > 160 * 1024 {
+                        self.thought_text = format!("…{}", tail_chars(&self.thought_text, 32_000));
+                    }
                     self.activity = "思考中".into();
                     self.sync_live();
                 }
@@ -929,6 +979,9 @@ pub async fn run_acp_with_live(
         )
         .connect_with(agent, move |connection: ConnectionTo<Agent>| async move {
             let c = collector_closure.clone();
+            let explicit_session = req.acp_session_id.clone();
+            let auto_resume = req.auto_resume.unwrap_or(false);
+            let cwd_for_session = cwd.clone();
             let result: agent_client_protocol::Result<()> = async {
                 let init = connection
                     .send_request(InitializeRequest::new(ProtocolVersion::V1))
@@ -940,22 +993,165 @@ pub async fn run_acp_with_live(
                     guard.agent_version = Some(info.version);
                     guard.sync_live();
                 }
-
-                let new_session = connection
-                    .send_request(NewSessionRequest::new(cwd.clone()))
-                    .block_task()
-                    .await?;
-                let session_id = new_session.session_id;
+                let list_supported = init.agent_capabilities.session_capabilities.list.is_some();
+                let resume_supported = init.agent_capabilities.session_capabilities.resume.is_some();
+                let load_supported = init.agent_capabilities.load_session;
                 {
                     let mut guard = c.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.session_id = Some(session_id.0.to_string());
-                    guard.activity = "ACP 会话已创建".into();
-                    guard.live_push_event(
-                        "session",
-                        format!("ACP 会话已创建：{}", session_id.0),
-                    );
+                    guard.list_sessions_supported = list_supported;
+                    guard.resume_supported = resume_supported;
+                    guard.load_session_supported = load_supported;
                     guard.sync_live();
                 }
+
+                // Decide whether to attach to an existing ACP session:
+                // explicit `acp_session_id` wins; otherwise `auto_resume`
+                // asks the agent for its latest session in this cwd.
+                let mut target = explicit_session.clone();
+                if target.is_none() && auto_resume && list_supported {
+                    match connection
+                        .send_request(ListSessionsRequest::new().cwd(cwd_for_session.clone()))
+                        .block_task()
+                        .await
+                    {
+                        Ok(list) => {
+                            let mut sessions = list.sessions;
+                            sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                            target = sessions
+                                .into_iter()
+                                .next()
+                                .map(|session| session.session_id.0.to_string());
+                        }
+                        Err(err) => {
+                            let mut guard = c.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.live_push_event(
+                                "session",
+                                format!("查询历史会话失败，将创建新会话：{err}"),
+                            );
+                            guard.sync_live();
+                        }
+                    }
+                }
+
+                let mut attached: Option<(SessionId, &'static str)> = None;
+                if let Some(target_id) = target.clone() {
+                    let mut mode: Option<&'static str> = None;
+                    if resume_supported {
+                        match connection
+                            .send_request(ResumeSessionRequest::new(
+                                SessionId::from(target_id.clone()),
+                                cwd_for_session.clone(),
+                            ))
+                            .block_task()
+                            .await
+                        {
+                            Ok(_) => mode = Some("resume"),
+                            Err(err) => {
+                                if explicit_session.is_some() && !load_supported {
+                                    let mut guard = c.lock().unwrap_or_else(|e| e.into_inner());
+                                    guard.error = Some(format!(
+                                        "resume ACP session `{target_id}` failed: {err}"
+                                    ));
+                                    guard.activity = "ACP 会话恢复失败".into();
+                                    guard.live_push_event(
+                                        "error",
+                                        format!("恢复 ACP 会话 `{target_id}` 失败：{err}"),
+                                    );
+                                    guard.sync_live();
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                    if mode.is_none() && load_supported {
+                        {
+                            let mut guard = c.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.suppress_updates = true;
+                        }
+                        let res = connection
+                            .send_request(LoadSessionRequest::new(
+                                SessionId::from(target_id.clone()),
+                                cwd_for_session.clone(),
+                            ))
+                            .block_task()
+                            .await;
+                        {
+                            let mut guard = c.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.suppress_updates = false;
+                        }
+                        match res {
+                            Ok(_) => mode = Some("load"),
+                            Err(err) => {
+                                if explicit_session.is_some() {
+                                    let mut guard = c.lock().unwrap_or_else(|e| e.into_inner());
+                                    guard.error = Some(format!(
+                                        "load ACP session `{target_id}` failed: {err}"
+                                    ));
+                                    guard.activity = "ACP 会话加载失败".into();
+                                    guard.live_push_event(
+                                        "error",
+                                        format!("加载 ACP 会话 `{target_id}` 失败：{err}"),
+                                    );
+                                    guard.sync_live();
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(mode) = mode {
+                        attached = Some((SessionId::from(target_id.clone()), mode));
+                    } else if explicit_session.is_some() {
+                        let mut guard = c.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.error = Some(format!(
+                            "agent `{}` does not support resuming session `{target_id}` (no session/resume or session/load capability)",
+                            adapter.id
+                        ));
+                        guard.activity = "ACP 会话不支持恢复".into();
+                        guard.live_push_event(
+                            "error",
+                            format!("agent `{}` 不支持恢复已有会话", adapter.id),
+                        );
+                        guard.sync_live();
+                        return Ok(());
+                    }
+                }
+
+                let session_id = match attached {
+                    Some((session_id, mode)) => {
+                        let sid = session_id.0.to_string();
+                        {
+                            let mut guard = c.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.session_id = Some(sid.clone());
+                            guard.resumed = true;
+                            guard.resume_mode = Some(mode.to_string());
+                            guard.activity = format!("ACP 会话已恢复（{mode}）：{sid}");
+                            guard.live_push_event(
+                                "session",
+                                format!("ACP 会话已恢复（{mode}）：{sid}"),
+                            );
+                            guard.sync_live();
+                        }
+                        session_id
+                    }
+                    None => {
+                        let new_session = connection
+                            .send_request(NewSessionRequest::new(cwd.clone()))
+                            .block_task()
+                            .await?;
+                        let session_id = new_session.session_id;
+                        {
+                            let mut guard = c.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.session_id = Some(session_id.0.to_string());
+                            guard.activity = "ACP 会话已创建".into();
+                            guard.live_push_event(
+                                "session",
+                                format!("ACP 会话已创建：{}", session_id.0),
+                            );
+                            guard.sync_live();
+                        }
+                        session_id
+                    }
+                };
 
                 if let Some(model) = model.as_deref() {
                     {
@@ -1055,10 +1251,13 @@ pub async fn run_acp_with_live(
         agent: adapter.id.clone(),
         role: req.role.clone(),
         acp_session_id: guard.session_id.clone(),
+        resumed: guard.resumed,
+        resume_mode: guard.resume_mode.clone(),
         agent_name: guard.agent_name.clone(),
         agent_version: guard.agent_version.clone(),
         stop_reason: guard.stop_reason.clone(),
         output: guard.output.clone(),
+        thought_text: tail_chars(&guard.thought_text, 32_000),
         thought_chars: guard.thought_chars,
         tool_calls,
         permission_grants: guard.permission_grants,
@@ -1068,6 +1267,87 @@ pub async fn run_acp_with_live(
         model_requested: req.model.clone().filter(|m| !m.trim().is_empty()),
         duration_ms,
     })
+}
+
+/// Session summary returned by `GET /api/acp/sessions`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSessionInfo {
+    pub session_id: String,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+/// Ask an ACP agent for its sessions via `session/list` (no prompt is sent).
+/// Only agents advertising the `session/list` capability support this.
+pub async fn list_agent_sessions(
+    adapter: &AgentAdapter,
+    cwd: Option<&str>,
+    timeout_ms: u64,
+) -> Result<Vec<AgentSessionInfo>, String> {
+    if !adapter.is_available() {
+        return Err(format!(
+            "agent `{}` command is not available: {}",
+            adapter.id, adapter.command
+        ));
+    }
+    let collected = Arc::new(Mutex::new(Vec::<AgentSessionInfo>::new()));
+    let collected_closure = collected.clone();
+    let cwd_filter = cwd
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let config = AcpAgentConfig::new(&adapter.command)
+        .args(adapter.args.clone())
+        .envs(adapter.env.clone());
+    let agent = AcpAgent::new(config);
+    let connection = Client
+        .v1()
+        .name("super-agent-acp-bridge")
+        .connect_with(agent, move |connection: ConnectionTo<Agent>| async move {
+            let result: agent_client_protocol::Result<()> = async {
+                let init = connection
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                if init.agent_capabilities.session_capabilities.list.is_none() {
+                    let mut out = collected_closure.lock().unwrap_or_else(|e| e.into_inner());
+                    *out = Vec::new();
+                    return Ok(());
+                }
+                let mut request = ListSessionsRequest::new();
+                if let Some(cwd) = cwd_filter.clone() {
+                    request = request.cwd(cwd);
+                }
+                let response = connection.send_request(request).block_task().await?;
+                let mut out = collected_closure.lock().unwrap_or_else(|e| e.into_inner());
+                *out = response
+                    .sessions
+                    .into_iter()
+                    .map(|session| AgentSessionInfo {
+                        session_id: session.session_id.0.to_string(),
+                        cwd: session.cwd.to_string_lossy().into_owned(),
+                        title: session.title,
+                        updated_at: session.updated_at,
+                    })
+                    .collect();
+                Ok(())
+            }
+            .await;
+            result
+        });
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), connection).await {
+        Ok(Ok(())) => {
+            let out = collected.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            Ok(out)
+        }
+        Ok(Err(err)) => Err(format!("ACP session/list failed: {err}")),
+        Err(_) => Err(format!(
+            "ACP session/list timed out after {timeout_ms} ms"
+        )),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1151,6 +1431,7 @@ pub fn app(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/api/agents", get(list_agents))
+        .route("/api/acp/sessions", get(list_sessions))
         .route("/api/acp/runs", get(list_runs).post(create_run))
         .route("/api/acp/runs/{id}", get(get_run))
         .route("/api/acp/live", get(list_live))
@@ -1189,6 +1470,32 @@ async fn list_agents(State(state): State<AppState>) -> Json<Value> {
         })
         .collect();
     Json(json!({ "default_agent": state.default_agent, "agents": list }))
+}
+
+async fn list_sessions(
+    State(state): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let agent_id = params
+        .get("agent")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| state.default_agent.clone());
+    let Some(adapter) = state.agents.get(&agent_id).cloned() else {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            format!("unknown ACP agent `{agent_id}`"),
+        ));
+    };
+    let cwd = params.get("cwd").map(String::as_str);
+    let sessions = list_agent_sessions(&adapter, cwd, 20_000)
+        .await
+        .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))?;
+    Ok(Json(json!({
+        "agent": agent_id,
+        "cwd": cwd,
+        "sessions": sessions,
+    })))
 }
 
 async fn create_run(
@@ -1315,6 +1622,9 @@ fn finish_live_done(live: &Arc<Mutex<LiveRun>>, resp: &AcpRunResponse) {
     guard.elapsed_ms = resp.duration_ms;
     guard.output_chars = resp.output.chars().count();
     guard.thought_chars = resp.thought_chars;
+    if !resp.thought_text.is_empty() {
+        guard.thought_text = resp.thought_text.clone();
+    }
     guard.last_text = tail_chars(&resp.output, 480);
     guard.tool_steps = resp
         .tool_calls
@@ -1362,7 +1672,7 @@ fn snapshot_live(runs: &Arc<Mutex<VecDeque<Arc<Mutex<LiveRun>>>>>) -> Vec<LiveRu
         .iter()
         .map(|live| {
             let mut run = live.lock().unwrap_or_else(|e| e.into_inner());
-            run.touch();
+            run.refresh_elapsed();
             run.clone()
         })
         .collect()
@@ -1509,6 +1819,8 @@ mod tests {
             timeout_ms: None,
             auto_approve_permissions: Some(true),
             run_id: None,
+            acp_session_id: None,
+            auto_resume: None,
         };
         let resp = run_acp(&adapter, &req, "acp_run_test", 10_000)
             .await
@@ -1551,6 +1863,8 @@ mod tests {
             timeout_ms: None,
             auto_approve_permissions: Some(false),
             run_id: None,
+            acp_session_id: None,
+            auto_resume: None,
         };
         let resp = run_acp(&adapter, &req, "acp_run_deny", 10_000)
             .await
@@ -1577,6 +1891,8 @@ mod tests {
             timeout_ms: None,
             auto_approve_permissions: Some(true),
             run_id: None,
+            acp_session_id: None,
+            auto_resume: None,
         };
         let started = Instant::now();
         let err = run_acp(&adapter, &req, "acp_run_hang", 900)
@@ -1756,5 +2072,102 @@ mod tests {
             assert_eq!(cmd, shim.to_string_lossy());
             assert_eq!(args, vec!["acp".to_string(), "--flag".to_string()]);
         }
+    }
+
+    #[tokio::test]
+    async fn resume_existing_session_by_id_and_auto_resume_latest() {
+        let adapter = mock_adapter();
+        let cwd = temp_dir("resume");
+        let base = AcpRunRequest {
+            agent: None,
+            role: "worker".into(),
+            cwd: cwd.to_string_lossy().into_owned(),
+            prompt: "continue".into(),
+            model: None,
+            timeout_ms: None,
+            auto_approve_permissions: Some(true),
+            run_id: None,
+            acp_session_id: None,
+            auto_resume: None,
+        };
+        let first = run_acp(&adapter, &base, "acp_new", 10_000).await.unwrap();
+        assert_eq!(first.acp_session_id.as_deref(), Some("ses_mock_1"));
+        assert!(!first.resumed);
+        assert!(first.resume_mode.is_none());
+
+        let mut explicit = base.clone();
+        explicit.acp_session_id = Some("ses_mock_1".into());
+        let resumed = run_acp(&adapter, &explicit, "acp_resume", 10_000)
+            .await
+            .unwrap();
+        assert_eq!(resumed.acp_session_id.as_deref(), Some("ses_mock_1"));
+        assert!(resumed.resumed);
+        assert_eq!(resumed.resume_mode.as_deref(), Some("resume"));
+        assert!(!resumed.output.contains("REPLAYED_OLD_OUTPUT"));
+        assert!(resumed.output.contains("mock says:"));
+
+        let mut auto = base.clone();
+        auto.auto_resume = Some(true);
+        let auto_resp = run_acp(&adapter, &auto, "acp_auto", 10_000).await.unwrap();
+        assert_eq!(auto_resp.acp_session_id.as_deref(), Some("ses_mock_1"));
+        assert!(auto_resp.resumed);
+        assert_eq!(auto_resp.resume_mode.as_deref(), Some("resume"));
+
+        let sessions = list_agent_sessions(&adapter, Some(&base.cwd), 10_000)
+            .await
+            .unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, "ses_mock_1");
+        assert_eq!(sessions[0].title.as_deref(), Some("Mock session"));
+    }
+
+    #[tokio::test]
+    async fn session_load_replay_is_suppressed_when_resume_is_unavailable() {
+        let mut adapter = mock_adapter();
+        adapter.env.insert("MOCK_ACP_NO_RESUME".into(), "1".into());
+        let cwd = temp_dir("load");
+        let req = AcpRunRequest {
+            agent: None,
+            role: "worker".into(),
+            cwd: cwd.to_string_lossy().into_owned(),
+            prompt: "continue".into(),
+            model: None,
+            timeout_ms: None,
+            auto_approve_permissions: Some(true),
+            run_id: None,
+            acp_session_id: Some("ses_mock_1".into()),
+            auto_resume: None,
+        };
+        let resp = run_acp(&adapter, &req, "acp_load", 10_000).await.unwrap();
+        assert_eq!(resp.acp_session_id.as_deref(), Some("ses_mock_1"));
+        assert!(resp.resumed);
+        assert_eq!(resp.resume_mode.as_deref(), Some("load"));
+        assert!(
+            !resp.output.contains("REPLAYED_OLD_OUTPUT"),
+            "history replay must not leak into output: {}",
+            resp.output
+        );
+        assert!(resp.output.contains("mock says:"));
+    }
+
+    #[tokio::test]
+    async fn http_session_list_endpoint() {
+        let data_dir = temp_dir("sessions-api");
+        let state = AppState::with_agents(vec![mock_adapter()], "mock", data_dir);
+        let app = app(state);
+        let cwd = temp_dir("sessions-cwd");
+        let url = format!(
+            "/api/acp/sessions?agent=mock&cwd={}",
+            cwd.to_string_lossy().replace('\\', "%5C")
+        );
+        let resp = app
+            .oneshot(Request::get(url).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(json["agent"], "mock");
+        assert_eq!(json["sessions"][0]["session_id"], "ses_mock_1");
     }
 }

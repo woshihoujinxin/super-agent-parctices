@@ -555,6 +555,7 @@ mod tests {
                 node_key: None,
                 text: "prior request".into(),
             }],
+            available_agents: vec![],
         })
     }
 

@@ -62,6 +62,23 @@ pub fn build_planner_prompt_with(
             ));
         }
     }
+    if !req.available_agents.is_empty() {
+        prompt.push_str("## 可用 Worker Agent（nodes[].agent 可选值）\n");
+        for agent in &req.available_agents {
+            let desc = agent.description.trim().replace('\n', " ");
+            prompt.push_str(&format!(
+                "- `{}` ({}){}\n",
+                agent.id,
+                agent.name,
+                if desc.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", truncate(&desc, 160))
+                }
+            ));
+        }
+        prompt.push_str("\n路由规则：默认不填 `agent` 即使用平台默认 worker；只有当某节点明显更适合某个可用 agent（例如用户点名、或不同 agent 特长不同）时，才在节点里写 `\"agent\":\"<id>\"`。只能使用上面列出的 id，禁止编造。\n\n");
+    }
     let instructions = req
         .instructions
         .as_deref()
@@ -178,6 +195,8 @@ struct RawNode {
     kind: String,
     #[serde(default)]
     deps: Vec<String>,
+    #[serde(default)]
+    agent: Option<String>,
 }
 
 fn nonempty(value: Option<String>) -> Option<String> {
@@ -963,6 +982,10 @@ pub fn parse_planner_output(output: &str) -> Result<PlannerResponse, String> {
                             .map(|d| d.trim().to_string())
                             .filter(|d| !d.is_empty())
                             .collect(),
+                        agent: n
+                            .agent
+                            .map(|a| a.trim().to_ascii_lowercase())
+                            .filter(|a| !a.is_empty()),
                     }
                 })
                 .collect();
@@ -1031,6 +1054,7 @@ mod tests {
             model: Some("mock-planner-model".into()),
             instructions: None,
             shared_context: vec![],
+            available_agents: vec![],
         }
     }
 

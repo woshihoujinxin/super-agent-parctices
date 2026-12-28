@@ -524,6 +524,7 @@ impl AppState {
             let mut last_progress = Instant::now();
             let mut last_signature = String::new();
             let mut cancel_sent = false;
+            let mut cancel_deadline: Option<Instant> = None;
             let mut budget_warned = false;
             let mut poll_failures: u32 = 0;
             loop {
@@ -572,6 +573,7 @@ impl AppState {
                 }
                 if let Some(reason) = should_cancel {
                     cancel_sent = true;
+                    cancel_deadline = Some(Instant::now() + Duration::from_secs(10));
                     let cancel_res = http
                         .post(&cancel_url)
                         .timeout(Duration::from_secs(2))
@@ -705,6 +707,26 @@ impl AppState {
                     }
                 }
                 if finished {
+                    break;
+                }
+                // After a cancel request, give the bridge a short grace window;
+                // if it still reports running (e.g. hung ACP child / dead pipe),
+                // stop showing this run as "executing" forever.
+                if let Some(deadline) = cancel_deadline
+                    && Instant::now() >= deadline
+                {
+                    let mut runs = live_runs.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(run) = runs.iter_mut().find(|run| run.id == gateway_run_id) {
+                        if run.status == "running" {
+                            run.status = "error".into();
+                            run.phase = "done".into();
+                            run.activity = "执行中断（取消宽限期已过）".into();
+                            run.error = Some(
+                                "agent 未在取消宽限期内结束，终止跟踪（可查看 bridge 日志）".into(),
+                            );
+                            run.push_event("取消后 ACP 运行仍未结束，标记执行中断并停止跟踪");
+                        }
+                    }
                     break;
                 }
             }
@@ -1027,6 +1049,10 @@ async fn planner_decide(
             timeout_ms: Some(state.config.planner_timeout_ms),
             auto_approve_permissions: Some(false),
             run_id: Some(bridge_run_id),
+            acp_session_id: None,
+            // Planner workspace is per conversation: reattach to its own ACP
+            // session across turns so the planner keeps its native memory.
+            auto_resume: Some(true),
         };
         match call_bridge(&state, &run_req).await {
             Ok(acp) => {
@@ -1231,6 +1257,7 @@ async fn worker_execute(
     let before = snapshot_workspace(&workspace).unwrap_or_default();
     let existing: Vec<String> = before.keys().cloned().collect();
     let prompt = build_worker_prompt_with(&req, &workspace, &existing, native_context.as_ref());
+    let resume_session = worker::load_session_id(&workspace, &req.key, &agent);
     let run_req = AcpRunRequest {
         agent: Some(agent.clone()),
         role: "worker".into(),
@@ -1240,6 +1267,8 @@ async fn worker_execute(
         timeout_ms: Some(state.config.worker_timeout_ms),
         auto_approve_permissions: Some(true),
         run_id: Some(bridge_run_id),
+        acp_session_id: resume_session.clone(),
+        auto_resume: Some(false),
     };
     let outcome = call_bridge(&state, &run_req).await;
     drop(permit);
@@ -1247,6 +1276,9 @@ async fn worker_execute(
     match outcome {
         Ok(acp) => {
             let acp_session_id = acp.acp_session_id.clone();
+            if let Some(sid) = acp_session_id.as_deref() {
+                worker::save_session_id(&workspace, &req.key, &agent, sid);
+            }
             let acp_tool_count = acp.tool_calls.len();
             let acp_output_chars = acp.output.chars().count();
             let acp_last_text = tail_chars(&acp.output, 480);
@@ -1316,6 +1348,8 @@ async fn worker_execute(
                 "has_artifact": !artifacts.is_empty(),
                 "skipped_files": skipped,
                 "tool_calls": trace.len(),
+                "thought_text": acp.thought_text,
+                "thought_chars": acp.thought_chars,
                 "context_tokens": acp.context_tokens,
                 "context_window": acp.context_window,
                 "permission_grants": acp.permission_grants,
@@ -1428,6 +1462,9 @@ async fn worker_execute(
                     "[acp-gateway] write resume checkpoint {} failed: {write_err}",
                     resume_path.display()
                 );
+            }
+            if let Some(sid) = session_id.as_deref() {
+                worker::save_session_id(&workspace, &req.key, &agent, sid);
             }
             let err_with_partial = if partial_names.is_empty() {
                 err.clone()
@@ -1574,10 +1611,13 @@ mod tests {
             agent: req.agent.clone().unwrap_or_else(|| "mock".into()),
             role: req.role.clone(),
             acp_session_id: Some(format!("ses_mock_{}", req.role)),
+            resumed: false,
+            resume_mode: None,
             agent_name: Some("Mock Agent".into()),
             agent_version: Some("0.1.0".into()),
             stop_reason: Some("end_turn".into()),
             output: String::new(),
+            thought_text: "mock thinking".into(),
             thought_chars: 15,
             tool_calls: vec![],
             permission_grants: 0,
@@ -1745,6 +1785,7 @@ mod tests {
                     text: "上一轮 worker 结果：calculator.js 已写入".into(),
                 },
             ],
+            available_agents: vec![],
         }
     }
 

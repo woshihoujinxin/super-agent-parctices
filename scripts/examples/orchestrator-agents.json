@@ -3,19 +3,37 @@
     {
       "agent": "codex",
       "name": "Codex (ACP)",
-      "description": "Codex via an ACP adapter registered in acp-bridge (for example codex-acp)",
+      "description": "Codex via codex-acp adapter routed through Claude Code Router",
       "instructions": ""
     },
     {
       "agent": "dsh",
       "name": "DSH (ACP)",
-      "description": "DeepSeek Harness via `dsh acp` registered in acp-bridge",
+      "description": "DeepSeek Harness via dsh-acp wrapper routed through local CCR",
       "instructions": ""
     },
     {
-      "agent": "kode",
-      "name": "Kode (ACP)",
-      "description": "Kode via kode-acp registered in acp-bridge",
+      "agent": "pi",
+      "name": "Pi (ACP)",
+      "description": "Pi coding agent via pi-acp wrapper routed through local CCR",
+      "instructions": ""
+    },
+    {
+      "agent": "zcode",
+      "name": "ZCode (ACP)",
+      "description": "ZCode CLI via zcode-acp adapter",
+      "instructions": ""
+    },
+    {
+      "agent": "workbuddy",
+      "name": "WorkBuddy / CodeBuddy (ACP)",
+      "description": "WorkBuddy CodeBuddy Code CLI via ACP (`codebuddy --acp`)",
+      "instructions": ""
+    },
+    {
+      "agent": "claudecode",
+      "name": "Claude Code (ACP)",
+      "description": "Claude Code via claude-agent-acp adapter (local Claude Code / CCR configuration)",
       "instructions": ""
     }
   ]

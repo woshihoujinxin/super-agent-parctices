@@ -10,6 +10,9 @@ const rl = readline.createInterface({ input: process.stdin });
 const pendingPrompt = new Map();
 let nextClientReqId = 9000;
 let configuredModel = null;
+let activeSession = "ses_mock_1";
+const sessionCwd = process.cwd();
+const disableResume = process.env.MOCK_ACP_NO_RESUME === "1";
 
 function send(obj) {
   process.stdout.write(JSON.stringify(obj) + "\n");
@@ -69,20 +72,54 @@ rl.on("line", (line) => {
     case "initialize":
       sendResult(msg.id, {
         protocolVersion: 1,
-        agentCapabilities: { loadSession: false, promptCapabilities: {} },
+        agentCapabilities: {
+          loadSession: true,
+          promptCapabilities: {},
+          sessionCapabilities: disableResume ? { list: {} } : { list: {}, resume: {} },
+        },
         authMethods: [],
         agentInfo: { name: "Mock ACP Agent", version: "0.1.0" },
       });
       break;
     case "session/new":
-      sendResult(msg.id, { sessionId: "ses_mock_1", configOptions: [] });
+      activeSession = "ses_mock_1";
+      sendResult(msg.id, { sessionId: activeSession, configOptions: [] });
       break;
+    case "session/list":
+      sendResult(msg.id, {
+        sessions: [
+          {
+            sessionId: "ses_mock_1",
+            cwd: msg.params?.cwd || sessionCwd,
+            title: "Mock session",
+            updatedAt: "2026-12-27T00:00:00.000Z",
+          },
+        ],
+      });
+      break;
+    case "session/resume": {
+      activeSession = msg.params?.sessionId || activeSession;
+      sendResult(msg.id, { configOptions: [] });
+      break;
+    }
+    case "session/load": {
+      activeSession = msg.params?.sessionId || activeSession;
+      // Replay historical updates like real ACP agents do; the bridge must
+      // suppress these while loading so they do not pollute this turn's output.
+      notify(activeSession, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "REPLAYED_OLD_OUTPUT " },
+      });
+      sendResult(msg.id, { configOptions: [] });
+      break;
+    }
     case "session/set_config_option":
       if (msg.params?.configId === "model") configuredModel = msg.params.value;
       sendResult(msg.id, { configOptions: [] });
       break;
     case "session/prompt": {
-      const sessionId = msg.params.sessionId;
+      const sessionId = msg.params.sessionId || activeSession;
+      activeSession = sessionId;
       const prompt = (msg.params.prompt || []).map((b) => b.text || "").join("\n");
       if (prompt.includes("HANG")) {
         // Intentionally never respond (timeout test).

@@ -142,6 +142,7 @@ pub fn decision_from_gateway_response(
             instruction: n.instruction,
             kind: n.kind,
             deps: n.deps,
+            agent: n.agent,
         })
         .collect();
     let raw = RawPlannerOutput {
@@ -210,6 +211,8 @@ struct RawPlannerNode {
     kind: String,
     #[serde(default)]
     deps: Vec<String>,
+    #[serde(default)]
+    agent: Option<String>,
 }
 
 fn truncate(text: &str, max_chars: usize) -> String {
@@ -416,6 +419,7 @@ fn build_decision(raw: &RawPlannerOutput, user_text: &str) -> Result<PlannerDeci
                     instruction,
                     kind: "act".into(),
                     deps: vec![],
+                    agent: None,
                 }],
                 source: "acp".into(),
                 rationale: rationale.clone(),
@@ -501,6 +505,11 @@ fn build_decision(raw: &RawPlannerOutput, user_text: &str) -> Result<PlannerDeci
                     instruction,
                     kind: normalize_kind(&raw_node.kind, &raw_node.title),
                     deps,
+                    agent: raw_node
+                        .agent
+                        .as_deref()
+                        .map(|a| a.trim().to_ascii_lowercase())
+                        .filter(|a| !a.is_empty()),
                 });
             }
             let plan_title = raw
@@ -572,6 +581,7 @@ mod tests {
                     instruction: "写 calculator.js 与 test.js 并运行 node test.js".into(),
                     kind: "code".into(),
                     deps: vec![],
+                    agent: None,
                 },
                 PlannedNodeSpec {
                     key: "doc".into(),
@@ -580,6 +590,7 @@ mod tests {
                     instruction: "写 README.md 并运行验证".into(),
                     kind: "doc".into(),
                     deps: vec!["Build Impl".into()],
+                    agent: None,
                 },
             ],
             source: "acp:opencode".into(),
@@ -685,6 +696,7 @@ mod tests {
                 instruction: "写 server.js".into(),
                 kind: "build".into(),
                 deps: vec![],
+                agent: None,
             },
             PlannedNodeSpec {
                 key: "build_frontend".into(),
@@ -693,6 +705,7 @@ mod tests {
                 instruction: "写 public/index.html".into(),
                 kind: "build".into(),
                 deps: vec![],
+                agent: None,
             },
             PlannedNodeSpec {
                 key: "write_tests".into(),
@@ -701,6 +714,7 @@ mod tests {
                 instruction: "写 tests 并运行".into(),
                 kind: "test".into(),
                 deps: vec!["build_backend".into()],
+                agent: None,
             },
             PlannedNodeSpec {
                 key: "deploy_config".into(),
@@ -709,6 +723,7 @@ mod tests {
                 instruction: "创建 deploy.json 并校验".into(),
                 kind: "verify".into(),
                 deps: vec!["build_backend".into(), "build_frontend".into()],
+                agent: None,
             },
             PlannedNodeSpec {
                 key: "write_readme".into(),
@@ -717,6 +732,7 @@ mod tests {
                 instruction: "写 README.md".into(),
                 kind: "doc".into(),
                 deps: vec!["deploy_config".into(), "write_tests".into()],
+                agent: None,
             },
         ];
         match decision_from_gateway_response(parallel, "x").unwrap() {
@@ -782,6 +798,7 @@ mod tests {
                     text: "build done".into(),
                 },
             ],
+            available_agents: vec![],
         }
     }
 
