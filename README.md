@@ -15,6 +15,7 @@ Super Agent IM 的可运行工程实践：人在 IM 里提需求、看交付、�
 | **[docs/BEST-PRACTICES.md](docs/BEST-PRACTICES.md)** | 什么算“最佳”？Planner 如何决定拆不拆/怎么拆？上下文有哪些类型与怎么载入？ | `reply/confirm/act/plan` 四档执行模式与路由规则、过度拆分红线、拆分质量护栏与评估集、11 类上下文与按角色 `ContextPack`、SSH 探测案例复盘、路线图 |
 
 - IM UI 对比 POC（Mattermost vs Zulip，保留旧 WebUI 并行测试）：[docs/IM-POC.md](docs/IM-POC.md)。
+- 产品参考调研（Orca / Slack Code / OpenHands / Copilot / Mattermost Agents 等，以及我们的取舍）：[docs/PRODUCT-RESEARCH.md](docs/PRODUCT-RESEARCH.md)。
 - UI 设计统一方案（参考 Mattermost 与飞书 H5）：[docs/UI-DESIGN.md](docs/UI-DESIGN.md)；参考源码/观察素材在 [references/](references/README.md)。
 - 子项目分工与端口：[projects/README.md](projects/README.md)；每个子项目 `projects/<name>/docs/README.md` 只写自己的边界和入口。
 - 历史/背景资料：[docs/VISION.md](docs/VISION.md)、[docs/IM-CLIENT-OPTIONS.md](docs/IM-CLIENT-OPTIONS.md)、[docs/SUPERAGENT-COMPARE.md](docs/SUPERAGENT-COMPARE.md)、[docs/CONVENTIONS.md](docs/CONVENTIONS.md)。
