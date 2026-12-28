@@ -112,7 +112,7 @@
 
 ```powershell
 # 确定性栈（全新数据）
-pwsh scripts/start-all.ps1 -Fresh -Deterministic -StepDelayMs 60
+pwsh scripts/start-all.ps1 -Fresh -Deterministic -StepDelayMs 60 -DataRoot .run/test-data/ui
 node scripts/ui-collab-check.mjs    # 7 张截图：ui-17..ui-23（需在全新栈上先跑）
 node scripts/ui-check.mjs           # 7 张截图：ui-01..ui-07
 node scripts/ui-layout-check.mjs    # 6 张截图：ui-11..ui-16

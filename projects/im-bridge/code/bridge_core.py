@@ -159,7 +159,7 @@ class BridgeCore:
         log("conversation created", key, "->", data["id"])
         return conv
 
-    def trigger(self, conv, text, message_id, requester_name, history, created_at, agent=None):
+    def trigger(self, conv, text, message_id, requester_name, history, created_at, agent=None, attachments=None):
         trigger_id = f"im-{conv['platform']}-{message_id}"
         payload = {
             "trigger_id": trigger_id,
@@ -173,6 +173,17 @@ class BridgeCore:
             "created_at": created_at or datetime.now(timezone.utc).isoformat(),
             "history": history or [],
         }
+        if attachments:
+            payload["attachments"] = [
+                {
+                    "name": str(a.get("name") or "attachment"),
+                    "media_type": str(a.get("media_type") or "application/octet-stream"),
+                    "path": str(a.get("path") or ""),
+                    "size_bytes": int(a.get("size_bytes") or 0),
+                }
+                for a in attachments
+                if isinstance(a, dict) and a.get("path")
+            ]
         agent = str(agent or "").strip().lower()
         if agent:
             payload["agent"] = agent
@@ -426,7 +437,11 @@ class BridgeCore:
                 agent_id = self._normalize_agent_token(m_one.group("agent"))
                 task_text = m_one.group("task").strip(" ，,：:")
                 if agent_id and task_text:
-                    return ("task", task_text, agent_id)
+                    # Keep the original sentence (including e.g. "用 codex ...")
+                    # so the planner sees which agent the user explicitly named;
+                    # the stripped task_text was the root cause of planner
+                    # resolving "再执行一下" to the wrong previous agent.
+                    return ("task", t, agent_id)
         return False
 
     @staticmethod
@@ -502,6 +517,10 @@ class BridgeCore:
                 if isinstance(natural, tuple) and natural[0] == "task":
                     text = natural[1]
                     agent_override = natural[2]
+            attachments = [a for a in (getattr(evt, "attachments", None) or []) if isinstance(a, dict) and a.get("path")]
+            if not text and attachments:
+                names = ", ".join(str(a.get("name") or "attachment") for a in attachments)
+                text = f"请看附件：{names}"
             if not text:
                 # @-mention wake with no text: prefer the latest human turn from
                 # fetched chat history; otherwise reply with an actionable hint
@@ -531,7 +550,14 @@ class BridgeCore:
                     )
                     return
             ok = self.trigger(
-                conv, text, evt.event_id, evt.sender_name, history, evt.created_at, agent=agent_override
+                conv,
+                text,
+                evt.event_id,
+                evt.sender_name,
+                history,
+                evt.created_at,
+                agent=agent_override,
+                attachments=attachments,
             )
             if ok:
                 self.save_state()
@@ -539,6 +565,34 @@ class BridgeCore:
     # ------------------------------------------------------------------
     # Outbound: im-service message -> TaskCard -> provider send/update
     # ------------------------------------------------------------------
+    @staticmethod
+    def _effective_panel_h5_url(fcfg):
+        """Return the H5 panel URL, refreshing its host to the current LAN IP.
+
+        WLAN DHCP addresses change (e.g. 192.168.31.33 -> 192.168.1.17), which
+        otherwise leaves Feishu card buttons pointing at an unreachable host.
+        Enable with feishu.panel_h5_auto=true in bridge config.
+        """
+        configured = (fcfg.get("panel_h5_url") or "").rstrip("/")
+        if not configured or not fcfg.get("panel_h5_auto", False):
+            return configured
+        try:
+            import socket
+            import urllib.parse
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                sock.connect(("8.8.8.8", 80))
+                ip = sock.getsockname()[0]
+            finally:
+                sock.close()
+            if not ip or ip.startswith("127."):
+                return configured
+            parts = urllib.parse.urlsplit(configured)
+            host_port = ip + (f":{parts.port}" if parts.port else "")
+            return urllib.parse.urlunsplit((parts.scheme or "http", host_port, parts.path or "/h5", parts.query, parts.fragment))
+        except Exception:
+            return configured
+
     def build_outbound(self, conv, msg):
         content = (msg.get("content") or "").strip()
         card = msg.get("card") or None
@@ -608,7 +662,7 @@ class BridgeCore:
             origin_preview = conv.get("origin") or {}
             if origin_preview.get("platform") == "feishu":
                 fcfg = self.cfg.get("feishu") or {}
-                panel_url = (fcfg.get("panel_h5_url") or "").rstrip("/")
+                panel_url = self._effective_panel_h5_url(fcfg)
                 if panel_url:
                     q = {"chat_id": origin_preview.get("chat_id") or ""}
                     if fcfg.get("panel_token"):

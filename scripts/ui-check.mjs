@@ -1,7 +1,7 @@
 // Browser-level UI smoke test for the Super Agent IM web client.
 // Requires Playwright (global install is fine) and a running deterministic stack.
 //
-//   pwsh scripts/start-all.ps1 -Fresh -StepDelayMs 300 -Deterministic
+//   pwsh scripts/start-all.ps1 -Fresh -StepDelayMs 300 -Deterministic -DataRoot .run/test-data/ui
 //   node scripts/ui-check.mjs
 //
 // Uses the system Chrome (channel: "chrome"), captures screenshots into

@@ -11,13 +11,14 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{Path as AxumPath, Query, State},
+    extract::{DefaultBodyLimit, Path as AxumPath, Query, State},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use base64::Engine as _;
 use super_agent_contracts::{ArtifactMeta, ArtifactUpload, new_id, now_iso};
 use tower_http::cors::{Any, CorsLayer};
 
@@ -31,7 +32,8 @@ pub struct AppState {
 #[derive(Debug, Clone)]
 pub struct StoredArtifact {
     pub meta: ArtifactMeta,
-    pub content: String,
+    /// Raw blob bytes (text or binary: images/PDF/etc).
+    pub content: Vec<u8>,
 }
 
 impl AppState {
@@ -46,7 +48,7 @@ impl AppState {
         let mut map = HashMap::new();
         for mut meta in metas {
             let file = dir.join(format!("{}.blob", meta.id));
-            if let Ok(content) = std::fs::read_to_string(file) {
+            if let Ok(content) = std::fs::read(file) {
                 // Keep download URLs valid when the public base URL changes
                 // (e.g. switching from 127.0.0.1 to a LAN address).
                 meta.url = format!("{base}/api/artifacts/{}/download", meta.id);
@@ -78,6 +80,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/artifacts", post(upload_artifact).get(list_artifacts))
         .route("/api/artifacts/{id}", get(get_artifact))
         .route("/api/artifacts/{id}/download", get(download_artifact))
+        .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .layer(cors)
         .with_state(state)
 }
@@ -90,14 +93,33 @@ async fn upload_artifact(
     State(state): State<AppState>,
     Json(upload): Json<ArtifactUpload>,
 ) -> Result<(StatusCode, Json<ArtifactMeta>), (StatusCode, Json<serde_json::Value>)> {
-    if upload.name.trim().is_empty() || upload.content.is_empty() {
+    let bytes: Vec<u8> = if let Some(encoded) = upload
+        .content_base64
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let raw = encoded.split(',').last().unwrap_or("").trim();
+        match base64::engine::general_purpose::STANDARD.decode(raw) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "content_base64 is not valid base64" })),
+                ));
+            }
+        }
+    } else {
+        upload.content.as_bytes().to_vec()
+    };
+    if upload.name.trim().is_empty() || bytes.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "name and content are required" })),
         ));
     }
     let id = new_id("art");
-    let digest = sha256_hex(upload.content.as_bytes());
+    let digest = sha256_hex(&bytes);
     let meta = ArtifactMeta {
         url: format!(
             "{}/api/artifacts/{}/download",
@@ -108,14 +130,11 @@ async fn upload_artifact(
         root_id: upload.root_id,
         name: upload.name,
         media_type: upload.media_type,
-        size_bytes: upload.content.len() as u64,
+        size_bytes: bytes.len() as u64,
         digest: digest.clone(),
         created_at: now_iso(),
     };
-    if let Err(err) = std::fs::write(
-        state.dir.join(format!("{id}.blob")),
-        upload.content.as_bytes(),
-    ) {
+    if let Err(err) = std::fs::write(state.dir.join(format!("{id}.blob")), &bytes) {
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("write artifact failed: {err}") })),
@@ -125,7 +144,7 @@ async fn upload_artifact(
         id.clone(),
         StoredArtifact {
             meta: meta.clone(),
-            content: upload.content,
+            content: bytes,
         },
     );
     let _ = state.persist().await;

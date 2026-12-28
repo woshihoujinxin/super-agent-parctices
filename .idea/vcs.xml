@@ -2,5 +2,7 @@
 <project version="4">
   <component name="VcsDirectoryMappings">
     <mapping directory="" vcs="Git" />
+    <mapping directory="$PROJECT_DIR$/references/_tmp_lark" vcs="Git" />
+    <mapping directory="$PROJECT_DIR$/references/_tmp_larkcli" vcs="Git" />
   </component>
 </project>

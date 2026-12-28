@@ -189,6 +189,36 @@ pub enum Card {
     Confirm(ConfirmCard),
 }
 
+/// A user-provided attachment staged by the IM bridge (image/file/...).
+/// `path` points to the downloaded local file; services copy it into the
+/// workspace (`uploads/<name>`) before running an agent.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct Attachment {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub media_type: String,
+    /// Local filesystem path of the downloaded attachment.
+    pub path: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+}
+
+/// Safe relative path used inside a gateway workspace for an attachment.
+pub fn attachment_rel_path(name: &str) -> String {
+    let base = std::path::Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("attachment");
+    let clean: String = base
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' ' | '(' | ')') { c } else { '_' })
+        .collect();
+    let clean = clean.trim().trim_matches('.').to_string();
+    let clean = if clean.is_empty() { "attachment".to_string() } else { clean };
+    format!("uploads/{clean}")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatMessage {
     pub id: String,
@@ -203,6 +233,9 @@ pub struct ChatMessage {
     /// Ids of conversation members mentioned in `content` (humans or agents).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<String>,
+    /// Uploaded attachments sent with this message (WebUI / IM).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
 }
 
 // ---------------------------------------------------------------------------
@@ -245,6 +278,9 @@ pub struct AgentTrigger {
     /// instructions for the planner and all workers of this trigger's task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_instructions: Option<String>,
+    /// User-provided image/file attachments downloaded by the IM bridge.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -393,6 +429,14 @@ pub struct PlannerRequest {
     /// Worker agents available for this plan; the planner may set `nodes[].agent`.
     #[serde(default)]
     pub available_agents: Vec<AgentOption>,
+    /// Attachments sent with this user message (local paths + metadata).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
+    /// Worker agent explicitly pinned by the user / conversation (natural
+    /// language "用 codex ...", `/agent codex ...`, sticky selection, or a
+    /// custom Agent binding). `None` means platform default (not pinned).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_agent: Option<String>,
 }
 
 /// Structured decision produced by a planner agent (or gateway error fallback).
@@ -562,7 +606,12 @@ pub struct ArtifactUpload {
     pub root_id: Option<String>,
     pub name: String,
     pub media_type: String,
+    /// Text content (UTF-8). Ignored when `content_base64` is set.
+    #[serde(default)]
     pub content: String,
+    /// Base64-encoded binary content (images/PDF/etc).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_base64: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -613,13 +662,24 @@ pub struct ExecuteRequest {
     /// rejection feedback) visible to this worker agent.
     #[serde(default)]
     pub shared_context: Vec<ContextEntry>,
+    /// Attachments from the original user request (for this task).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
+    /// Worker agent explicitly pinned for this task (if any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_agent: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RuntimeArtifact {
     pub name: String,
     pub media_type: String,
+    /// Text artifact content (empty for binary artifacts).
+    #[serde(default)]
     pub content: String,
+    /// Base64-encoded binary artifact content (images/PDF/etc).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_base64: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

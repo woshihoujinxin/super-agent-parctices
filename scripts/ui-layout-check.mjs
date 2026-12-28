@@ -2,7 +2,7 @@
 // Covers the Mattermost-style desktop shell + drawer behavior on tablet/mobile
 // and the Feishu-H5-style segmented views inside the runtime overlay.
 //
-//   pwsh scripts/start-all.ps1 -Fresh -Deterministic -StepDelayMs 60
+//   pwsh scripts/start-all.ps1 -Fresh -Deterministic -StepDelayMs 60 -DataRoot .run/test-data/ui
 //   node scripts/ui-layout-check.mjs
 //
 // Screenshots are written to docs/assets/ as ui-11..ui-16.

@@ -16,7 +16,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{
-        Path, State,
+        DefaultBodyLimit, Path, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::{StatusCode, header},
@@ -26,10 +26,11 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use base64::Engine as _;
 use super_agent_contracts::{
-    AGENT_MENTIONS, AGENT_NAME, AGENT_USER_ID, AgentAction, AgentFeedback, AgentTrigger, Card,
-    ChatMessage, Conversation, ConversationKind, FeedbackAck, HistoryTurn, SenderKind, User,
-    UserKind, new_id, now_iso,
+    AGENT_MENTIONS, AGENT_NAME, AGENT_USER_ID, AgentAction, AgentFeedback, AgentTrigger,
+    Attachment, Card, ChatMessage, Conversation, ConversationKind, FeedbackAck, HistoryTurn,
+    SenderKind, User, UserKind, new_id, now_iso,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, RwLock, broadcast};
@@ -234,6 +235,7 @@ impl PersistedState {
                 created_at: now.clone(),
                 card: None,
                 mentions: vec![],
+                attachments: vec![],
             },
             ChatMessage {
                 id: "m_seed_group_1".into(),
@@ -245,6 +247,7 @@ impl PersistedState {
                 created_at: now.clone(),
                 card: None,
                 mentions: vec![],
+                attachments: vec![],
             },
             ChatMessage {
                 id: "m_seed_group_2".into(),
@@ -256,6 +259,7 @@ impl PersistedState {
                 created_at: now.clone(),
                 card: None,
                 mentions: vec![],
+                attachments: vec![],
             },
         ];
         Self {
@@ -535,6 +539,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/users/import", post(import_users))
         .route("/api/agents", post(register_agent))
         .route("/api/agents/{id}", patch(update_agent))
+        .route("/api/uploads", post(upload_attachment))
         .route("/api/conversations", post(create_conversation))
         .route(
             "/api/conversations/{id}/messages",
@@ -550,6 +555,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/roots/{id}/history", get(root_history_proxy))
         .route("/api/runtime", get(runtime_proxy))
         .route("/internal/agent/events", post(agent_feedback))
+        .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .layer(cors)
         .with_state(state)
 }
@@ -1026,9 +1032,99 @@ async fn remove_member(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
+struct UploadBody {
+    name: String,
+    #[serde(default)]
+    media_type: String,
+    content_base64: String,
+}
+
+fn sanitize_upload_name(name: &str) -> String {
+    let base = std::path::Path::new(name.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("attachment");
+    let clean: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' ' | '(' | ')') || !c.is_ascii() {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let clean = clean.trim().trim_matches('.').to_string();
+    if clean.is_empty() { "attachment".to_string() } else { clean }
+}
+
+/// Store a WebUI-uploaded image/file under `<data_dir>/uploads/<id>/<name>`
+/// and return the canonical Attachment metadata (local path + mime + size).
+async fn upload_attachment(
+    State(state): State<AppState>,
+    Json(body): Json<UploadBody>,
+) -> Result<Json<Attachment>, (StatusCode, Json<Value>)> {
+    const MAX_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
+    let name = sanitize_upload_name(&body.name);
+    if body.content_base64.trim().is_empty() {
+        return Err(bad_request("upload content is empty"));
+    }
+    let b64 = body.content_base64.split(',').last().unwrap_or("").trim();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|_| bad_request("upload content is not valid base64"))?;
+    if bytes.is_empty() {
+        return Err(bad_request("upload content is empty"));
+    }
+    if bytes.len() > MAX_UPLOAD_BYTES {
+        return Err(bad_request("upload too large (max 20MB)"));
+    }
+    let id = new_id("upl");
+    let dir = state.data_dir.join("uploads").join(&id);
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| internal_error(format!("create upload dir failed: {e}")))?;
+    let path = std::path::absolute(dir.join(&name)).unwrap_or_else(|_| dir.join(&name));
+    tokio::fs::write(&path, &bytes)
+        .await
+        .map_err(|e| internal_error(format!("write upload failed: {e}")))?;
+    let media_type = if body.media_type.trim().is_empty() {
+        guess_media_type(&name)
+    } else {
+        body.media_type.trim().to_string()
+    };
+    Ok(Json(Attachment {
+        name,
+        media_type,
+        path: path.to_string_lossy().into_owned(),
+        size_bytes: bytes.len() as u64,
+    }))
+}
+
+fn guess_media_type(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".png") { "image/png" }
+    else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { "image/jpeg" }
+    else if lower.ends_with(".gif") { "image/gif" }
+    else if lower.ends_with(".webp") { "image/webp" }
+    else if lower.ends_with(".svg") { "image/svg+xml" }
+    else if lower.ends_with(".pdf") { "application/pdf" }
+    else if lower.ends_with(".md") { "text/markdown; charset=utf-8" }
+    else if lower.ends_with(".txt") { "text/plain; charset=utf-8" }
+    else if lower.ends_with(".json") { "application/json" }
+    else if lower.ends_with(".csv") { "text/csv; charset=utf-8" }
+    else if lower.ends_with(".html") { "text/html; charset=utf-8" }
+    else { "application/octet-stream" }
+    .to_string()
+}
+
+#[derive(Debug, Deserialize)]
 struct SendMessageBody {
     sender_id: String,
+    #[serde(default)]
     content: String,
+    #[serde(default)]
+    attachments: Vec<Attachment>,
 }
 
 async fn post_message(
@@ -1036,10 +1132,24 @@ async fn post_message(
     Path(conversation_id): Path<String>,
     Json(body): Json<SendMessageBody>,
 ) -> Result<Json<ChatMessage>, (StatusCode, Json<Value>)> {
-    let content = body.content.trim().to_string();
-    if content.is_empty() {
+    let raw_content = body.content.trim().to_string();
+    let attachments = body.attachments.clone();
+    if raw_content.is_empty() && attachments.is_empty() {
         return Err(bad_request("message content is empty"));
     }
+    if attachments.len() > 4 {
+        return Err(bad_request("too many attachments (max 4)"));
+    }
+    let content = if raw_content.is_empty() {
+        let names = attachments
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("请看附件：{names}")
+    } else {
+        raw_content
+    };
     if content.chars().count() > 8000 {
         return Err(bad_request("message is too long (max 8000 chars)"));
     }
@@ -1072,6 +1182,7 @@ async fn post_message(
             created_at: now_iso(),
             card: None,
             mentions,
+            attachments: attachments.clone(),
         };
         // Recent conversation turns before this message, oldest first. Keep a
         // wider window (30 messages) and render card details (Confirm question
@@ -1124,6 +1235,7 @@ async fn post_message(
             agent: target.acp_agent.clone(),
             agent_user_id: Some(target.agent_user_id.clone()),
             agent_instructions: target.instructions.clone(),
+            attachments: message.attachments.clone(),
         };
         tokio::spawn(async move {
             dispatch_trigger(state, trigger).await;
@@ -1162,6 +1274,12 @@ fn history_text_for(m: &ChatMessage) -> String {
             card.hints.join(" | ")
         ),
         None => m.content.clone(),
+    };
+    let raw = if m.attachments.is_empty() {
+        raw
+    } else {
+        let names = m.attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+        format!("{raw} [附件: {names}]")
     };
     let cleaned = raw.trim().to_string();
     if cleaned.chars().count() > 1500 {
@@ -1404,6 +1522,7 @@ async fn deliver_feedback(state: &AppState, feedback: AgentFeedback) -> Result<S
                 created_at: now_iso(),
                 card: feedback.card,
                 mentions: Vec::new(),
+                attachments: Vec::new(),
             };
             inner.messages.push(msg.clone());
             (msg.id.clone(), "message.created", json!(msg))
@@ -1590,6 +1709,13 @@ fn not_found(message: impl Into<String>) -> (StatusCode, Json<Value>) {
     )
 }
 
+fn internal_error(message: impl Into<String>) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": message.into() })),
+    )
+}
+
 pub async fn bind_and_serve(bind: &str, state: AppState) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(bind).await?;
     println!("[im-service] listening on http://{bind}");
@@ -1662,6 +1788,7 @@ mod tests {
                 hints: vec!["我想告诉你侯哥的生日".into(), "我在问你侯哥生日是哪天".into()],
             })),
             mentions: vec![],
+            attachments: vec![],
         };
         let text = history_text_for(&confirm);
         assert!(text.contains("侯哥的生日"));
@@ -1677,6 +1804,7 @@ mod tests {
             created_at: now_iso(),
             card: None,
             mentions: vec![],
+            attachments: vec![],
         };
         assert_eq!(history_text_for(&plain), "生日19901010");
     }
@@ -1695,6 +1823,7 @@ mod tests {
             created_at: now_iso(),
             card: None,
             mentions: vec![],
+            attachments: vec![],
         };
         state
             .inner

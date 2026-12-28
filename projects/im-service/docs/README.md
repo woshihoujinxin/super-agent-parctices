@@ -17,10 +17,11 @@
 | `POST /api/users` | `{name, title?}` 创建人类成员（名字唯一、不含空格/@、≤24 字）；广播 `user.created` |
 | `POST /api/users/import` | `{users:[{name,title?}]}` 批量导入人类成员（≤500 条，逐行校验，重复/非法行跳过）；返回 `{created, skipped[{name,error}]}`，逐条广播 `user.created` |
 | `POST /api/agents` | `{name, title?, acp_agent?, instructions?}` 注册独立 Agent 身份（`acp_agent` 为 ACP 绑定，留空跟随默认；`instructions` 为人设/附加指令）；广播 `user.created` |
+| `POST /api/uploads` | 上传 WebUI 附件：`{name, media_type, content_base64}`（单文件 ≤20MB，JSON body 上限 32MB）→ 写入 `<data_dir>/uploads/<id>/<name>`，返回 `Attachment{name, media_type, path, size_bytes}` |
 | `PATCH /api/agents/{id}` | 更新 Agent 的 `name/title/acp_agent/instructions`（仅传需要改的字段；空 `acp_agent`/`instructions` 表示清空）；写入 journal 并广播 `user.updated` |
 | `POST /api/conversations` | `{kind:"direct"|"group", title, member_ids}`；自动补 `u_me`；单聊按成员集合去重 |
 | `GET /api/conversations/{id}/messages` | 会话消息 |
-| `POST /api/conversations/{id}/messages` | `{sender_id, content}` → 解析 mentions、落库（WAL journal fsync + 快照）、广播 `message.created`、按规则为一到多个 Agent 异步派发 `AgentTrigger`；触发时附带最近 30 条 `history`，卡片消息展开为问题/hints、任务节点状态、交付摘要 |
+| `POST /api/conversations/{id}/messages` | `{sender_id, content, attachments?}` → 解析 mentions、落库（WAL journal fsync + 快照）、广播 `message.created`、按规则为一到多个 Agent 异步派发 `AgentTrigger`（携带 `attachments`）；触发时附带最近 30 条 `history`，仅附件无文本时自动以「请看附件：…」作为文本 |
 | `POST /api/conversations/{id}/members` | 群聊添加成员 `{user_ids:[...]}`；广播 `conversation.updated`；单聊返回 400 |
 | `DELETE /api/conversations/{id}/members/{user_id}` | 群聊移除成员（不能移除自己，至少保留 2 人）；广播 `conversation.updated` |
 | `POST /api/agent/actions` | 代理到 orchestrator `POST /api/actions`，透传状态码与响应体 |

@@ -31,6 +31,8 @@ class InboundMessage:
     created_at: str = ""
     origin: dict[str, Any] = field(default_factory=dict)
     raw: Any = None
+    # Downloaded attachments: [{name, media_type, path, size_bytes}]
+    attachments: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass

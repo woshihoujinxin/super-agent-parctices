@@ -38,8 +38,8 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use super_agent_contracts::{
-    AGENT_SPI, ExecuteRequest, ExecuteResponse, PlannerRequest, PlannerResponse, Usage, new_id,
-    now_iso,
+    AGENT_SPI, Attachment, ExecuteRequest, ExecuteResponse, PlannerRequest, PlannerResponse, Usage,
+    attachment_rel_path, new_id, now_iso,
 };
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tower_http::cors::{Any, CorsLayer};
@@ -52,6 +52,37 @@ use crate::worker::{
 
 pub const ACP_AGENT_HEADER: &str = "x-acp-agent";
 pub const ACP_MODEL_HEADER: &str = "x-acp-model";
+
+/// Copy user attachments into `<cwd>/uploads/` so the agent can read them via
+/// workspace-relative paths. Must run before the worker snapshot so uploaded
+/// inputs are never mistaken for worker-generated deliverables.
+async fn materialize_attachments(cwd: &std::path::Path, attachments: &[Attachment]) {
+    const MAX_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024;
+    for att in attachments {
+        let src = std::path::Path::new(&att.path);
+        let meta = match tokio::fs::metadata(src).await {
+            Ok(m) => m,
+            Err(err) => {
+                eprintln!("[acp-gateway] attachment missing ({}): {err}", att.path);
+                continue;
+            }
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_ATTACHMENT_BYTES {
+            eprintln!("[acp-gateway] attachment skipped (size/type): {}", att.name);
+            continue;
+        }
+        let dest = cwd.join(attachment_rel_path(&att.name));
+        if let Some(parent) = dest.parent() {
+            if let Err(err) = tokio::fs::create_dir_all(parent).await {
+                eprintln!("[acp-gateway] create uploads dir failed: {err}");
+                continue;
+            }
+        }
+        if let Err(err) = tokio::fs::copy(src, &dest).await {
+            eprintln!("[acp-gateway] copy attachment {} failed: {err}", att.name);
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Config / state
@@ -994,6 +1025,7 @@ async fn planner_decide(
     }
     // ACP agents require an absolute cwd.
     let cwd = std::path::absolute(&cwd).unwrap_or(cwd);
+    materialize_attachments(&cwd, &req.attachments).await;
     // Context abstraction: read the latest native session for this workspace
     // (if one exists) and materialize the shared context board file.
     let native_context = agent_context::ContextBridge::with_native_adapters()
@@ -1053,6 +1085,7 @@ async fn planner_decide(
             // Planner workspace is per conversation: reattach to its own ACP
             // session across turns so the planner keeps its native memory.
             auto_resume: Some(true),
+            attachments: req.attachments.clone(),
         };
         match call_bridge(&state, &run_req).await {
             Ok(acp) => {
@@ -1253,6 +1286,7 @@ async fn worker_execute(
     if let Err(err) = tokio::fs::write(&board_path, board).await {
         eprintln!("[acp-gateway] write worker context board failed: {err}");
     }
+    materialize_attachments(&workspace, &req.attachments).await;
 
     let before = snapshot_workspace(&workspace).unwrap_or_default();
     let existing: Vec<String> = before.keys().cloned().collect();
@@ -1269,6 +1303,7 @@ async fn worker_execute(
         run_id: Some(bridge_run_id),
         acp_session_id: resume_session.clone(),
         auto_resume: Some(false),
+        attachments: req.attachments.clone(),
     };
     let outcome = call_bridge(&state, &run_req).await;
     drop(permit);
@@ -1786,6 +1821,8 @@ mod tests {
                 },
             ],
             available_agents: vec![],
+            attachments: vec![],
+            pinned_agent: None,
         }
     }
 
@@ -1821,6 +1858,8 @@ mod tests {
                     text: "plan: Node CLI calculator | nodes: [write_impl, write_readme]".into(),
                 },
             ],
+            attachments: vec![],
+            pinned_agent: None,
         }
     }
 

@@ -13,6 +13,7 @@ Set `"transport": "lark_cli"` in the `feishu` section of bridge config.
 from __future__ import annotations
 
 import json
+import mimetypes
 import os
 import queue
 import re
@@ -22,6 +23,7 @@ import sys
 import threading
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 from models import (
     ActionEvent,
@@ -68,6 +70,10 @@ class FeishuCliProvider(FeishuProvider):
         super().__init__(config)
         self.cli_cmd = list(config.get("cli_cmd") or []) or _find_cli_cmd()
         self.default_chat_id = config.get("default_chat_id") or ""
+        default_uploads = Path(__file__).resolve().parents[4] / ".run" / "im-poc" / "bridge" / "uploads"
+        self.uploads_dir = Path(config.get("uploads_dir") or default_uploads).resolve()
+        self.max_upload_bytes = int(config.get("max_upload_bytes") or 20 * 1024 * 1024)
+        self.max_attachments_per_message = int(config.get("max_attachments_per_message") or 4)
         self._inbound: queue.Queue = queue.Queue()
         self._procs = []
         self._started = False
@@ -102,7 +108,7 @@ class FeishuCliProvider(FeishuProvider):
         env.setdefault("PYTHONIOENCODING", "utf-8")
         return env
 
-    def _run_cli(self, args, timeout=45, quiet=False):
+    def _run_cli(self, args, timeout=45, quiet=False, cwd=None):
         cmd = list(self.cli_cmd) + list(args)
         try:
             proc = subprocess.run(
@@ -113,6 +119,7 @@ class FeishuCliProvider(FeishuProvider):
                 errors="replace",
                 env=self._cli_env(),
                 timeout=timeout,
+                cwd=cwd,
             )
         except Exception as exc:
             print(time.strftime("%H:%M:%S"), "[feishu-cli] run error:", exc, flush=True)
@@ -225,6 +232,146 @@ class FeishuCliProvider(FeishuProvider):
         text = " ".join(text.split())
         return text[:600]
 
+    # ---------------- multimodal resources (images / files) ----------------
+    @staticmethod
+    def _iter_resource_tags(node):
+        if isinstance(node, dict):
+            tag = str(node.get("tag") or "").lower()
+            if tag == "img" and node.get("image_key"):
+                yield {"type": "image", "key": str(node["image_key"]), "name": str(node.get("file_name") or "")}
+            elif tag in ("file", "media", "audio") and node.get("file_key"):
+                yield {"type": "file", "key": str(node["file_key"]), "name": str(node.get("file_name") or "")}
+            for v in node.values():
+                yield from FeishuCliProvider._iter_resource_tags(v)
+        elif isinstance(node, list):
+            for v in node:
+                yield from FeishuCliProvider._iter_resource_tags(v)
+
+    def _resources_from_raw_content(self, content, msg_type="", fallback_text=""):
+        found = []
+        try:
+            parsed = json.loads(content) if isinstance(content, str) else content
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict):
+            if parsed.get("image_key"):
+                found.append({"type": "image", "key": str(parsed["image_key"]), "name": str(parsed.get("file_name") or "")})
+            if parsed.get("file_key"):
+                found.append({
+                    "type": "file",
+                    "key": str(parsed["file_key"]),
+                    "name": str(parsed.get("file_name") or ""),
+                })
+            found.extend(self._iter_resource_tags(parsed))
+        elif isinstance(parsed, list):
+            found.extend(self._iter_resource_tags(parsed))
+        # Rendered content fallback: ![Image](img_v3_...) / file_key markers
+        text = str(fallback_text or content or "")
+        for key in re.findall(r"\b(img_[A-Za-z0-9_-]+)", text):
+            found.append({"type": "image", "key": key, "name": ""})
+        for key in re.findall(r"\b(file_[A-Za-z0-9_-]+)", text):
+            found.append({"type": "file", "key": key, "name": ""})
+        if msg_type == "image" and not found:
+            # plain image event usually rendered as ![Image](img_xxx) or just key
+            for key in re.findall(r"img_[A-Za-z0-9_-]+", text):
+                found.append({"type": "image", "key": key, "name": ""})
+        dedup, seen = [], set()
+        for r in found:
+            k = (r["type"], r["key"])
+            if k in seen:
+                continue
+            seen.add(k)
+            dedup.append(r)
+        return dedup
+
+    def _resources_for_message(self, message_id, msg_type="", fallback_text=""):
+        """Resolve image/file resource keys for a message via raw Feishu API."""
+        if not message_id:
+            return []
+        if msg_type in ("text", "interactive", "system") and not re.search(r"(img_|file_)", str(fallback_text or "")):
+            return []
+        raw_content = ""
+        data = self._run_cli(
+            ["api", "GET", f"/open-apis/im/v1/messages/{message_id}", "--as", "bot", "--json"],
+            timeout=20,
+            quiet=True,
+        )
+        try:
+            items = (((data or {}).get("data") or {}).get("items") or [])
+            if items:
+                item = items[0]
+                raw_content = (((item.get("body") or {}).get("content")) or "")
+                msg_type = msg_type or str(item.get("msg_type") or "")
+        except Exception:
+            raw_content = ""
+        return self._resources_from_raw_content(raw_content, msg_type, fallback_text)
+
+    def _download_resource(self, message_id, file_key, res_type, index=0):
+        safe_mid = re.sub(r"[^A-Za-z0-9_.-]", "_", str(message_id))[:80] or "msg"
+        target_dir = self.uploads_dir / safe_mid
+        target_dir.mkdir(parents=True, exist_ok=True)
+        before = {p.name for p in target_dir.iterdir() if p.is_file()}
+        data = None
+        for identity in ("bot", "user"):
+            data = self._run_cli(
+                [
+                    "im", "+messages-resources-download",
+                    "--message-id", str(message_id),
+                    "--file-key", str(file_key),
+                    "--type", res_type,
+                    "--as", identity,
+                    "--json",
+                ],
+                timeout=90,
+                quiet=(identity == "user"),
+                cwd=str(target_dir),
+            )
+            if isinstance(data, dict) and data.get("ok") is not False:
+                # CLI may still succeed with a warning; verify a file appeared.
+                pass
+            files_now = sorted(
+                [p for p in target_dir.iterdir() if p.is_file()],
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if files_now:
+                break
+        files_now = sorted(
+            [p for p in target_dir.iterdir() if p.is_file()],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if not files_now:
+            print(time.strftime("%H:%M:%S"), "[feishu-cli] attachment download produced no file", file_key, flush=True)
+            return None
+        chosen = next((p for p in files_now if p.name not in before), files_now[0])
+        size = chosen.stat().st_size
+        if size <= 0 or size > self.max_upload_bytes:
+            print(
+                time.strftime("%H:%M:%S"),
+                f"[feishu-cli] attachment skipped (size={size} bytes, limit={self.max_upload_bytes}):",
+                chosen.name,
+                flush=True,
+            )
+            return None
+        mime = mimetypes.guess_type(chosen.name)[0] or ("image/png" if res_type == "image" else "application/octet-stream")
+        return {
+            "name": chosen.name,
+            "media_type": mime,
+            "path": str(chosen.resolve()),
+            "size_bytes": size,
+        }
+
+    def _download_message_resources(self, message_id, msg_type="", fallback_text="", limit=None):
+        resources = self._resources_for_message(message_id, msg_type, fallback_text)
+        out = []
+        limit = limit or self.max_attachments_per_message
+        for i, r in enumerate(resources[:limit]):
+            att = self._download_resource(message_id, r["key"], r["type"], i)
+            if att:
+                out.append(att)
+        return out
+
     def _fetch_chat_history(self, chat_id, before_message_id="", limit=20):
         """Fetch recent chat messages and convert them into planner HistoryTurn list.
 
@@ -235,7 +382,7 @@ class FeishuCliProvider(FeishuProvider):
         unavailable the provider degrades to the mention text only).
         """
         if not chat_id or time.time() < self._history_retry_at:
-            return [], []
+            return [], [], []
         base_args = [
             "im", "+chat-messages-list", "--chat-id", chat_id,
             "--page-size", str(max(1, min(int(limit), 50))), "--order", "desc",
@@ -268,13 +415,14 @@ class FeishuCliProvider(FeishuProvider):
                     flush=True,
                 )
                 self._history_warn_at = time.time() + 600
-            return [], []
+            return [], [], []
 
         # `desc` newest first; build chronological turns excluding the current
         # mention message itself.
         ordered = sorted(rows, key=lambda r: str(r.get("create_time") or ""))
         history = []
         human_texts = []
+        attachment_rows = []
         saw_app_after_human = False
         for row in ordered:
             if row.get("deleted"):
@@ -287,6 +435,14 @@ class FeishuCliProvider(FeishuProvider):
                 continue
             sender = row.get("sender") if isinstance(row.get("sender"), dict) else {}
             sender_type = str(sender.get("sender_type") or "")
+            if sender_type in ("user", "") and msg_type in ("image", "file", "post", "media", "audio"):
+                raw_for_attach = str(row.get("content") or "")
+                if msg_type == "post" or msg_type in ("image", "file", "media", "audio"):
+                    attachment_rows.append({
+                        "message_id": mid,
+                        "msg_type": msg_type,
+                        "content": raw_for_attach,
+                    })
             name = str(sender.get("name") or sender.get("id") or "")
             raw_content = str(row.get("content") or "")
             # Strip rendered @mention placeholders from historical messages so a
@@ -313,7 +469,7 @@ class FeishuCliProvider(FeishuProvider):
                 human_texts = []
         # Keep the last 20 turns so a wake-up mentions sees the live discussion
         # without dragging in weeks of unrelated group history.
-        return history[-20:], human_texts[-3:]
+        return history[-20:], human_texts[-3:], attachment_rows[-4:]
 
     def _on_message_event(self, evt):
         if evt.get("sender_type") not in (None, "user"):
@@ -348,31 +504,67 @@ class FeishuCliProvider(FeishuProvider):
             text = text.replace("@" + bot_name, "")
         text = re.sub(r"@_user_\d+", "", text)
         text = text.strip()
+        message_id = str(evt.get("message_id") or evt.get("id") or evt.get("event_id") or "")
+        msg_type = str(evt.get("message_type") or evt.get("msg_type") or "")
         is_dm = chat_type == "p2p"
+        raw_content = str(evt.get("content") or "")
+        # Rendered markdown image markers carry no user intent; the actual
+        # image/file is downloaded into attachments below.
+        text = re.sub(r"!\[[^\]]*\]\((?:img_|file_)[^)]+\)", "", text).strip()
+        attachments = []
+        has_resource_marker = bool(re.search(r"!\[[^\]]*\]\((?:img_|file_)[^)]+\)", raw_content)) or bool(
+            re.search(r"\b(?:img_|file_)[A-Za-z0-9_-]{6,}", raw_content)
+        )
+        sender_id = str(evt.get("sender_id") or "")
+        if (is_dm or mentions) and (msg_type in ("image", "file", "media", "audio", "post") or has_resource_marker):
+            try:
+                attachments.extend(self._download_message_resources(message_id, msg_type, raw_content))
+            except Exception as exc:
+                print(time.strftime("%H:%M:%S"), "[feishu-cli] attachment download error:", str(exc)[:200], flush=True)
+        history = []
+        derived_task = ""
+        # In group chats, @bot is a wake word for the conversation: load recent
+        # group messages so a task sent just before the @mention is not lost.
+        # Also pick up the most recent image/file messages from that history.
+        if mentions and (not is_dm or not text):
+            history, human_texts, attach_rows = self._fetch_chat_history(chat_id, message_id)
+            # Only borrow recent history images/files when the @mention message
+            # itself carries none (e.g. user sent image(s) then @bot "看看这张图").
+            if not attachments:
+                for row in attach_rows[-2:]:
+                    try:
+                        for att in self._download_message_resources(row.get("message_id"), row.get("msg_type"), row.get("content")):
+                            if att["path"] not in [a.get("path") for a in attachments]:
+                                attachments.append(att)
+                    except Exception as exc:
+                        print(time.strftime("%H:%M:%S"), "[feishu-cli] history attachment error:", str(exc)[:200], flush=True)
+            if not text and human_texts:
+                derived_task = "\n".join(human_texts).strip()
+        if not text and derived_task:
+            text = derived_task
+        # Dedupe by path and cap the number of attachments per message.
+        dedup, seen_paths = [], set()
+        for att in attachments:
+            pth = att.get("path")
+            if pth and pth not in seen_paths:
+                seen_paths.add(pth)
+                dedup.append(att)
+        attachments = dedup[: self.max_attachments_per_message]
+        if not text and attachments:
+            names = ", ".join(str(a.get("name") or "attachment") for a in attachments)
+            text = f"请看附件：{names}"
         # If this message itself @mentions the bot with a task, remember it:
         # a bare @ mention arriving right after is the same wake-up, not a
         # second task (avoids duplicate planner runs).
-        if mentions and text:
+        if mentions and (text or attachments):
             self._last_mentioned_at = time.time()
-        elif mentions and not text and time.time() - self._last_mentioned_at < 20:
+        elif mentions and not text and not attachments and time.time() - self._last_mentioned_at < 20:
             print(
                 time.strftime("%H:%M:%S"),
                 "[feishu-cli] bare mention right after a handled @ mention; skipping duplicate wake",
                 flush=True,
             )
             return
-        sender_id = str(evt.get("sender_id") or "")
-        message_id = str(evt.get("message_id") or evt.get("id") or evt.get("event_id") or "")
-        history = []
-        derived_task = ""
-        # In group chats, @bot is a wake word for the conversation: load recent
-        # group messages so a task sent just before the @mention is not lost.
-        if mentions and (not is_dm or not text):
-            history, human_texts = self._fetch_chat_history(chat_id, message_id)
-            if not text and human_texts:
-                derived_task = "\n".join(human_texts).strip()
-        if not text and derived_task:
-            text = derived_task
         if not text:
             print(
                 time.strftime("%H:%M:%S"),
@@ -412,6 +604,7 @@ class FeishuCliProvider(FeishuProvider):
             created_at=created,
             origin=origin,
             raw=evt,
+            attachments=attachments,
         )
         self._inbound.put(event)
 

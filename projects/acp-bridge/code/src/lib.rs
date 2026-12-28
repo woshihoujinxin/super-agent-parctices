@@ -21,7 +21,7 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::{
     ConnectionTo,
     schema::{
-        ContentBlock, InitializeRequest, ListSessionsRequest, LoadSessionRequest,
+        ContentBlock, ImageContent, InitializeRequest, ListSessionsRequest, LoadSessionRequest,
         NewSessionRequest, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
         RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest,
         SelectedPermissionOutcome, SessionId, SessionNotification, SessionUpdate,
@@ -39,7 +39,8 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use super_agent_contracts::{ToolTraceStep, new_id, now_iso};
+use base64::Engine as _;
+use super_agent_contracts::{Attachment, ToolTraceStep, new_id, now_iso};
 use tokio::sync::Mutex as AsyncMutex;
 use tower_http::cors::{Any, CorsLayer};
 
@@ -77,6 +78,11 @@ pub struct AcpRunRequest {
     /// updated native session for this agent + cwd via `session/list` and resume it.
     #[serde(default)]
     pub auto_resume: Option<bool>,
+    /// Optional user attachments (local file paths). Image attachments are sent
+    /// as ACP `image` content blocks when the agent advertises that capability;
+    /// otherwise the prompt already lists their workspace paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -913,6 +919,7 @@ pub async fn run_acp_with_live(
     let agent = AcpAgent::new(config);
 
     let prompt = req.prompt.clone();
+    let attachments = req.attachments.clone();
     let model = req
         .model
         .clone()
@@ -996,6 +1003,7 @@ pub async fn run_acp_with_live(
                 let list_supported = init.agent_capabilities.session_capabilities.list.is_some();
                 let resume_supported = init.agent_capabilities.session_capabilities.resume.is_some();
                 let load_supported = init.agent_capabilities.load_session;
+                let image_supported = init.agent_capabilities.prompt_capabilities.image;
                 {
                     let mut guard = c.lock().unwrap_or_else(|e| e.into_inner());
                     guard.list_sessions_supported = list_supported;
@@ -1176,11 +1184,32 @@ pub async fn run_acp_with_live(
                     guard.live_push_event("prompt", "已发送任务提示词，等待 agent 执行");
                     guard.sync_live();
                 }
+                let mut prompt_blocks = vec![ContentBlock::Text(TextContent::new(prompt))];
+                if image_supported {
+                    const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+                    for att in &attachments {
+                        let mime = att.media_type.trim().to_ascii_lowercase();
+                        if !mime.starts_with("image/") {
+                            continue;
+                        }
+                        let path = std::path::Path::new(&att.path);
+                        let meta = match tokio::fs::metadata(path).await {
+                            Ok(m) => m,
+                            Err(_) => continue,
+                        };
+                        if meta.len() == 0 || meta.len() > MAX_IMAGE_BYTES {
+                            continue;
+                        }
+                        let bytes = match tokio::fs::read(path).await {
+                            Ok(b) => b,
+                            Err(_) => continue,
+                        };
+                        let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                        prompt_blocks.push(ContentBlock::Image(ImageContent::new(data, mime)));
+                    }
+                }
                 let prompt_response = connection
-                    .send_request(PromptRequest::new(
-                        session_id,
-                        vec![ContentBlock::Text(TextContent::new(prompt))],
-                    ))
+                    .send_request(PromptRequest::new(session_id, prompt_blocks))
                     .block_task()
                     .await?;
                 {
@@ -1821,6 +1850,7 @@ mod tests {
             run_id: None,
             acp_session_id: None,
             auto_resume: None,
+            attachments: vec![],
         };
         let resp = run_acp(&adapter, &req, "acp_run_test", 10_000)
             .await
@@ -1865,6 +1895,7 @@ mod tests {
             run_id: None,
             acp_session_id: None,
             auto_resume: None,
+            attachments: vec![],
         };
         let resp = run_acp(&adapter, &req, "acp_run_deny", 10_000)
             .await
@@ -1893,6 +1924,7 @@ mod tests {
             run_id: None,
             acp_session_id: None,
             auto_resume: None,
+            attachments: vec![],
         };
         let started = Instant::now();
         let err = run_acp(&adapter, &req, "acp_run_hang", 900)
@@ -2089,6 +2121,7 @@ mod tests {
             run_id: None,
             acp_session_id: None,
             auto_resume: None,
+            attachments: vec![],
         };
         let first = run_acp(&adapter, &base, "acp_new", 10_000).await.unwrap();
         assert_eq!(first.acp_session_id.as_deref(), Some("ses_mock_1"));
@@ -2137,6 +2170,7 @@ mod tests {
             run_id: None,
             acp_session_id: Some("ses_mock_1".into()),
             auto_resume: None,
+            attachments: vec![],
         };
         let resp = run_acp(&adapter, &req, "acp_load", 10_000).await.unwrap();
         assert_eq!(resp.acp_session_id.as_deref(), Some("ses_mock_1"));

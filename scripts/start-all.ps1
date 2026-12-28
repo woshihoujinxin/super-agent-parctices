@@ -21,11 +21,18 @@ BRIDGE_AGENTS_CONFIG + ACP_AGENTS_CONFIG.
 #>
 param(
   [switch]$Fresh,
+  # Destructive reset of the default (production) data dirs. -Fresh alone now
+  # refuses to wipe non-empty production data; tests should use -DataRoot.
+  [switch]$ForceReset,
+  # Optional isolated data root for tests/experiments (mirrors the default
+  # relative layout, e.g. .run/test-data/e2e/projects/...). Production data is
+  # never touched when -DataRoot is set.
+  [string]$DataRoot = "",
   [switch]$NoBuild,
   [int]$StepDelayMs = 700,
   [switch]$Deterministic,
-  # Restore persisted data from a previous -Fresh backup before starting:
-  #   -RestoreBackup latest      # newest backup under .run/backups
+  # Restore persisted data from a previous backup before starting:
+  #   -RestoreBackup latest      # newest timestamped backup under .run/backups
   #   -RestoreBackup <dir>       # specific backup directory
   [string]$RestoreBackup = ""
 )
@@ -36,15 +43,7 @@ Set-Location $root
 $runDir = Join-Path $root ".run"
 New-Item -ItemType Directory -Force -Path $runDir | Out-Null
 
-& (Join-Path $PSScriptRoot "stop-all.ps1") -Quiet
-
-if (-not $NoBuild) {
-  Write-Host "[start-all] cargo build --workspace ..."
-  cargo build --workspace
-  if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
-}
-
-$dataDirs = @(
+$defaultDataDirs = @(
   "projects/artifact-service/artifacts/data",
   "projects/workitem-service/artifacts/data",
   "projects/agent-orchestrator/artifacts/data",
@@ -53,6 +52,14 @@ $dataDirs = @(
   "projects/acp-gateway/artifacts/data",
   "projects/acp-gateway/artifacts/workspaces"
 )
+$dataBase = if ($DataRoot) {
+  if ([System.IO.Path]::IsPathRooted($DataRoot)) { $DataRoot } else { Join-Path $root $DataRoot }
+} else {
+  $root
+}
+function Get-DataPath([string]$rel) { Join-Path $dataBase $rel }
+$dataDirs = @($defaultDataDirs | ForEach-Object { Get-DataPath $_ })
+$backupRoot = if ($DataRoot) { Join-Path $dataBase ".backups" } else { Join-Path $runDir "backups" }
 function Clear-DataDirs {
   foreach ($dir in $dataDirs) {
     if (Test-Path $dir) {
@@ -64,19 +71,44 @@ function Clear-DataDirs {
     }
   }
 }
+function Test-AnyData {
+  foreach ($dir in $dataDirs) {
+    if (Test-Path $dir) {
+      $files = Get-ChildItem -Path $dir -Recurse -File -Force -ErrorAction SilentlyContinue | Select-Object -First 1
+      if ($files) { return $true }
+    }
+  }
+  return $false
+}
+
+# `-Fresh` without -DataRoot must never silently wipe production records.
+# Check before stopping services or building so a refused reset leaves the
+# running stack untouched. Normal restart keeps data; tests should pass
+# -DataRoot; an intentional reset of production data requires -ForceReset.
+if ($Fresh -and -not $DataRoot -and -not $ForceReset -and (Test-AnyData)) {
+  throw "[start-all] refusing to clear existing persisted data under default data dirs. Normal restart: pwsh scripts/start-all.ps1 (without -Fresh). Intentional reset (backs up first): add -ForceReset. Tests/experiments: pass -DataRoot .run/test-data/<name>."
+}
+
+& (Join-Path $PSScriptRoot "stop-all.ps1") -Quiet
+
+if (-not $NoBuild) {
+  Write-Host "[start-all] cargo build --workspace ..."
+  cargo build --workspace
+  if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+}
 
 if ($Fresh) {
   # Never destroy conversation/task records silently: snapshot data first so
   # `-RestoreBackup latest` can bring chat history + task records back.
-  $backupRoot = Join-Path $runDir "backups"
   $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
   $backupDir = Join-Path $backupRoot $stamp
   $backed = 0
-  foreach ($dir in $dataDirs) {
-    if (Test-Path $dir) {
+  foreach ($dir in $defaultDataDirs) {
+    $srcDir = Get-DataPath $dir
+    if (Test-Path $srcDir) {
       $dest = Join-Path $backupDir $dir
       New-Item -ItemType Directory -Force -Path (Split-Path $dest -Parent) | Out-Null
-      Copy-Item -Recurse -Force $dir $dest
+      Copy-Item -Recurse -Force $srcDir $dest
       $backed += 1
     }
   }
@@ -84,13 +116,18 @@ if ($Fresh) {
     Write-Host "[start-all] data backed up to $backupDir (restore with: pwsh scripts/start-all.ps1 -RestoreBackup latest)"
   }
   Clear-DataDirs
-  Write-Host "[start-all] cleared persisted data"
+  $where = if ($DataRoot) { " (isolated data root: $dataBase)" } else { "" }
+  Write-Host "[start-all] cleared persisted data$where"
 }
 
 if ($RestoreBackup) {
-  $backupRoot = Join-Path $runDir "backups"
+  if ($DataRoot) {
+    throw "[start-all] -RestoreBackup only restores the default production data dirs; do not combine it with -DataRoot."
+  }
   $source = if ($RestoreBackup -eq "latest") {
-    $latest = Get-ChildItem -Path $backupRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+    $latest = Get-ChildItem -Path $backupRoot -Directory -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name -match '^\d{8}-\d{6}$' } |
+      Sort-Object Name -Descending | Select-Object -First 1
     if ($latest) { $latest.FullName } else { "" }
   } else {
     $RestoreBackup
@@ -102,10 +139,10 @@ if ($RestoreBackup) {
   Write-Host "[start-all] restoring persisted data from $source ..."
   Clear-DataDirs
   $restored = 0
-  foreach ($dir in $dataDirs) {
+  foreach ($dir in $defaultDataDirs) {
     $src = Join-Path $source $dir
     if (Test-Path $src) {
-      $dest = Join-Path $root $dir
+      $dest = Get-DataPath $dir
       New-Item -ItemType Directory -Force -Path (Split-Path $dest -Parent) | Out-Null
       Copy-Item -Recurse -Force $src $dest
       $restored += 1
@@ -204,13 +241,21 @@ $artifactPublicUrl = if ($env:ARTIFACT_PUBLIC_URL) {
 }
 $webUrl = if ($lanIp) { "http://${lanIp}:8081" } else { "http://127.0.0.1:8081" }
 
+$dArtifact = Get-DataPath "projects/artifact-service/artifacts/data"
+$dWorkitem = Get-DataPath "projects/workitem-service/artifacts/data"
+$dBridge = Get-DataPath "projects/acp-bridge/artifacts/data"
+$dGateway = Get-DataPath "projects/acp-gateway/artifacts/data"
+$dWorkspaces = Get-DataPath "projects/acp-gateway/artifacts/workspaces"
+$dOrch = Get-DataPath "projects/agent-orchestrator/artifacts/data"
+$dIm = Get-DataPath "projects/im-service/artifacts/data"
+if ($DataRoot) { Write-Host "[start-all] isolated data root: $dataBase (production data untouched)" }
 $services = @(
   @{
     Name = "artifact-service"
     Health = "http://127.0.0.1:8084/health"
     Env = @{
       ARTIFACT_BIND = $artifactBind
-      ARTIFACT_DATA_DIR = "projects/artifact-service/artifacts/data"
+      ARTIFACT_DATA_DIR = $dArtifact
       ARTIFACT_PUBLIC_URL = $artifactPublicUrl
     }
   },
@@ -219,7 +264,7 @@ $services = @(
     Health = "http://127.0.0.1:8087/health"
     Env = @{
       WORKITEM_BIND = "127.0.0.1:8087"
-      WORKITEM_DATA_DIR = "projects/workitem-service/artifacts/data"
+      WORKITEM_DATA_DIR = $dWorkitem
     }
   },
   @{
@@ -227,7 +272,7 @@ $services = @(
     Health = "http://127.0.0.1:8086/health"
     Env = @{
       BRIDGE_BIND = "127.0.0.1:8086"
-      BRIDGE_DATA_DIR = "projects/acp-bridge/artifacts/data"
+      BRIDGE_DATA_DIR = $dBridge
     } + $agentEnv
   },
   @{
@@ -236,15 +281,15 @@ $services = @(
     Env = @{
       GATEWAY_BIND = "127.0.0.1:8085"
       ACP_BRIDGE_URL = "http://127.0.0.1:8086"
-      GATEWAY_WORKSPACE_ROOT = "projects/acp-gateway/artifacts/workspaces"
-      GATEWAY_DATA_DIR = "projects/acp-gateway/artifacts/data"
+      GATEWAY_WORKSPACE_ROOT = $dWorkspaces
+      GATEWAY_DATA_DIR = $dGateway
     } + $agentEnv
   },
   @{
     Name = "agent-orchestrator"
     Health = "http://127.0.0.1:8082/health"
     Env = @{
-      ORCH_DATA_DIR = "projects/agent-orchestrator/artifacts/data"
+      ORCH_DATA_DIR = $dOrch
       ARTIFACT_URL = "http://127.0.0.1:8084"
       IM_URL = "http://127.0.0.1:8081"
       WORKITEM_URL = "http://127.0.0.1:8087"
@@ -256,7 +301,7 @@ $services = @(
     Health = "http://127.0.0.1:8081/health"
     Env = @{
       IM_BIND = $imBind
-      IM_DATA_DIR = "projects/im-service/artifacts/data"
+      IM_DATA_DIR = $dIm
       ORCHESTRATOR_URL = "http://127.0.0.1:8082"
       IM_TRIGGER_TIMEOUT_MS = "180000"
     }

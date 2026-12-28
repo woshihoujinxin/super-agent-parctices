@@ -1799,3 +1799,19 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .member-row-main { min-width: 0; }
   .member-row-name, .member-row-title { overflow-wrap: anywhere; }
 }
+
+/* Composer / message attachments (WebUI multimodal upload) */
+.composer-attachments { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 4px 8px; }
+.composer-attachments.hidden { display: none; }
+.attach-chip {
+  display: inline-flex; align-items: center; gap: 5px; max-width: 280px;
+  padding: 4px 9px; border-radius: 999px; background: var(--accent-soft);
+  border: 1px solid var(--accent-line); color: var(--accent-deep);
+  font-size: 11.5px; line-height: 1.5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.attach-chip .attach-size { color: var(--ink-faint); font-size: 10.5px; }
+.attach-chip button { border: 0; background: transparent; color: var(--ink-faint); cursor: pointer; font-size: 12px; padding: 0 2px; line-height: 1; }
+.attach-chip button:hover { color: #dc2626; }
+.msg-attachments { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.msg-row.mine .msg-attachments { justify-content: flex-end; }
+.msg-attachments .attach-chip { background: #fff; }

@@ -187,6 +187,8 @@ pub async fn on_trigger(
         ),
         shared_context: shared_context.clone(),
         available_agents,
+        attachments: trigger.attachments.clone(),
+        pinned_agent: pinned_agent.clone(),
     };
     let call =
         match planner::decide_with_agent(&state.agents, &planner_def.runtime, &planner_request)
@@ -466,6 +468,8 @@ pub async fn on_trigger(
                 revision_note: None,
                 rejection_reason: None,
                 shared_context: shared_context.clone(),
+                attachments: trigger.attachments.clone(),
+                pinned_agent: pinned_agent.clone(),
                 started_at: Some(now.clone()),
                 finished_at: None,
                 duration_ms: None,
@@ -701,6 +705,8 @@ async fn run_root(state: &AppState, root_id: &str) -> Result<(), String> {
                     runtime: node_runtime,
                     instructions: node_instructions,
                     shared_context: root.shared_context.clone(),
+                    attachments: root.attachments.clone(),
+                    pinned_agent: root.pinned_agent.clone(),
                 });
             }
             root.updated_at = now_iso();
@@ -991,6 +997,7 @@ async fn execute_node(state: &AppState, req: ExecuteRequest) -> Result<NodeResul
                 name: artifact.name,
                 media_type: artifact.media_type,
                 content: artifact.content,
+                content_base64: artifact.content_base64,
             },
         )
         .await?;

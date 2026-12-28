@@ -1,7 +1,7 @@
 // Browser-level collaboration check: add people, register Agents, group member
 // management, @ mention autocomplete (humans + Agents) and multi-Agent routing.
 //
-//   pwsh scripts/start-all.ps1 -Fresh -Deterministic -StepDelayMs 60
+//   pwsh scripts/start-all.ps1 -Fresh -Deterministic -StepDelayMs 60 -DataRoot .run/test-data/ui
 //   node scripts/ui-collab-check.mjs
 //
 // Requires a fresh stack (seed conversations c_agent / c_group). Screenshots:

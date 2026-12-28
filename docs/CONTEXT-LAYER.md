@@ -71,7 +71,7 @@ orchestrator 对所有上下文写入先做追加 journal（写 + `fsync`），�
 
 Planner 每轮 `history` 不只看 IM 发来的最近历史：还从 orchestrator 持久化上下文中取缺失条目补回（IM 历史丢失时仍可从 journal 重建），限制为最近 30 条/有界文本。
 
-备份与恢复由 `scripts/start-all.ps1` 负责：`-Fresh` 先复制各服务数据目录到 `.run/backups/<timestamp>/`；`-RestoreBackup latest` 或指定目录恢复（包含 IM 对话记录 `state.json` + `journal.jsonl`、orchestrator `roots/contexts` + journal、产物/工单/网关数据）。
+备份与恢复由 `scripts/start-all.ps1` 负责：`-Fresh` 先复制各服务数据目录到 `.run/backups/<timestamp>/`，默认数据目录非空时会拒绝清空（确需清空加 `-ForceReset`，测试用 `-DataRoot` 隔离）；`-RestoreBackup latest` 或指定目录恢复（包含 IM 对话记录 `state.json` + `journal.jsonl`、orchestrator `roots/contexts` + journal、产物/工单/网关数据）。
 
 ## 4. Context SPI（`projects/agent-context`）
 

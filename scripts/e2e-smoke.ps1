@@ -3,7 +3,8 @@
 End-to-end API smoke test for orchestration / deterministic ACP path.
 Run against a deterministic stack (mock ACP agent through the real
 acp-gateway -> acp-bridge -> ACP stdio path; no model calls):
-  pwsh scripts/start-all.ps1 -Fresh -Deterministic
+  pwsh scripts/start-all.ps1 -Fresh -Deterministic -DataRoot .run/test-data/e2e
+  pwsh scripts/e2e-smoke.ps1 -DataRoot .run/test-data/e2e
 The real opencode ACP planner + worker path is verified by scripts/verify-opencode.ps1.
 
 Covers:
@@ -18,9 +19,15 @@ Covers:
   8. group conversation creation API
   9. WhatsApp/WS realtime check is run separately by scripts/ws-check.mjs
 #>
+param(
+  [string]$DataRoot = ""
+)
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
+$dataRootPrefix = if ($DataRoot) {
+  if ([System.IO.Path]::IsPathRooted($DataRoot)) { $DataRoot } else { Join-Path $root $DataRoot }
+} else { $root }
 
 $IM = "http://127.0.0.1:8081"
 $ORCH = "http://127.0.0.1:8082"
@@ -280,18 +287,18 @@ Check ($ctxKinds -contains "rejection" -and $ctxKinds -contains "acceptance") "c
 $rootWithContext = Get-Json "$ORCH/api/roots/$humanRoot"
 $rootKinds = @($rootWithContext.shared_context | ForEach-Object { $_.kind })
 Check ($rootKinds -contains "plan" -and $rootKinds -contains "node_result" -and $rootKinds -contains "rejection" -and $rootKinds -contains "acceptance") "root shared_context snapshot records plan, worker results, rejection and acceptance"
-$agentBoardPath = "projects/acp-gateway/artifacts/workspaces/$humanRoot/AGENT_CONTEXT.md"
+$agentBoardPath = Join-Path $dataRootPrefix "projects/acp-gateway/artifacts/workspaces/$humanRoot/AGENT_CONTEXT.md"
 Check (Test-Path $agentBoardPath) "gateway materialized AGENT_CONTEXT.md in the shared workspace"
 $agentBoardText = Get-Content $agentBoardPath -Raw -Encoding UTF8
 Check ($agentBoardText -match "# AGENT_CONTEXT" -and $agentBoardText -match "Shared context" -and $agentBoardText -match "worker:") "AGENT_CONTEXT.md carries shared context entries injected for agents"
 
 Write-Host "== 10. event log =="
-$eventsPath = "projects/agent-orchestrator/artifacts/data/events.jsonl"
+$eventsPath = Join-Path $dataRootPrefix "projects/agent-orchestrator/artifacts/data/events.jsonl"
 Check (Test-Path $eventsPath) "orchestrator append-only events log exists"
 $eventText = Get-Content $eventsPath -Raw
 Check ($eventText -match "root\.created" -and $eventText -match "acceptance\.rejected" -and $eventText -match "acceptance\.accepted") "event log records lifecycle transitions"
 Check ($eventText -match '"kind":"plan\.decided"' -and $eventText -match '"source":"acp:mock"') "event log records ACP planner decisions"
-$wiEventsPath = "projects/workitem-service/artifacts/data/events.jsonl"
+$wiEventsPath = Join-Path $dataRootPrefix "projects/workitem-service/artifacts/data/events.jsonl"
 Check (Test-Path $wiEventsPath) "workitem component audit log exists"
 $wiEvents = Get-Content $wiEventsPath -Raw -Encoding UTF8
 Check ($wiEvents -match "workitem\.created" -and $wiEvents -match "relation\.created" -and $wiEvents -match "execution\.updated" -and $wiEvents -match "root\.state_changed") "workitem events cover creation, relations, execution and root state"

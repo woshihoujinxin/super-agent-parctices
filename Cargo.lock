@@ -24,6 +24,7 @@ version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
  "axum",
+ "base64 0.22.1",
  "http-body-util",
  "serde",
  "serde_json",
@@ -40,6 +41,7 @@ dependencies = [
  "acp-bridge",
  "agent-context",
  "axum",
+ "base64 0.22.1",
  "hex",
  "http-body-util",
  "reqwest",
@@ -150,6 +152,7 @@ name = "artifact-service"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "hex",
  "serde",
  "serde_json",
@@ -1070,6 +1073,7 @@ name = "im-service"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "futures-util",
  "http-body-util",
  "reqwest",

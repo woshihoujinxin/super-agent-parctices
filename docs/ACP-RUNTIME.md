@@ -32,7 +32,7 @@ ACP 是 `Agent` 抽象的一种实现后端；本文件只描述 ACP 后端自�
 |---|---|---|
 | GET | `/health` | 服务状态、适配器数量、最近运行数 |
 | GET | `/api/agents` | 适配器：`id/name/description/command/args/available/is_default`（不泄露 env） |
-| POST | `/api/acp/runs` | 执行一次 ACP 会话：`AcpRunRequest{agent?, role, cwd, prompt, model?, timeout_ms?, auto_approve_permissions?, run_id?}` → `AcpRunResponse{run_id, agent, role, acp_session_id, resumed, resume_mode, agent_name, agent_version, stop_reason, output, thought_text, thought_chars, tool_calls[], permission_grants, permission_denials, context_tokens, context_window, model_requested, duration_ms}`；`run_id` 可选由调用方指定，便于 gateway 轮询 `/api/acp/live/{id}` |
+| POST | `/api/acp/runs` | 执行一次 ACP 会话：`AcpRunRequest{agent?, role, cwd, prompt, model?, timeout_ms?, auto_approve_permissions?, run_id?, acp_session_id?, auto_resume?, attachments?}` → `AcpRunResponse{run_id, agent, role, acp_session_id, resumed, resume_mode, agent_name, agent_version, stop_reason, output, thought_text, thought_chars, tool_calls[], permission_grants, permission_denials, context_tokens, context_window, model_requested, duration_ms}`；`run_id` 可选由调用方指定，便于 gateway 轮询 `/api/acp/live/{id}` |
 | GET | `/api/acp/runs`、`/api/acp/runs/{id}` | 最近 100 次运行记录（内存）+ `runs.jsonl` |
 | GET | `/api/acp/live`、`/api/acp/live/{id}` | 正在运行的 ACP 会话实时快照（streamed 文本、`thought_text`/`thought_chars`、当前工具、活动、updated_at、tool_calls 状态） |
 | GET | `/api/acp/sessions?agent=&cwd=` | 调所用适配器的 `session/list` 列出原生会话（不发送 prompt；仅声明该能力的适配器支持） |
@@ -77,6 +77,7 @@ sequenceDiagram
 
 - 一次 HTTP run = 一个 ACP 适配器子进程；默认新建 session，也可传 `acp_session_id`（或 `auto_resume=true`）复用已有会话：优先 `session/resume`，失败回退 `session/load`，响应用 `resumed`/`resume_mode` 标明。`session/list` 可查询原生会话；跨 job 上下文仍由 gateway prompt 与共享上下文提供。
 - **思考文本**：`agent_thought_chunk` 除了累计 `thought_chars`，还会保留尾部最多 32K 字符到 `thought_text`（live 快照与 `AcpRunResponse` 都返回），供 H5 折叠展示。
+- **附件/图片**：`AcpRunRequest.attachments` 携带本地附件路径与 MIME。`acp-bridge` 在 `initialize` 读取 `promptCapabilities.image`；支持时把 `image/*`（单张 ≤8MB）转为 `ContentBlock::Image`（base64 + mimeType）随 `PromptRequest` 发送，文本 prompt 仍保留并列出工作区 `uploads/` 路径；不支持图片的 agent 只收到文本路径提示，由文件/代码工具读取。
 - `timeout_ms` 解析：请求值限制在 `[1000, BRIDGE_MAX_TIMEOUT_MS]`，否则 `BRIDGE_DEFAULT_TIMEOUT_MS`（默认 1h；最大 24h）。超时会终止进程并返回错误。
 - 权限策略：worker/planner 请求各自设置 `auto_approve_permissions`（worker=true，planner=false）；权限事件与工具调用进入 `tool_calls`。
 

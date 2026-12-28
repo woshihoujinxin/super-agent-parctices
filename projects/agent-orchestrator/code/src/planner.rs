@@ -799,6 +799,8 @@ mod tests {
                 },
             ],
             available_agents: vec![],
+            attachments: vec![],
+            pinned_agent: None,
         }
     }
 

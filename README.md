@@ -41,7 +41,8 @@ orchestrator 记录共享上下文，把任务作为 AgentJob 交给 AgentRegist
 
 ```powershell
 # 真实 opencode 模式（本机需已登录 opencode）
-pwsh scripts/start-all.ps1 -Fresh
+# 默认启动保留已持久化数据；-Fresh 在默认数据目录非空时会拒绝清空
+pwsh scripts/start-all.ps1
 # 本机 Web: http://127.0.0.1:8081
 # 启动日志还会打印 web client (LAN) 地址；其他机器可访问 LAN IP:8081
 
@@ -53,15 +54,18 @@ Invoke-RestMethod http://127.0.0.1:8082/api/runtime
 # 停止
 pwsh scripts/stop-all.ps1
 
-# 备份恢复：-Fresh 会先把数据备份到 .run/backups/<timestamp>/
+# 备份恢复：-Fresh 会先把数据备份到 .run/backups/<timestamp>/；latest 只匹配时间戳目录
 pwsh scripts/start-all.ps1 -RestoreBackup latest
+# 确需清空生产数据：显式加 -ForceReset（先备份）；测试/实验请用隔离数据目录 -DataRoot
+# pwsh scripts/start-all.ps1 -Fresh -ForceReset
+# pwsh scripts/start-all.ps1 -Fresh -DataRoot .run/test-data/demo
 ```
 
 确定性回归（不调用模型，仍走真实 `AgentRegistry → AcpAgent → acp-gateway → acp-bridge → ACP stdio`，只把 ACP 适配器进程换成 `scripts/mock-acp-agent.mjs`）：
 
 ```powershell
-pwsh scripts/start-all.ps1 -Fresh -Deterministic -StepDelayMs 60
-pwsh scripts/e2e-smoke.ps1
+pwsh scripts/start-all.ps1 -Fresh -Deterministic -StepDelayMs 60 -DataRoot .run/test-data/e2e
+pwsh scripts/e2e-smoke.ps1 -DataRoot .run/test-data/e2e
 node scripts/ui-collab-check.mjs
 node scripts/ui-check.mjs
 node scripts/ui-layout-check.mjs
@@ -104,6 +108,27 @@ pwsh scripts/verify-todolist.ps1 -NoBuild      # 群聊 TodoList 全栈（真实
 
 ACP 会话复用：`acp-bridge` 支持 `session/list`（`GET /api/acp/sessions`）、`session/resume`、`session/load`；gateway 的 planner 按会话工作区自动续接，worker 重试时按 `.superagent/sessions.json` 续接同一节点会话。运行中的思考文本（`thought_text`）经 bridge → gateway 透传到 H5，在任务节点详情的「模型思考过程」折叠区展示，2 秒轮询不会重置展开状态。
 
+### 多模态（图片 / 文件）
+
+目前支持 **飞书/WebUI 发送图片/文件 → 写入 Agent 工作区 → 交给模型/工具处理**，并支持图片/PDF 二进制交付物：
+
+- **WebUI**：输入框支持 📎 选择文件（可多选）和直接粘贴图片；`POST /api/uploads` 将图片/文件存到 `projects/im-service/artifacts/data/uploads/<id>/`（单文件 ≤20MB），随消息通过 `ChatMessage.attachments` 和 `AgentTrigger.attachments` 进入同一条编排链路。
+
+- 飞书 Provider 解析 `image` / `file` / `post`（富文本图片）消息：通过 `lark-cli im +messages-resources-download` 下载到 `.run/im-poc/bridge/uploads/<message_id>/`，并以 `attachments[{name, media_type, path, size_bytes}]` 随 `AgentTrigger` 传入（单文件上限 20MB、单条消息最多 4 个）。
+- 群聊里先发图片再 `@机器人` 时，若当前 @ 消息自身没有附件，会从最近群历史中带上前 1–2 条图片/文件（依赖群历史读取权限）。
+- 编排链路：`AgentTrigger.attachments` → `PlannerRequest.attachments`（planner 工作区同步到 `uploads/`）→ `RootWork.attachments` 持久化 → `ExecuteRequest.attachments`（worker 工作区在快照前同步到 `uploads/`，不会算成交付产物）。prompt 会列出附件路径、MIME 与大小；带附件时 planner 默认走 `act`，由 worker 实际读取。
+- ACP：`acp-bridge` 在 `initialize` 看到 agent 声明 `promptCapabilities.image=true` 时，把图片附件作为 ACP `ImageContent`（base64 + mime）随 prompt 发送；不支持的 agent 仍可通过工作区 `uploads/` 文件路径用工具读取。
+- 已验证：
+  - `dsh`：`wi_a92afd9ba7a0` 读取 `uploads/red_dot.png` 真实字节数并写出 `attach_check.txt`。
+  - `claudecode`：`wi_9a7da2c69b98` 在未调用工具的情况下用视觉准确描述飞书真实截图（9 天前的截图里的文字/提示详情都对上），证明 planner 与 worker 都收到了图片内容块。
+  - 飞书资源解析/下载：`om_x100b7c262d1850a8df91138b5f3e293`（`post` + `img_v3_...`）成功下载 109KB JPEG。
+  - WebUI 上传：root `wi_93b5c44e85c2` 收到 `uploads/photo.jpg` 并写出 `webui_check.txt`；Playwright 实测 `#composer-file` 上传返回 200、附件 chip 显示/移除正常。
+  - 二进制产物：root `wi_bc4095e87adb`（dsh）生成合法 64x64 红图 `chart.png`，gateway 以 base64 收集上传为 artifact `art_0194babe5571`（`image/png`, 169B），artifact-service 下载返回 PNG 签名，H5 任务详情可见该图片产物。
+- 产物白名单：worker 会自动收集 `.png/.jpg/.jpeg/.gif/.webp/.pdf`（单文件 ≤8MB；`.svg` 走文本产物），artifact-service 支持 `content_base64` 二进制上传与下载。
+- 尚未支持：飞书语音/视频；WebUI 聊天气泡内图片缩略图预览（目前显示附件 chip）；图片以外的 Office 二进制产物自动收集。
+
+> 飞书卡片里的「打开任务面板」链接会按当前 LAN IP 自动刷新（`feishu.panel_h5_auto=true`），WLAN IP 变化（如 `192.168.31.33` → `192.168.1.17`）后无需改配置。
+
 ### 切换/追加 ACP 适配器进程
 
 ```powershell
@@ -113,7 +138,9 @@ $env:PLANNER_AGENT = "opencode"       # planner 用哪个 ACP 适配器
 $env:WORKER_AGENT = "dsh"             # worker 用哪个 ACP 适配器
 $env:AGENT_DEFAULT = "acp:dsh"        # 默认执行绑定（省略则 acp:<WORKER_AGENT>）
 $env:AGENT_FALLBACKS = "acp:opencode" # 可选有序回退
-pwsh scripts/start-all.ps1 -Fresh
+pwsh scripts/start-all.ps1 -Fresh -ForceReset   # 仅在明确要清空默认数据时；会先备份
+# 更推荐用隔离数据目录试验，不碰生产数据：
+# pwsh scripts/start-all.ps1 -Fresh -DataRoot .run/test-data/agent-switch
 ```
 
 默认启动会加载多 Agent 配置；只有需要覆盖默认绑定或关闭多 Agent 时，才显式设置上面的环境变量（`-Deterministic` 仍强制使用 mock 适配器）。

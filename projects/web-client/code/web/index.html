@@ -88,10 +88,13 @@
 
       <div class="composer-wrap">
         <div id="quick-prompts" class="quick-prompts"></div>
+        <div id="composer-attachments" class="composer-attachments hidden" aria-live="polite"></div>
         <div class="composer">
           <div id="mention-popup" class="mention-popup hidden" role="listbox" aria-label="选择要提及的成员"></div>
-          <textarea id="composer-input" rows="2" placeholder="输入消息，Enter 发送" aria-label="消息输入框"></textarea>
+          <textarea id="composer-input" rows="2" placeholder="输入消息，Enter 发送（可粘贴图片或点 📎 上传）" aria-label="消息输入框"></textarea>
           <button id="btn-mention" class="mention-trigger hidden" type="button" title="提及成员（输入 @ 也可触发）" aria-label="提及成员">@</button>
+          <button id="btn-attach" class="mention-trigger" type="button" title="添加图片或文件（也可直接粘贴图片）" aria-label="添加附件">📎</button>
+          <input id="composer-file" type="file" multiple hidden accept="image/*,.pdf,.txt,.md,.json,.csv,.html,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.zip" />
           <button id="send-btn" type="button" aria-label="发送消息">
             <span>发送</span>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>

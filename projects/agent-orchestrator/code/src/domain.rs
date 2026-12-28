@@ -367,6 +367,12 @@ pub struct RootWork {
     /// plan, prior node results/failures, human rejection feedback).
     #[serde(default)]
     pub shared_context: Vec<super_agent_contracts::ContextEntry>,
+    /// User-provided image/file attachments from the original trigger.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<super_agent_contracts::Attachment>,
+    /// Worker agent explicitly pinned by the user/conversation for this task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_agent: Option<String>,
     /// RFC3339 time when the task first started running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
@@ -740,6 +746,8 @@ mod tests {
             revision_note: None,
             rejection_reason: None,
             shared_context: vec![],
+            attachments: vec![],
+            pinned_agent: None,
             started_at: None,
             finished_at: None,
             duration_ms: None,

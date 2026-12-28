@@ -556,6 +556,8 @@ mod tests {
                 text: "prior request".into(),
             }],
             available_agents: vec![],
+            attachments: vec![],
+            pinned_agent: None,
         })
     }
 
@@ -576,6 +578,8 @@ mod tests {
             runtime: runtime.map(str::to_string),
             instructions: None,
             shared_context: vec![],
+            attachments: vec![],
+            pinned_agent: None,
         })
     }
 

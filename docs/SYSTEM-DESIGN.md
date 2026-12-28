@@ -155,8 +155,8 @@
 
 ### 4.3 备份与恢复
 
-- `start-all.ps1 -Fresh`：清理前把各服务 `artifacts/data`（以及 gateway workspaces）复制到 `.run/backups/<timestamp>/...`，不再静默清空。
-- `pwsh scripts/start-all.ps1 -RestoreBackup latest` 或 `-RestoreBackup <目录>`：启动前从备份恢复全部数据目录，再启动服务。
+- `start-all.ps1 -Fresh`：清理前把各服务 `artifacts/data`（以及 gateway workspaces）复制到 `.run/backups/<timestamp>/...`；默认数据目录非空时 `-Fresh` 会直接拒绝（且在停服务/构建前检查），确需清空生产数据必须显式加 `-ForceReset`。测试/实验用 `-DataRoot <dir>` 使用隔离目录，绝不触碰生产数据。
+- `pwsh scripts/start-all.ps1 -RestoreBackup latest` 或 `-RestoreBackup <目录>`：启动前从备份恢复全部数据目录，再启动服务；`latest` 只匹配 `yyyyMMdd-HHmmss` 时间戳目录（忽略 `pre-restore-*` 等快照目录），不能与 `-DataRoot` 同用。
 - 普通重启（不带 `-Fresh`）：原样加载所有数据，Planner 上下文不丢。
 
 ## 5. 配置
@@ -164,7 +164,7 @@
 ### 5.1 启动脚本
 
 ```powershell
-pwsh scripts/start-all.ps1 [-Fresh] [-NoBuild] [-Deterministic] [-StepDelayMs 60]
+pwsh scripts/start-all.ps1 [-Fresh] [-ForceReset] [-DataRoot <dir>] [-NoBuild] [-Deterministic] [-StepDelayMs 60]
 pwsh scripts/stop-all.ps1 [-Quiet]
 pwsh scripts/start-all.ps1 -Fresh -RestoreBackup latest
 ```
@@ -207,8 +207,8 @@ pwsh scripts/start-all.ps1 -Fresh -RestoreBackup latest
 ## 6. 运行与常用命令
 
 ```powershell
-# 启动/停止（真实 opencode）
-pwsh scripts/start-all.ps1 -Fresh
+# 启动/停止（真实 opencode；普通重启保留数据）
+pwsh scripts/start-all.ps1 -NoBuild
 pwsh scripts/stop-all.ps1
 
 # 常用查询
@@ -217,9 +217,9 @@ Invoke-RestMethod http://127.0.0.1:8082/api/contexts/c_agent
 Invoke-RestMethod http://127.0.0.1:8082/api/runtime
 Invoke-RestMethod http://127.0.0.1:8086/api/acp/live
 
-# 确定性栈
-pwsh scripts/start-all.ps1 -Fresh -Deterministic -StepDelayMs 60
-pwsh scripts/e2e-smoke.ps1
+# 确定性栈（隔离数据目录，不触碰生产数据）
+pwsh scripts/start-all.ps1 -Fresh -Deterministic -StepDelayMs 60 -DataRoot .run/test-data/e2e
+pwsh scripts/e2e-smoke.ps1 -DataRoot .run/test-data/e2e
 pwsh scripts/verify-interactions.ps1 -NoBuild
 node scripts/ui-check.mjs
 node scripts/ws-check.mjs
@@ -250,7 +250,7 @@ pwsh scripts/start-all.ps1 -RestoreBackup latest
 
 | 命令 | 覆盖 | 结果 |
 |---|---|---|
-| `start-all.ps1 -Fresh -NoBuild -Deterministic -StepDelayMs 60` | 6 服务健康；`/api/agents` 暴露 `acp:mock` + planner/worker AgentDefinition | 启动成功 |
+| `start-all.ps1 -Fresh -NoBuild -Deterministic -StepDelayMs 60 -DataRoot .run/test-data/e2e` | 6 服务健康；`/api/agents` 暴露 `acp:mock` + planner/worker AgentDefinition；数据写入隔离目录 | 启动成功 |
 | `scripts/e2e-smoke.ps1` | `/api/agents`、reply/confirm/plan、4 节点 DAG/产物/工单关系/trace、人工驳回→返工→接受、群聊、共享上下文板、`AGENT_CONTEXT.md`、事件/审计 | **76 checks PASS** |
 | `scripts/verify-interactions.ps1 -NoBuild` | 单聊/群聊/@触发、自动/规则/人工验收、pending→rejected→pending→accepted、cancel、上下文 board 全 kind、root 快照、`AGENT_CONTEXT.md`、审计 | **56 checks PASS** |
 | `node scripts/ui-collab-check.mjs`（全新确定性栈） | 添加同事/Agent、CSV 批量导入、Agent 人设弹窗（`PATCH /api/agents/{id}` 并写入 `RootWork.agent_instructions`）、群成员增删、`@` 成员弹层过滤与键盘选择、`@` 人类不触发、`@` 多 Agent 各自派发与身份归属、自定义 Agent 单聊、390px 手机端回归；截图 `ui-17..23`（见 [UI-DESIGN.md](UI-DESIGN.md) §7） | **PASS**（49 checks，7 张截图） |
@@ -282,6 +282,9 @@ pwsh scripts/start-all.ps1 -RestoreBackup latest
 
 - **真实 ACP 端到端**（planner+worker 固定同一 Agent，均在工作区产出文件）：`opencode`、`dsh`、`codex`、`pi`、`zcode` 通过；`workbuddy`（`codebuddy --acp` + 本地 CCR `custom-local` 模型）对话返回 `WORKBUDDY_OK` 且同 session resume 成功；`dsh` 原生 CLI 可用 `dsh --profile headless --patch ... --session-id <sid>` 恢复 ACP 会话（`DSH_NATIVE_VISIBLE_OK`）；`claudecode`（`claude-agent-acp@0.120.1`）通过单轮（`CLAUDE_ACP_OK`，返回 301 字思考文本）和同 session resume（`CLAUDE_RESUME_OK`，`resume_mode=resume`）。
 - **自然语言 Agent 路由**：IM Bridge 支持“用 dsh 帮我创建文件 a.txt”“让 codex 看看项目”“接下来都用 pi”“恢复默认”，并继续兼容 `/agent` 斜杠命令；`AgentTrigger.agent` 会把 planner 与全部 worker 节点固定到指定 Agent。
+- **WebUI 上传（2026-12-28）**：`POST /api/uploads` 接收 `{name, media_type, content_base64}`（≤20MB），写入 `IM_DATA_DIR/uploads/<id>/<name>` 并返回 `Attachment`；WebUI 支持 📎 多选文件与粘贴图片，消息带 `attachments` 触发同一条链路；实测 root `wi_93b5c44e85c2`。
+- **二进制产物（2026-12-28）**：worker 产物收集允许 `.png/.jpg/.jpeg/.gif/.webp/.pdf`（≤8MB），以 `RuntimeArtifact.content_base64` → `ArtifactUpload.content_base64` 上传；artifact-service 改为按字节存储 blob（`Vec<u8>`，兼容旧文本索引），下载返回正确 MIME；实测 root `wi_bc4095e87adb` 生成 `chart.png`（artifact `art_0194babe5571`，169B，PNG 签名校验通过，H5 详情可见）。
+- **多模态输入（2026-12-28）**：飞书 `image`/`file`/`post` 附件经 `lark-cli im +messages-resources-download` 落到 `.run/im-poc/bridge/uploads/<message_id>/`，随 `AgentTrigger.attachments` → `PlannerRequest.attachments` → `RootWork.attachments` → `ExecuteRequest.attachments` 传递；gateway 在 planner/worker 工作区 `uploads/` 物化（worker 在快照前复制，不计为产物），prompt 列出路径/MIME/大小并默认走 `act`；`acp-bridge` 在 agent 声明 `promptCapabilities.image` 时发送 ACP `ImageContent`。实测：`dsh`（root `wi_a92afd9ba7a0`）读取附件字节数并写出 `attach_check.txt`；`claudecode`（root `wi_9a7da2c69b98`）纯视觉描述飞书截图且未调用工具；真实飞书 `post` 消息下载 109KB JPEG 成功。
 - **思考过程展示**：`acp-bridge` 将 `agent_thought_chunk` 汇总为 `thought_text`（尾部最多 32K 字符），gateway 透传到 `live.acp.thought_text` 与 `output.thought_text`；H5 节点详情以「模型思考过程」`<details>` 折叠区展示，2 秒轮询不重置展开状态（实测 root `wi_592694f11392`，dsh 返回 2400 字思考文本）。zcode 为 headless `-p` 模式无思考流，不显示该折叠区；历史老任务不会补写思考内容。
 
 ### 7.6 界面截图
@@ -318,6 +321,7 @@ pwsh scripts/start-all.ps1 -RestoreBackup latest
 2. **多 ACP 适配器进程 真实 E2E**：opencode / dsh / codex / pi / zcode 已完成 planner+worker 真实端到端验证（均产出工作区文件）；workbuddy（`codebuddy --acp` + 本地 CCR 模型）ACP 对话与同 session resume 通过；claudecode（`claude-agent-acp@0.120.1`）单轮 ACP（`CLAUDE_ACP_OK`，301 字思考文本）与同 session resume（`CLAUDE_RESUME_OK`，`resume_mode=resume`）通过；原 trae 因 TRAE CLI 需要企业版/会员资格且本机无登录态已移除。
 3. **TodoList 全栈复跑**：2026-12-27 已真实 opencode 重跑通过（76 checks，见 §7.4）；后续可把 worker 批次调度改为增量派发（当前整波等待，墙钟时间偏长）。
 4. **原生会话**：`inject_session` 支持 opencode/codex/dsh/mock 跨格式导入与 `.zst/.zstd` 解码；自动链路只读不写入用户真实存储；dsh ACP 会话可用原生 `dsh --session-id <sid>` 恢复；pi 会话默认在隔离目录，默认 Pi 客户端不可见。
+8. **多模态边界**：已支持飞书/WebUI 图片与文件输入、ACP 图片内容块、图片/PDF 二进制产物自动收集上传与 H5 图片预览；飞书语音/视频、WebUI 气泡内图片缩略图、Office（docx/xlsx/pptx）二进制产物自动收集尚未实现。
 5. **生产化**：当前是本地单机多进程；分布式需要远端 ACP transport、共享工作区存储、鉴权、数据库与可观测性后端。
 6. **上下文预算**：上下文板每会话/root 最近 40 条、渲染 12,000 字符上限；更长记忆可接摘要/向量检索。
 7. **最佳实践路线**：`act` 快速通道与路由规则已落地（P0）；评估集/golden set、过度拆分自动折叠、上下文注入调试视图、`act` 升级转 `plan` 见 [BEST-PRACTICES.md](BEST-PRACTICES.md) §6（P1/P2）。

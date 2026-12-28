@@ -39,6 +39,8 @@
     agentSettingsId: null,
     // Composer @ mention autocomplete popup.
     mention: { open: false, items: [], index: 0, start: 0, end: 0, query: "" },
+    // WebUI attachments uploaded via /api/uploads and waiting to be sent.
+    pendingAttachments: [],
   };
 
   const $ = (id) => document.getElementById(id);
@@ -831,6 +833,70 @@
       .replaceAll("\n", "<br>");
   }
 
+  function renderAttachmentChip(a, removable) {
+    const isImage = /^image\//.test(String((a && a.media_type) || ""));
+    const idx = removable ? Number(a && a._idx) : -1;
+    return `<span class="attach-chip" title="${escapeHtml((a && a.media_type) || "")}">${isImage ? "🖼️" : "📎"} ${escapeHtml((a && a.name) || "attachment")} <span class="attach-size">${escapeHtml(fmtBytes(a && a.size_bytes))}</span>${removable ? `<button type="button" data-remove-attach="${idx}" title="移除附件" aria-label="移除附件">✕</button>` : ""}</span>`;
+  }
+
+  function renderComposerAttachments() {
+    const wrap = $("composer-attachments");
+    if (!wrap) return;
+    const list = state.pendingAttachments || [];
+    if (!list.length) {
+      wrap.innerHTML = "";
+      wrap.classList.add("hidden");
+      return;
+    }
+    wrap.classList.remove("hidden");
+    wrap.innerHTML = list
+      .map((a, i) => renderAttachmentChip({ ...a, _idx: i }, true))
+      .join("");
+  }
+
+  function fileToDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(new Error("读取文件失败"));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function uploadPendingFiles(files) {
+    const list = Array.from(files || []);
+    if (!list.length) return;
+    const MAX = 20 * 1024 * 1024;
+    for (const file of list) {
+      if (!file) continue;
+      if (file.size > MAX) {
+        toast(`${file.name} 超过 20MB 上限`);
+        continue;
+      }
+      if ((state.pendingAttachments || []).length >= 4) {
+        toast("单条消息最多 4 个附件");
+        break;
+      }
+      try {
+        const dataUrl = await fileToDataUrl(file);
+        const att = await api("/api/uploads", {
+          method: "POST",
+          body: JSON.stringify({
+            name: file.name || "attachment",
+            media_type: file.type || "application/octet-stream",
+            content_base64: dataUrl,
+          }),
+        });
+        if (att && att.path) {
+          state.pendingAttachments.push(att);
+          renderComposerAttachments();
+        }
+      } catch (err) {
+        toast(`上传 ${file.name || "附件"} 失败：${err.message}`);
+      }
+    }
+  }
+
   function renderMessages() {
     const container = $("messages");
     const conv = activeConv();
@@ -866,6 +932,10 @@
       const agentText = avatarClass === "agent" ? " agent-text" : "";
       const avatar = mine ? "我" : initials(user ? user.name : msg.sender_name);
       const senderName = mine ? "我" : user ? user.name : msg.sender_name;
+      const atts = Array.isArray(msg.attachments) ? msg.attachments : [];
+      const attHtml = atts.length
+        ? `<div class="msg-attachments">${atts.map((a) => renderAttachmentChip(a, false)).join("")}</div>`
+        : "";
       return `<div class="msg-row${mine ? " mine" : ""}">
           <div class="msg-avatar ${avatarClass}">${escapeHtml(avatar)}</div>
           <div class="msg-body">
@@ -874,6 +944,7 @@
               <span>${escapeHtml(fmtTime(msg.created_at))}</span>
             </div>
             <div class="bubble${agentText}">${renderMentionMarkup(msg.content, conv, msg.mentions)}</div>
+            ${attHtml}
           </div>
         </div>`;
     };
@@ -2515,19 +2586,25 @@
 
   async function sendMessage(explicitText) {
     const input = $("composer-input");
-    const text = (explicitText != null ? explicitText : input.value).trim();
-    if (!text) return;
+    const explicit = explicitText != null;
+    const text = (explicit ? explicitText : input.value).trim();
+    const pending = (state.pendingAttachments || []).slice();
+    if (!text && !(!explicit && pending.length)) return;
     const conv = activeConv();
     if (!conv) return;
     const sendBtn = $("send-btn");
     sendBtn.disabled = true;
     try {
+      const payload = { sender_id: state.me, content: text };
+      if (pending.length) payload.attachments = pending;
       const msg = await api(`/api/conversations/${encodeURIComponent(conv.id)}/messages`, {
         method: "POST",
-        body: JSON.stringify({ sender_id: state.me, content: text }),
+        body: JSON.stringify(payload),
       });
-      if (explicitText == null) {
+      if (!explicit) {
         input.value = "";
+        state.pendingAttachments = [];
+        renderComposerAttachments();
         closeMentionPopup();
       }
       autoResizeInput();
@@ -3324,6 +3401,31 @@
   });
 
   $("send-btn").addEventListener("click", () => sendMessage());
+  const attachBtn = $("btn-attach");
+  const attachInput = $("composer-file");
+  if (attachBtn && attachInput) {
+    attachBtn.addEventListener("click", () => attachInput.click());
+    attachInput.addEventListener("change", async () => {
+      const files = Array.from(attachInput.files || []);
+      attachInput.value = "";
+      await uploadPendingFiles(files);
+    });
+  }
+  $("composer-input").addEventListener("paste", async (event) => {
+    const files = Array.from((event.clipboardData && event.clipboardData.files) || []);
+    if (!files.length) return;
+    event.preventDefault();
+    await uploadPendingFiles(files);
+  });
+  document.addEventListener("click", (event) => {
+    const removeBtn = event.target && event.target.closest && event.target.closest("[data-remove-attach]");
+    if (!removeBtn) return;
+    const idx = Number(removeBtn.getAttribute("data-remove-attach"));
+    if (Number.isInteger(idx) && idx >= 0) {
+      state.pendingAttachments.splice(idx, 1);
+      renderComposerAttachments();
+    }
+  });
   $("composer-input").addEventListener("keydown", (event) => {
     const mention = state.mention;
     if (mention.open) {

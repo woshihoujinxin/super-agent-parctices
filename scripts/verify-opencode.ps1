@@ -38,7 +38,7 @@ if (-not $NoBuild) {
 $code = 1
 try {
   # Default mode = ACP runtime (opencode planner/worker via acp-gateway -> acp-bridge).
-  & (Join-Path $PSScriptRoot "start-all.ps1") -Fresh -NoBuild -StepDelayMs $StepDelayMs
+  & (Join-Path $PSScriptRoot "start-all.ps1") -Fresh -NoBuild -StepDelayMs $StepDelayMs -DataRoot ".run/test-data/verify-opencode"
   node scripts/opencode-e2e.mjs
   $code = $LASTEXITCODE
 } finally {

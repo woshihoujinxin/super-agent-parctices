@@ -560,7 +560,7 @@ class BridgeProviderTests(unittest.TestCase):
             {"platform": "feishu", "conversation_id": "c1", "preferred_worker": "worker", "origin": origin, "seen_agent_msgs": {}},
         )
         triggered = []
-        core.trigger = lambda conv, text, mid, name, hist, created, agent=None: triggered.append((text, agent)) or True
+        core.trigger = lambda conv, text, mid, name, hist, created, agent=None, attachments=None: triggered.append((text, agent)) or True
 
         class FakeProvider:
             name = "feishu"
@@ -615,7 +615,7 @@ class BridgeProviderTests(unittest.TestCase):
             {"platform": "feishu", "conversation_id": "c1", "preferred_worker": "worker", "origin": origin, "seen_agent_msgs": {}},
         )
         triggered = []
-        core.trigger = lambda conv, text, mid, name, hist, created, agent=None: triggered.append((text, agent)) or True
+        core.trigger = lambda conv, text, mid, name, hist, created, agent=None, attachments=None: triggered.append((text, agent)) or True
 
         class FakeProvider:
             name = "feishu"
@@ -636,14 +636,14 @@ class BridgeProviderTests(unittest.TestCase):
             )
 
         core.handle_inbound(FakeProvider(), evt("用 dsh 帮我创建文件 a.txt", "m1"))
-        self.assertEqual(triggered[-1], ("创建文件 a.txt", "dsh"))
+        self.assertEqual(triggered[-1], ("用 dsh 帮我创建文件 a.txt", "dsh"))
         core.handle_inbound(FakeProvider(), evt("让 codex 看看这个项目", "m2"))
-        self.assertEqual(triggered[-1], ("看看这个项目", "codex"))
+        self.assertEqual(triggered[-1], ("让 codex 看看这个项目", "codex"))
         core.handle_inbound(FakeProvider(), evt("zcode 生成一份测试报告", "m3"))
-        self.assertEqual(triggered[-1], ("生成一份测试报告", "zcode"))
+        self.assertEqual(triggered[-1], ("zcode 生成一份测试报告", "zcode"))
         # sticky switch in natural language, then a plain task inherits it
         core.handle_inbound(FakeProvider(), evt("接下来都用 pi", "m4"))
-        self.assertEqual(triggered[-1], ("生成一份测试报告", "zcode"))  # no new trigger
+        self.assertEqual(triggered[-1], ("zcode 生成一份测试报告", "zcode"))  # no new trigger
         self.assertTrue(any("pi" in x for x in sent))
         core.handle_inbound(FakeProvider(), evt("帮我看看磁盘空间", "m5"))
         self.assertEqual(triggered[-1], ("帮我看看磁盘空间", "pi"))

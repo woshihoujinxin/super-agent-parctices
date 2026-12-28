@@ -2,6 +2,22 @@
 <module type="EMPTY_MODULE" version="4">
   <component name="NewModuleRootManager">
     <content url="file://$MODULE_DIR$">
+      <sourceFolder url="file://$MODULE_DIR$/projects/acp-agent/code/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/projects/acp-bridge/code/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/projects/acp-bridge/code/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/projects/acp-gateway/code/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/projects/agent-context/code/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/projects/agent-context/code/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/projects/agent-orchestrator/code/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/projects/agent-runtime/code/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/projects/agent/code/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/projects/artifact-service/code/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/projects/contracts/code/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/projects/im-service/code/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/projects/super-agent/code/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/projects/web-client/code/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/projects/worker-runtime/code/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/projects/workitem-service/code/src" isTestSource="false" />
       <excludeFolder url="file://$MODULE_DIR$/target" />
     </content>
     <orderEntry type="inheritedJdk" />
