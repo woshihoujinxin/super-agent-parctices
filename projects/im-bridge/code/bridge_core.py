@@ -14,6 +14,7 @@ import http.server
 import json
 import os
 import queue
+import re
 import socketserver
 import threading
 import time
@@ -158,7 +159,7 @@ class BridgeCore:
         log("conversation created", key, "->", data["id"])
         return conv
 
-    def trigger(self, conv, text, message_id, requester_name, history, created_at):
+    def trigger(self, conv, text, message_id, requester_name, history, created_at, agent=None):
         trigger_id = f"im-{conv['platform']}-{message_id}"
         payload = {
             "trigger_id": trigger_id,
@@ -172,6 +173,9 @@ class BridgeCore:
             "created_at": created_at or datetime.now(timezone.utc).isoformat(),
             "history": history or [],
         }
+        agent = str(agent or "").strip().lower()
+        if agent:
+            payload["agent"] = agent
         status, data = http_json("POST", f"{self.orchestrator}/api/triggers", payload, timeout=60)
         if status not in (200, 200, 201):
             log("trigger failed", trigger_id, status, str(data)[:300])
@@ -189,6 +193,263 @@ class BridgeCore:
             conv.get("platform"),
         )
         return True
+
+    def _send_command_reply(self, provider, conv, origin, text, sender_key=None):
+        """Send a direct IM reply that does not go through im-service/orchestrator."""
+        outbound = OutboundMessage(
+            sender_key=sender_key or conv.get("preferred_worker") or "planner",
+            text=text,
+            origin=origin,
+        )
+        try:
+            provider.send(outbound, origin)
+        except Exception as exc:
+            log("direct reply failed", provider.name, str(exc)[:200])
+
+    def _available_agents(self):
+        status, data = http_json("GET", f"{self.orchestrator}/api/agents", timeout=8)
+        if status != 200 or not isinstance(data, dict):
+            return None
+        return data
+
+    def _agents_help(self, data=None):
+        data = data if isinstance(data, dict) else (self._available_agents() or {})
+        agents = data.get("agents") or []
+        lines = ["可用 Agent（ACP 适配器）："]
+        if not agents:
+            lines.append("- 暂时没有已注册的 Agent")
+        for a in agents:
+            agent_id = str(a.get("agent") or a.get("id") or "").replace("acp:", "")
+            health = a.get("health") or {}
+            ok = "已注册（命令可用）" if health.get("ok", True) else "网关不可达"
+            default = " · 默认" if a.get("id") == data.get("default_agent") else ""
+            lines.append(f"- {agent_id}：{a.get('name') or agent_id}（{ok}{default}）")
+        lines.append("")
+        lines.append("直接说人话就行，例如：")
+        lines.append("- 用 dsh 帮我创建文件测试.txt")
+        lines.append("- 让 codex 看看当前项目有什么问题")
+        lines.append("- 接下来都用 pi")
+        lines.append("- 恢复默认 agent")
+        lines.append("（也兼容 /agent <id> <任务>、/agent <id>、/agent auto）")
+        return "\n".join(lines)
+
+    def _handle_agent_command(self, provider, conv, origin, mentioned, text):
+        """Handle /agents, /agent and /help. Returns True when consumed."""
+        stripped = (text or "").strip()
+        if not stripped.startswith("/"):
+            return False
+        parts = stripped.split(None, 2)
+        cmd = parts[0].lower()
+        if cmd in ("/help", "/start"):
+            self._send_command_reply(provider, conv, origin, self._agents_help(), sender_key=origin.get("dm_bot_key") or mentioned)
+            return True
+        if cmd == "/agents":
+            self._send_command_reply(provider, conv, origin, self._agents_help(), sender_key=origin.get("dm_bot_key") or mentioned)
+            return True
+        if cmd != "/agent":
+            return False
+        if len(parts) == 1:
+            current = conv.get("selected_agent") or "平台默认"
+            self._send_command_reply(
+                provider,
+                conv,
+                origin,
+                f"当前会话 Agent：{current}\n\n" + self._agents_help(),
+                sender_key=origin.get("dm_bot_key") or mentioned,
+            )
+            return True
+        agent_id = parts[1].strip().lower()
+        task_text = parts[2].strip() if len(parts) > 2 else ""
+        data = self._available_agents()
+        known = set()
+        if isinstance(data, dict):
+            for a in data.get("agents") or []:
+                aid = str(a.get("agent") or a.get("id") or "").replace("acp:", "")
+                if aid:
+                    known.add(aid)
+        if agent_id in ("auto", "default", "off", "reset"):
+            conv.pop("selected_agent", None)
+            self._send_command_reply(
+                provider,
+                conv,
+                origin,
+                "已恢复平台默认 Agent。",
+                sender_key=origin.get("dm_bot_key") or mentioned,
+            )
+            return True
+        if known and agent_id not in known:
+            self._send_command_reply(
+                provider,
+                conv,
+                origin,
+                f"没有名为 `{agent_id}` 的 Agent。\n\n" + self._agents_help(data),
+                sender_key=origin.get("dm_bot_key") or mentioned,
+            )
+            return True
+        if not task_text:
+            conv["selected_agent"] = agent_id
+            self._send_command_reply(
+                provider,
+                conv,
+                origin,
+                f"已将当前会话的默认 Agent 设为 `{agent_id}`。\n直接发任务即可；发 /agent auto 可恢复默认。",
+                sender_key=origin.get("dm_bot_key") or mentioned,
+            )
+            return True
+        return ("task", task_text, agent_id)
+
+    _AGENT_ALIAS_PAT = (
+        r"(?:deepseek[\s-]*harness|opencode|open[\s-]*code|codex|zcode|z[\s-]*code|dsh|pi|workbuddy|work[\s-]*buddy|codebuddy|code[\s-]*buddy|claude[\s-]*code|claudecode|claude)"
+    )
+
+    @staticmethod
+    def _normalize_agent_token(token):
+        t = re.sub(r"[\s_-]+", "", str(token or "").strip().lower())
+        mapping = {
+            "opencode": "opencode",
+            "opencodecli": "opencode",
+            "dsh": "dsh",
+            "deepseek": "dsh",
+            "deepseekharness": "dsh",
+            "codex": "codex",
+            "codexacp": "codex",
+            "pi": "pi",
+            "piacp": "pi",
+            "zcode": "zcode",
+            "zcodeacp": "zcode",
+            "workbuddy": "workbuddy",
+            "codebuddy": "workbuddy",
+            "codebuddycode": "workbuddy",
+            "claude": "claudecode",
+            "claudecode": "claudecode",
+            "claudecodeacp": "claudecode",
+            "claudecli": "claudecode",
+        }
+        return mapping.get(t)
+
+    def _parse_natural_agent(self, provider, conv, origin, mentioned, text):
+        """Route natural-language directives without slash commands.
+
+        Returns True when consumed (sticky switch / reset replied), a
+        ("task", task_text, agent_id) tuple for a one-shot task, or False.
+        """
+        raw = (text or "").strip()
+        if not raw or raw.startswith("/"):
+            return False
+        sender_key = origin.get("dm_bot_key") or mentioned
+        candidates = [raw]
+        if "\n" in raw:
+            lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+            if lines:
+                candidates.insert(0, lines[-1])
+        agent_pat = self._AGENT_ALIAS_PAT
+
+        for candidate in candidates:
+            t = candidate.strip()
+            t = re.sub(r"^(?:好的|好|嗯|那|行)[，,\s]*", "", t)
+            t = re.sub(r"[。.!！~～\s]+$", "", t)
+            if not t:
+                continue
+            # reset to platform default
+            if re.match(
+                r"^(?:请|你)?\s*(?:还是)?\s*(?:恢复|切回|换回|用回|改回|回到|使用)?\s*(?:平台)?(?:默认|自动)(?:\s*agent)?(?:吧|就行|就好)?$",
+                t,
+                re.I,
+            ) or re.match(r"^(?:请|你)?\s*用回默认(?:\s*agent)?(?:吧)?$", t, re.I):
+                conv.pop("selected_agent", None)
+                default_name = "opencode"
+                data = self._available_agents()
+                if isinstance(data, dict):
+                    default_name = str(data.get("default_agent") or "acp:opencode").replace("acp:", "")
+                self._send_command_reply(
+                    provider,
+                    conv,
+                    origin,
+                    f"好的，已经恢复默认 Agent（{default_name}）。直接说任务就行。",
+                    sender_key=sender_key,
+                )
+                return True
+            # sticky switch: "接下来都用 dsh" / "换成 codex 吧"
+            m_switch = re.match(
+                r"^(?:请|你)?\s*(?:接下来|之后|以后|后面|今后|默认|统一|全程)?\s*(?:都|就|一直)?\s*(?:想|要|请|麻烦)?\s*"
+                r"(?:用|让|交给|由|找|叫|使用|通过|换成|切换到|改用)\s*"
+                r"(?P<agent>" + agent_pat + r")\s*(?:来)?\s*(?:帮我|帮忙|给我)?\s*"
+                r"(?:干活|处理|执行|做|对话|任务)?\s*(?:吧|就行|就好|吧就行)?$",
+                t,
+                re.I,
+            )
+            if m_switch:
+                agent_id = self._normalize_agent_token(m_switch.group("agent"))
+                if not agent_id:
+                    continue
+                data = self._available_agents()
+                known = set()
+                if isinstance(data, dict):
+                    for a in data.get("agents") or []:
+                        aid = str(a.get("agent") or a.get("id") or "").replace("acp:", "")
+                        if aid:
+                            known.add(aid)
+                if known and agent_id not in known:
+                    self._send_command_reply(
+                        provider,
+                        conv,
+                        origin,
+                        f"当前没有可用的 {agent_id}。\n\n" + self._agents_help(data),
+                        sender_key=sender_key,
+                    )
+                    return True
+                conv["selected_agent"] = agent_id
+                self._send_command_reply(
+                    provider,
+                    conv,
+                    origin,
+                    f"好的，接下来这个会话都让 {agent_id} 来做。直接说任务就行；想换回来就说“恢复默认”。",
+                    sender_key=sender_key,
+                )
+                return True
+            # one-shot: "用 dsh 帮我创建文件 xxx" / "让 codex 看看..."
+            m_one = re.match(
+                r"^(?:请|麻烦|你)?\s*(?:用|让|交给|由|找|叫|使用|通过|换成|切换到|改用)\s*"
+                r"(?P<agent>" + agent_pat + r")\s*(?:来|去)?\s*(?:帮我|帮忙|给我)?\s*[，,：:\s]*(?P<task>.+)$",
+                t,
+                re.I,
+            )
+            if not m_one:
+                # agent at the beginning followed by an action verb
+                m_one = re.match(
+                    r"^(?P<agent>" + agent_pat + r")\s*[，,：:]?\s*"
+                    r"(?P<task>(?:帮我|帮忙|请|去|来|创建|检查|看看|执行|处理|写|运行|查|分析|启动|测试|修复|做|生成|整理|调研|搜索|打开|修改|部署|实现|给).+)$",
+                    t,
+                    re.I,
+                )
+            if m_one:
+                agent_id = self._normalize_agent_token(m_one.group("agent"))
+                task_text = m_one.group("task").strip(" ，,：:")
+                if agent_id and task_text:
+                    return ("task", task_text, agent_id)
+        return False
+
+    @staticmethod
+    def _strip_configured_mentions(provider, text):
+        """Best-effort removal of configured bot mentions from inbound text."""
+        import re as _re
+        out = str(text or "")
+        bots = getattr(provider, "bots", None)
+        if not isinstance(bots, dict):
+            bots = (getattr(provider, "config", None) or {}).get("bots") or {}
+        names = []
+        if isinstance(bots, dict):
+            for b in bots.values():
+                if not isinstance(b, dict):
+                    continue
+                for field in ("name", "display_name", "username"):
+                    v = b.get(field)
+                    if v:
+                        names.append(str(v))
+        for n in sorted(set(names), key=len, reverse=True):
+            out = out.replace("@" + n, "")
+        out = _re.sub(r"@_user_\d+", "", out)
+        return out.strip()
 
     def handle_inbound(self, provider, evt: InboundMessage):
         with self.lock:
@@ -223,8 +484,54 @@ class BridgeCore:
             conv["origin"] = origin
             conv["preferred_worker"] = preferred
             self.save_state()
+            text = self._strip_configured_mentions(provider, evt.text or "")
+            history = list(evt.history or [])
+            agent_override = conv.get("selected_agent") or None
+            cmd_result = self._handle_agent_command(provider, conv, origin, mentioned, text)
+            if cmd_result is True:
+                self.save_state()
+                return
+            if isinstance(cmd_result, tuple) and cmd_result[0] == "task":
+                text = cmd_result[1]
+                agent_override = cmd_result[2]
+            if cmd_result is False and text:
+                natural = self._parse_natural_agent(provider, conv, origin, mentioned, text)
+                if natural is True:
+                    self.save_state()
+                    return
+                if isinstance(natural, tuple) and natural[0] == "task":
+                    text = natural[1]
+                    agent_override = natural[2]
+            if not text:
+                # @-mention wake with no text: prefer the latest human turn from
+                # fetched chat history; otherwise reply with an actionable hint
+                # instead of sending an empty prompt to the planner.
+                human_turns = [h for h in history if str(h.get("role")) == "human" and str(h.get("text") or "").strip()]
+                if human_turns:
+                    text = str(human_turns[-1].get("text") or "").strip()
+                    natural = self._parse_natural_agent(provider, conv, origin, mentioned, text)
+                    if natural is True:
+                        self.save_state()
+                        return
+                    if isinstance(natural, tuple) and natural[0] == "task":
+                        text = natural[1]
+                        agent_override = natural[2]
+                else:
+                    hint = (
+                        "我在群里没看到明确的任务内容：请把任务和 @ 写在同一条消息里，"
+                        "或先说明任务再 @ 我（若希望通过 @ 唤醒读取未 @ 的群消息，"
+                        "需要为飞书应用开启 im:message:readonly 与 im:message.group_msg 权限）。"
+                    )
+                    self._send_command_reply(
+                        provider,
+                        conv,
+                        origin,
+                        hint,
+                        sender_key=origin.get("dm_bot_key") or mentioned,
+                    )
+                    return
             ok = self.trigger(
-                conv, evt.text, evt.event_id, evt.sender_name, evt.history, evt.created_at
+                conv, text, evt.event_id, evt.sender_name, history, evt.created_at, agent=agent_override
             )
             if ok:
                 self.save_state()

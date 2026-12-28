@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -73,6 +74,11 @@ class FeishuCliProvider(FeishuProvider):
         self._start_lock = threading.Lock()
         self.on_action = None  # set by BridgeCore: callable(ActionEvent)
         self._bot_lookup = {}
+        self._history_retry_at = 0.0
+        self._history_warn_at = 0.0
+        self._history_prefer_user = False
+        self._last_mentioned_at = 0.0
+        self._mention_names = []
         for key, bot in self.bots.items():
             for field in ("open_id", "name", "display_name", "username"):
                 val = bot.get(field)
@@ -82,6 +88,11 @@ class FeishuCliProvider(FeishuProvider):
                     self._bot_lookup.setdefault(str(val), key)
             for val in bot.get("mention_keys") or []:
                 self._bot_lookup.setdefault(str(val), key)
+            for field in ("name", "display_name", "username"):
+                val = bot.get(field)
+                if val and str(val) not in self._mention_names:
+                    self._mention_names.append(str(val))
+        self._mention_names.sort(key=len, reverse=True)
 
     # ---------------- subprocess helpers ----------------
     def _cli_env(self):
@@ -91,7 +102,7 @@ class FeishuCliProvider(FeishuProvider):
         env.setdefault("PYTHONIOENCODING", "utf-8")
         return env
 
-    def _run_cli(self, args, timeout=45):
+    def _run_cli(self, args, timeout=45, quiet=False):
         cmd = list(self.cli_cmd) + list(args)
         try:
             proc = subprocess.run(
@@ -108,13 +119,14 @@ class FeishuCliProvider(FeishuProvider):
             return None
         raw = (proc.stdout or "").strip()
         if proc.returncode != 0:
-            print(
-                time.strftime("%H:%M:%S"),
-                "[feishu-cli] command failed rc=",
-                proc.returncode,
-                (proc.stderr or raw)[:300],
-                flush=True,
-            )
+            if not quiet:
+                print(
+                    time.strftime("%H:%M:%S"),
+                    "[feishu-cli] command failed rc=",
+                    proc.returncode,
+                    (proc.stderr or raw)[:300],
+                    flush=True,
+                )
             return None
         if not raw:
             return {}
@@ -196,6 +208,113 @@ class FeishuCliProvider(FeishuProvider):
         threading.Thread(target=read_stderr, daemon=True, name=f"feishu-cli-err-{event_key}").start()
 
     # ---------------- inbound (lark-cli normalized NDJSON) ----------------
+    @staticmethod
+    def _history_rows(payload):
+        if not isinstance(payload, dict):
+            return []
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        rows = data.get("messages") or []
+        return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+    @staticmethod
+    def _clean_history_text(raw, msg_type=""):
+        text = str(raw or "").strip()
+        if msg_type == "interactive" or text.startswith("<card"):
+            text = re.sub(r"</?card[^>]*>", " ", text)
+            text = text.replace("**", "")
+        text = " ".join(text.split())
+        return text[:600]
+
+    def _fetch_chat_history(self, chat_id, before_message_id="", limit=20):
+        """Fetch recent chat messages and convert them into planner HistoryTurn list.
+
+        Group bots only receive @-mention events by default, so a task message
+        written just before an @mention is not in the event stream. Reading the
+        chat history here lets `@bot` act as a wake word for the ongoing group
+        conversation (requires the app to have message/chat read scopes; when
+        unavailable the provider degrades to the mention text only).
+        """
+        if not chat_id or time.time() < self._history_retry_at:
+            return [], []
+        base_args = [
+            "im", "+chat-messages-list", "--chat-id", chat_id,
+            "--page-size", str(max(1, min(int(limit), 50))), "--order", "desc",
+            "--no-reactions",
+        ]
+        # Group history API as bot needs im:message.group_msg (sensitive scope).
+        # If that is unavailable, fall back to the lark-cli user identity
+        # (user scopes im:message:readonly + im:message.group_msg:get_as_user).
+        identities = ["user", "bot"] if self._history_prefer_user else ["bot", "user"]
+        payload = None
+        used_identity = ""
+        for identity in identities:
+            payload = self._run_cli(
+                base_args[:2] + ["--as", identity] + base_args[2:],
+                timeout=15,
+                quiet=True,
+            )
+            if self._history_rows(payload):
+                used_identity = identity
+                break
+        if used_identity == "user":
+            self._history_prefer_user = True
+        rows = self._history_rows(payload)
+        if not rows:
+            self._history_retry_at = time.time() + 120
+            if time.time() >= self._history_warn_at:
+                print(
+                    time.strftime("%H:%M:%S"),
+                    "[feishu-cli] group history unavailable (bot: enable im:message:readonly + im:message.group_msg, or run lark-cli auth login for user identity; alternatively include the task in the @ message)",
+                    flush=True,
+                )
+                self._history_warn_at = time.time() + 600
+            return [], []
+
+        # `desc` newest first; build chronological turns excluding the current
+        # mention message itself.
+        ordered = sorted(rows, key=lambda r: str(r.get("create_time") or ""))
+        history = []
+        human_texts = []
+        saw_app_after_human = False
+        for row in ordered:
+            if row.get("deleted"):
+                continue
+            mid = str(row.get("message_id") or row.get("id") or "")
+            if before_message_id and mid == before_message_id:
+                continue
+            msg_type = str(row.get("msg_type") or row.get("message_type") or "")
+            if msg_type == "system":
+                continue
+            sender = row.get("sender") if isinstance(row.get("sender"), dict) else {}
+            sender_type = str(sender.get("sender_type") or "")
+            name = str(sender.get("name") or sender.get("id") or "")
+            raw_content = str(row.get("content") or "")
+            # Strip rendered @mention placeholders from historical messages so a
+            # mention-only wake message does not look like a real task.
+            for mention in row.get("mentions") or []:
+                if not isinstance(mention, dict):
+                    continue
+                for token in (mention.get("key"), ("@" + str(mention.get("name") or "")) if mention.get("name") else ""):
+                    if token:
+                        raw_content = raw_content.replace(str(token), " ")
+            content = self._clean_history_text(raw_content, msg_type)
+            if not content:
+                continue
+            role = "human" if sender_type == "user" else "agent"
+            speaker = name or ("群成员" if role == "human" else "Super Agent")
+            history.append({"role": role, "speaker": speaker, "text": content})
+            if role == "human":
+                if not saw_app_after_human:
+                    human_texts = []
+                    saw_app_after_human = True
+                human_texts.append(content)
+            else:
+                saw_app_after_human = False
+                human_texts = []
+        # Keep the last 20 turns so a wake-up mentions sees the live discussion
+        # without dragging in weeks of unrelated group history.
+        return history[-20:], human_texts[-3:]
+
     def _on_message_event(self, evt):
         if evt.get("sender_type") not in (None, "user"):
             return
@@ -223,10 +342,43 @@ class FeishuCliProvider(FeishuProvider):
                 text = text.replace(key, "")
             if name:
                 text = text.replace("@" + name, "")
+        # Fallback: remove any configured bot display name even if the event's
+        # mention shape differs from the rendered content string.
+        for bot_name in self._mention_names:
+            text = text.replace("@" + bot_name, "")
+        text = re.sub(r"@_user_\d+", "", text)
         text = text.strip()
         is_dm = chat_type == "p2p"
+        # If this message itself @mentions the bot with a task, remember it:
+        # a bare @ mention arriving right after is the same wake-up, not a
+        # second task (avoids duplicate planner runs).
+        if mentions and text:
+            self._last_mentioned_at = time.time()
+        elif mentions and not text and time.time() - self._last_mentioned_at < 20:
+            print(
+                time.strftime("%H:%M:%S"),
+                "[feishu-cli] bare mention right after a handled @ mention; skipping duplicate wake",
+                flush=True,
+            )
+            return
         sender_id = str(evt.get("sender_id") or "")
         message_id = str(evt.get("message_id") or evt.get("id") or evt.get("event_id") or "")
+        history = []
+        derived_task = ""
+        # In group chats, @bot is a wake word for the conversation: load recent
+        # group messages so a task sent just before the @mention is not lost.
+        if mentions and (not is_dm or not text):
+            history, human_texts = self._fetch_chat_history(chat_id, message_id)
+            if not text and human_texts:
+                derived_task = "\n".join(human_texts).strip()
+        if not text and derived_task:
+            text = derived_task
+        if not text:
+            print(
+                time.strftime("%H:%M:%S"),
+                "[feishu-cli] mention without task text and no readable history; forwarding empty event for bridge hint",
+                flush=True,
+            )
         ts = evt.get("create_time") or evt.get("timestamp")
         created = datetime.now(timezone.utc).isoformat()
         try:
@@ -256,7 +408,7 @@ class FeishuCliProvider(FeishuProvider):
             text=text,
             mentions=mentions,
             is_dm=is_dm,
-            history=[],
+            history=history,
             created_at=created,
             origin=origin,
             raw=evt,

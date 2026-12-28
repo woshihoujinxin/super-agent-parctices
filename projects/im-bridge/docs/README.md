@@ -161,3 +161,17 @@ Bridge 在同一个 HTTP server（默认 `0.0.0.0:8090`）暴露只读/动作 In
 - `config.json` → `ServiceSettings.AllowCorsFrom`: `http://127.0.0.1:8065 http://localhost:8065 http://192.168.31.33:8065`（WebSocket 实时刷新的允许 origin，按实际访问地址调整）。
 - `.env` → `MM_SERVICESETTINGS_SITEURL=http://127.0.0.1:8065`（环境变量优先级高于 config.json；改完 `docker compose ... up -d` 重建容器）。
 - 卡片 action 必须是 `"type": "button"` 且含 `integration.url/context`；Bridge 只有在 Delivery `acceptance.state=pending` 时才显示 `接受/驳回`，失败 Work 卡才显示 `重试`；任务详情/产物/工具调用由 Mattermost 插件 RHS 面板提供，消息卡片不再附带旧 WebUI 链接。
+
+
+## 多 Agent 指令与 ACP 会话复用
+
+- `/agents`：列出 orchestrator 已注册的 ACP Agent（opencode / dsh / codex / pi / zcode / workbuddy / claudecode）。
+- 自然语言（不用斜杠命令）：`用 dsh 帮我创建文件 a.txt`、`让 codex 看看项目`（仅本次任务固定该 Agent）；`接下来都用 pi`、`换成 claudecode 吧`（当前会话默认 Agent 粘性切换）；`恢复默认`（回到平台默认）。
+- `/agent <id> <任务>`：旧命令兼容；本次任务固定由指定 agent 执行（planner 与全部节点都走该 agent）。
+- `/agent <id>`：把当前 IM 会话的默认 agent 设为 `<id>`，后续消息自动带上。
+- `/agent auto`：恢复平台默认 agent。
+- ACP 会话：`acp-bridge` 支持 `session/list`（`GET /api/acp/sessions`）、`session/resume`、`session/load`；gateway 的 planner 按会话工作区自动续接自己的 ACP 会话，worker 重试时按 `.superagent/sessions.json` 续接同一节点会话。
+- 适配器注册示例：`scripts/examples/agents.json`（Bridge）与 `scripts/examples/orchestrator-agents.json`（Orchestrator）。
+- dsh 通过 `projects/acp-bridge/code/adapters/dsh-acp.mjs` 注入本地 CCR/CUS 配置；pi 通过 `pi-acp.mjs` 使用隔离 `PI_CODING_AGENT_DIR` 走 CCR；zcode 通过 `zcode-acp.mjs`（参考 ks-clawmate zcode-acp）适配 ZCode CLI 的 headless `zcode -p/-c` 并读取其本地 session DB 做 session/list/resume；workbuddy 用 `codebuddy --acp --model custom-local:zhipu-anthropic/glm-5.3-flash`（`~/.codebuddy/models.json` 自定义 CCR 模型）；claudecode 用 `claude-agent-acp`（`@agentclientprotocol/claude-agent-acp`，复用 `~/.claude/settings.json`）。
+- 原 `trae` 已移除（TRAE CLI 需要企业版/Lite/Pro/Pro+/Ultra 会员资格且本机无登录态），由 `claudecode` 替代；`kode` 已移除。
+- H5 任务节点详情新增「模型思考过程」折叠区：展示 gateway/bridge 透传的 `thought_text`，支持展开/收起，2 秒轮询保留展开状态。

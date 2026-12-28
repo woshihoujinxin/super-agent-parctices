@@ -388,6 +388,7 @@
       const result = node.result || {};
       const output = result.output || {};
       const live = node.live || null;
+      const thoughtText = (live && live.acp && live.acp.thought_text) || output.thought_text || (live && live.thought_text) || '';
       const trace = (Array.isArray(result.trace) && result.trace.length) ? result.trace : ((live && live.acp && Array.isArray(live.acp.tool_steps)) ? live.acp.tool_steps : []);
       const toolCount = output.tool_calls != null ? output.tool_calls : (live && live.tool_calls != null ? live.tool_calls : trace.length);
       const nd = [];
@@ -399,6 +400,7 @@
       html += '<div class="card">' +
         '<div class="between"><div style="min-width:0"><div style="font-weight:700">' + esc(node.title || node.key) + '</div><div class="muted tiny">' + esc(node.key + (nd.length ? ' · ' + nd.join(' · ') : '')) + '</div></div>' + nodePill(node.status) + '</div>' +
         liveHtml(live, 'live-' + node.key) +
+        (thoughtText ? '<details class="det thought-det" data-det="thought-' + attr(node.key) + '"><summary>模型思考过程 (' + thoughtText.length + ' 字)</summary><pre class="pre thought-pre">' + esc(thoughtText) + '</pre></details>' : '') +
         (node.last_error ? '<div class="banner-error" style="margin-top:8px">' + esc(node.last_error) + '</div>' : '') +
         (node.instruction ? '<details class="det" data-det="instr-' + attr(node.key) + '"><summary>节点指令</summary><pre class="pre">' + esc(node.instruction) + '</pre></details>' : '') +
         (result.summary ? '<div class="section"><div class="section-title">结果摘要</div><div class="small" style="white-space:pre-wrap;word-break:break-word">' + esc(result.summary) + '</div></div>' : '') +

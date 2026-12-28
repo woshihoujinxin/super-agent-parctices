@@ -191,3 +191,6 @@ details.det { margin-top: 6px; }
   .renderer-frame { height: 360px; }
   .brand h1 { font-size: 15px; }
 }
+
+.thought-det > summary { color: var(--brand); }
+.thought-pre { max-height: 280px; font-size: 11px; line-height: 1.55; }

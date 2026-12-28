@@ -2,6 +2,7 @@
 import base64
 import json
 import sys
+import threading
 import unittest
 from pathlib import Path
 
@@ -433,6 +434,223 @@ class BridgeProviderTests(unittest.TestCase):
         self.assertIn("report.md", md)
         self.assertIn("http://127.0.0.1:18420/", md)
         self.assertIn("SSH 探测完成", md)
+
+    def test_feishu_cli_fetches_group_history_and_uses_preceding_task_for_mention_only(self):
+        provider = FeishuCliProvider(
+            {
+                "bots": {
+                    "planner": {
+                        "open_id": "ou_bot",
+                        "name": "侯金鑫的飞书 CLI",
+                        "user_id": "u1",
+                    }
+                }
+            }
+        )
+        payload = {
+            "ok": True,
+            "data": {
+                "messages": [
+                    {
+                        "message_id": "om_mention",
+                        "msg_type": "text",
+                        "create_time": "2026-12-27 20:44",
+                        "sender": {"sender_type": "user", "name": "金鑫", "id": "ou_me"},
+                        "content": "",
+                    },
+                    {
+                        "message_id": "om_task",
+                        "msg_type": "text",
+                        "create_time": "2026-12-27 20:43",
+                        "sender": {"sender_type": "user", "name": "金鑫", "id": "ou_me"},
+                        "content": "看看当前有哪些任务在执行",
+                    },
+                    {
+                        "message_id": "om_prev_reply",
+                        "msg_type": "interactive",
+                        "create_time": "2026-12-27 20:42",
+                        "sender": {"sender_type": "app", "name": "侯金鑫的飞书 CLI"},
+                        "content": '<card title="x">我在。有什么需要我帮你处理的？</card>',
+                    },
+                ]
+            },
+        }
+        provider._run_cli = lambda *a, **kw: payload
+        provider._on_message_event(
+            {
+                "sender_type": "user",
+                "chat_id": "oc_group",
+                "chat_type": "group",
+                "content": "@_user_1",
+                "mentions": [{"id": "ou_bot", "key": "@_user_1", "name": "侯金鑫的飞书 CLI"}],
+                "sender_id": "ou_me",
+                "message_id": "om_mention",
+                "create_time": str(int(1_790_000_000_000)),
+            }
+        )
+        evt = provider._inbound.get_nowait()
+        self.assertEqual(evt.text, "看看当前有哪些任务在执行")
+        self.assertGreaterEqual(len(evt.history), 2)
+        self.assertEqual(evt.history[-1]["role"], "human")
+        self.assertEqual(evt.history[-1]["text"], "看看当前有哪些任务在执行")
+
+    def test_bridge_mention_without_text_or_history_replies_with_hint(self):
+        core = object.__new__(BridgeCore)
+        core.lock = threading.RLock()
+        core.state = {"conversations": {}}
+        core.save_state = lambda: None
+        core.ensure_conversation = lambda key, title, origin: {
+            "platform": "feishu",
+            "conversation_id": "c_group",
+            "preferred_worker": "worker",
+            "origin": origin,
+            "seen_agent_msgs": {},
+        }
+        triggered = []
+        core.trigger = lambda conv, text, *a, **kw: triggered.append(text) or True
+        sent = []
+
+        class FakeProvider:
+            name = "feishu"
+            config = {"default_agent": "planner"}
+
+            def pick_worker(self, text, mentioned=""):
+                return "worker"
+
+            def send(self, outbound, origin=None):
+                sent.append(outbound.text)
+
+        from models import InboundMessage
+
+        evt = InboundMessage(
+            provider="feishu",
+            event_id="om_mention_only",
+            conversation_key="feishu:oc_group:main",
+            sender_id="ou_me",
+            sender_name="金鑫",
+            text="",
+            mentions=["planner"],
+            is_dm=False,
+            history=[],
+            created_at="2026-12-27T12:44:00+00:00",
+            origin={"platform": "feishu", "kind": "chat", "chat_id": "oc_group"},
+        )
+        core.handle_inbound(FakeProvider(), evt)
+        self.assertEqual(triggered, [])
+        self.assertEqual(len(sent), 1)
+        self.assertIn("任务", sent[0])
+
+    def test_agent_command_sets_override_and_passes_agent_to_trigger(self):
+        core = object.__new__(BridgeCore)
+        core.lock = threading.RLock()
+        core.state = {"conversations": {}}
+        core.save_state = lambda: None
+        core._available_agents = lambda: {
+            "default_agent": "acp:opencode",
+            "agents": [
+                {"id": "acp:opencode", "agent": "opencode", "name": "OpenCode (ACP)", "health": {"ok": True}},
+                {"id": "acp:dsh", "agent": "dsh", "name": "DSH (ACP)", "health": {"ok": True}},
+            ],
+        }
+        sent = []
+        core._send_command_reply = lambda provider, conv, origin, text, sender_key=None: sent.append(text)
+        convs = {}
+        core.ensure_conversation = lambda key, title, origin: convs.setdefault(
+            key,
+            {"platform": "feishu", "conversation_id": "c1", "preferred_worker": "worker", "origin": origin, "seen_agent_msgs": {}},
+        )
+        triggered = []
+        core.trigger = lambda conv, text, mid, name, hist, created, agent=None: triggered.append((text, agent)) or True
+
+        class FakeProvider:
+            name = "feishu"
+            config = {"default_agent": "planner"}
+
+            def pick_worker(self, text, mentioned=""):
+                return "worker"
+
+        from models import InboundMessage
+
+        def evt(text, mid):
+            return InboundMessage(
+                provider="feishu", event_id=mid, conversation_key="feishu:oc:main",
+                sender_id="ou", sender_name="金鑫", text=text, mentions=["planner"],
+                is_dm=False, history=[], created_at="2026-12-27T12:00:00+00:00",
+                origin={"platform": "feishu", "kind": "chat", "chat_id": "oc"},
+            )
+
+        # one-shot: /agent dsh <task>
+        core.handle_inbound(FakeProvider(), evt("/agent dsh 帮我检查磁盘", "m1"))
+        self.assertEqual(triggered[-1], ("帮我检查磁盘", "dsh"))
+        # sticky: /agent codex then plain message uses codex
+        core.handle_inbound(FakeProvider(), evt("/agent dsh", "m2"))
+        self.assertTrue(any("默认 Agent" in x for x in sent))
+        core.handle_inbound(FakeProvider(), evt("继续执行", "m3"))
+        self.assertEqual(triggered[-1], ("继续执行", "dsh"))
+        # /agent auto clears sticky
+        core.handle_inbound(FakeProvider(), evt("/agent auto", "m4"))
+        core.handle_inbound(FakeProvider(), evt("普通任务", "m5"))
+        self.assertEqual(triggered[-1], ("普通任务", None))
+
+    def test_natural_language_agent_routing_without_slash_commands(self):
+        core = object.__new__(BridgeCore)
+        core.lock = threading.RLock()
+        core.state = {"conversations": {}}
+        core.save_state = lambda: None
+        core._available_agents = lambda: {
+            "default_agent": "acp:opencode",
+            "agents": [
+                {"id": "acp:opencode", "agent": "opencode", "name": "OpenCode", "health": {"ok": True}},
+                {"id": "acp:dsh", "agent": "dsh", "name": "DSH", "health": {"ok": True}},
+                {"id": "acp:codex", "agent": "codex", "name": "Codex", "health": {"ok": True}},
+                {"id": "acp:pi", "agent": "pi", "name": "Pi", "health": {"ok": True}},
+                {"id": "acp:zcode", "agent": "zcode", "name": "ZCode", "health": {"ok": True}},
+            ],
+        }
+        sent = []
+        core._send_command_reply = lambda provider, conv, origin, text, sender_key=None: sent.append(text)
+        convs = {}
+        core.ensure_conversation = lambda key, title, origin: convs.setdefault(
+            key,
+            {"platform": "feishu", "conversation_id": "c1", "preferred_worker": "worker", "origin": origin, "seen_agent_msgs": {}},
+        )
+        triggered = []
+        core.trigger = lambda conv, text, mid, name, hist, created, agent=None: triggered.append((text, agent)) or True
+
+        class FakeProvider:
+            name = "feishu"
+            config = {"default_agent": "planner"}
+            bots = {"planner": {"name": "Super Bot"}}
+
+            def pick_worker(self, text, mentioned=""):
+                return "worker"
+
+        from models import InboundMessage
+
+        def evt(text, mid):
+            return InboundMessage(
+                provider="feishu", event_id=mid, conversation_key="feishu:oc:main",
+                sender_id="ou", sender_name="金鑫", text=text, mentions=["planner"],
+                is_dm=False, history=[], created_at="2026-12-27T12:00:00+00:00",
+                origin={"platform": "feishu", "kind": "chat", "chat_id": "oc"},
+            )
+
+        core.handle_inbound(FakeProvider(), evt("用 dsh 帮我创建文件 a.txt", "m1"))
+        self.assertEqual(triggered[-1], ("创建文件 a.txt", "dsh"))
+        core.handle_inbound(FakeProvider(), evt("让 codex 看看这个项目", "m2"))
+        self.assertEqual(triggered[-1], ("看看这个项目", "codex"))
+        core.handle_inbound(FakeProvider(), evt("zcode 生成一份测试报告", "m3"))
+        self.assertEqual(triggered[-1], ("生成一份测试报告", "zcode"))
+        # sticky switch in natural language, then a plain task inherits it
+        core.handle_inbound(FakeProvider(), evt("接下来都用 pi", "m4"))
+        self.assertEqual(triggered[-1], ("生成一份测试报告", "zcode"))  # no new trigger
+        self.assertTrue(any("pi" in x for x in sent))
+        core.handle_inbound(FakeProvider(), evt("帮我看看磁盘空间", "m5"))
+        self.assertEqual(triggered[-1], ("帮我看看磁盘空间", "pi"))
+        # reset back to default
+        core.handle_inbound(FakeProvider(), evt("恢复默认", "m6"))
+        core.handle_inbound(FakeProvider(), evt("帮我检查一下服务", "m7"))
+        self.assertEqual(triggered[-1], ("帮我检查一下服务", None))
 
 
 if __name__ == "__main__":
