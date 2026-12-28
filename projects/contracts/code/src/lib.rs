@@ -42,16 +42,91 @@ pub struct User {
     pub id: String,
     pub name: String,
     pub kind: UserKind,
+    /// Position / job title for humans and digital employees.
     pub title: String,
     pub color: String,
-    /// For Agent users: optional ACP adapter binding (e.g. `opencode`, `mock`).
-    /// `None` follows the orchestrator's default planner/worker binding.
+    /// For Agent (digital employee) users: optional ACP adapter binding
+    /// (e.g. `opencode`, `mock`). `None` follows the default binding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_agent: Option<String>,
-    /// For Agent users: persona / extra instructions injected into the
-    /// Planner and Worker prompts for tasks triggered by this Agent.
+    /// For Agent (digital employee) users: persona / extra instructions injected
+    /// into the Planner and Worker prompts for tasks triggered by this Agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// Organization membership (2.0). Optional for 1.0 data compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub department_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub employee_no: Option<String>,
+    /// Active/disabled member status; disabled members cannot be triggered.
+    #[serde(default)]
+    pub status: MemberStatus,
+}
+
+/// Member lifecycle status for humans and digital employees.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberStatus {
+    #[default]
+    Active,
+    Disabled,
+}
+
+impl MemberStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MemberStatus::Active => "active",
+            MemberStatus::Disabled => "disabled",
+        }
+    }
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "active" | "enabled" | "on" => Some(MemberStatus::Active),
+            "disabled" | "inactive" | "off" => Some(MemberStatus::Disabled),
+            _ => None,
+        }
+    }
+}
+
+/// Organization (tenant) root for the member directory (2.0).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Organization {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+impl Default for Organization {
+    fn default() -> Self {
+        Self {
+            id: "org_default".into(),
+            name: "Super Agent 组织".into(),
+            description: "人类成员与数字员工共同协作的默认组织".into(),
+            created_at: String::new(),
+        }
+    }
+}
+
+/// Department / team node inside an organization. `parent_id` allows a tree.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct Department {
+    pub id: String,
+    #[serde(default)]
+    pub org_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -29,8 +29,8 @@ use serde_json::{Value, json};
 use base64::Engine as _;
 use super_agent_contracts::{
     AGENT_MENTIONS, AGENT_NAME, AGENT_USER_ID, AgentAction, AgentFeedback, AgentTrigger,
-    Attachment, Card, ChatMessage, Conversation, ConversationKind, FeedbackAck, HistoryTurn,
-    SenderKind, User, UserKind, new_id, now_iso,
+    Attachment, Card, ChatMessage, Conversation, ConversationKind, Department, FeedbackAck,
+    HistoryTurn, MemberStatus, Organization, SenderKind, User, UserKind, new_id, now_iso,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, RwLock, broadcast};
@@ -148,16 +148,194 @@ fn clean_instructions(raw: Option<&str>) -> Result<Option<String>, String> {
     Ok(Some(text.to_string()))
 }
 
+fn clean_optional_text(raw: Option<&str>, max_chars: usize) -> Option<String> {
+    let text = raw.unwrap_or("").trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.chars().take(max_chars).collect())
+    }
+}
+
+fn resolve_department(
+    inner: &PersistedState,
+    raw: Option<&str>,
+    default_department: &str,
+) -> Result<String, String> {
+    let id = raw.unwrap_or("").trim();
+    if id.is_empty() {
+        return Ok(default_department.to_string());
+    }
+    if inner.departments.iter().any(|d| d.id == id) {
+        Ok(id.to_string())
+    } else {
+        Err(format!("unknown department: {id}"))
+    }
+}
+
+fn resolve_manager(
+    inner: &PersistedState,
+    raw: Option<&str>,
+    self_id: Option<&str>,
+) -> Result<Option<String>, String> {
+    let id = raw.unwrap_or("").trim();
+    if id.is_empty() {
+        return Ok(None);
+    }
+    if Some(id) == self_id {
+        return Err("member cannot be their own manager".into());
+    }
+    if inner.users.iter().any(|u| u.id == id) {
+        Ok(Some(id.to_string()))
+    } else {
+        Err(format!("unknown manager: {id}"))
+    }
+}
+
+/// Shared update logic for humans and digital employees.
+fn apply_member_update(
+    inner: &mut PersistedState,
+    id: &str,
+    body: &UpdateMemberBody,
+    require_kind: Option<&UserKind>,
+) -> Result<User, String> {
+    let Some(index) = inner.users.iter().position(|u| u.id == id) else {
+        return Err("member not found".into());
+    };
+    if let Some(kind) = require_kind
+        && &inner.users[index].kind != kind
+    {
+        return Err("user is not an agent".into());
+    }
+    let kind = inner.users[index].kind.clone();
+    let mut user = inner.users[index].clone();
+    if let Some(raw_name) = body.name.as_deref() {
+        user.name = validate_member_name(raw_name, &inner.users, &kind, Some(id))?;
+    }
+    let default_title = if kind == UserKind::Agent { "AI 协作助手" } else { "团队成员" };
+    if let Some(raw_title) = body.title.as_deref() {
+        user.title = clean_title(Some(raw_title), default_title);
+    }
+    let org_id = inner.organization.id.clone();
+    if let Some(raw_dept) = body.department_id.as_deref() {
+        let default_dept = default_department_for(&kind, &user.title);
+        user.department_id = Some(resolve_department(inner, Some(raw_dept), default_dept)?);
+    }
+    if user.department_id.is_none() {
+        user.department_id = Some(default_department_for(&kind, &user.title).into());
+    }
+    if let Some(raw_manager) = body.manager_id.as_deref() {
+        user.manager_id = resolve_manager(inner, Some(raw_manager), Some(id))?;
+    }
+    if let Some(raw_no) = body.employee_no.as_deref() {
+        user.employee_no = clean_optional_text(Some(raw_no), 40);
+    }
+    if let Some(raw_status) = body.status.as_deref() {
+        let status = MemberStatus::parse(raw_status)
+            .ok_or_else(|| "invalid member status (expected active|disabled)".to_string())?;
+        user.status = status;
+    }
+    if kind == UserKind::Agent {
+        if let Some(raw_binding) = body.acp_agent.as_deref() {
+            user.acp_agent = clean_binding(Some(raw_binding))?;
+        }
+        if let Some(raw_instructions) = body.instructions.as_deref() {
+            user.instructions = clean_instructions(Some(raw_instructions))?;
+        }
+    } else if body.acp_agent.is_some() || body.instructions.is_some() {
+        return Err("acp_agent/instructions are only valid for digital employees".into());
+    }
+    user.id = user.id.trim().to_string();
+    user.org_id = Some(org_id);
+    inner.users[index] = user.clone();
+    Ok(user)
+}
+
+pub const DEFAULT_ORG_ID: &str = "org_default";
+pub const DEPT_PRODUCT: &str = "dept_product";
+pub const DEPT_ENGINEERING: &str = "dept_engineering";
+pub const DEPT_OPS: &str = "dept_ops";
+pub const DEPT_DIGITAL: &str = "dept_digital";
+
+fn default_organization() -> Organization {
+    Organization {
+        id: DEFAULT_ORG_ID.into(),
+        name: "Super Agent 组织".into(),
+        description: "人类成员与数字员工共同协作的默认组织".into(),
+        created_at: now_iso(),
+    }
+}
+
+fn default_departments(org_id: &str) -> Vec<Department> {
+    let now = now_iso();
+    vec![
+        Department {
+            id: DEPT_PRODUCT.into(),
+            org_id: org_id.into(),
+            name: "产品部".into(),
+            parent_id: None,
+            description: "产品规划、需求与验收".into(),
+            created_at: now.clone(),
+        },
+        Department {
+            id: DEPT_ENGINEERING.into(),
+            org_id: org_id.into(),
+            name: "研发部".into(),
+            parent_id: None,
+            description: "研发、架构与交付".into(),
+            created_at: now.clone(),
+        },
+        Department {
+            id: DEPT_OPS.into(),
+            org_id: org_id.into(),
+            name: "运维部".into(),
+            parent_id: None,
+            description: "环境、部署与稳定性".into(),
+            created_at: now.clone(),
+        },
+        Department {
+            id: DEPT_DIGITAL.into(),
+            org_id: org_id.into(),
+            name: "数字员工部".into(),
+            parent_id: None,
+            description: "数字员工（ACP Agent）归属部门".into(),
+            created_at: now,
+        },
+    ]
+}
+
+fn default_department_for(kind: &UserKind, title: &str) -> &'static str {
+    match kind {
+        UserKind::Agent => DEPT_DIGITAL,
+        UserKind::Human => {
+            let t = title.to_lowercase();
+            if t.contains("产品") {
+                DEPT_PRODUCT
+            } else if t.contains("运维") || t.contains("ops") {
+                DEPT_OPS
+            } else {
+                DEPT_ENGINEERING
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedState {
     users: Vec<User>,
     conversations: Vec<Conversation>,
     messages: Vec<ChatMessage>,
+    #[serde(default)]
+    organization: Organization,
+    #[serde(default)]
+    departments: Vec<Department>,
 }
 
 impl PersistedState {
     fn seeded() -> Self {
         let now = now_iso();
+        let org = default_organization();
+        let departments = default_departments(&org.id);
         let users = vec![
             User {
                 id: "u_me".into(),
@@ -167,6 +345,7 @@ impl PersistedState {
                 color: "#d9d3c7".into(),
                 acp_agent: None,
                 instructions: None,
+                org_id: Some(DEFAULT_ORG_ID.into()), department_id: Some("dept_engineering".into()), manager_id: None, employee_no: Some("H001".into()), status: MemberStatus::Active,
             },
             User {
                 id: "u_lin".into(),
@@ -176,6 +355,7 @@ impl PersistedState {
                 color: "#f3c7a2".into(),
                 acp_agent: None,
                 instructions: None,
+                org_id: Some(DEFAULT_ORG_ID.into()), department_id: Some("dept_product".into()), manager_id: None, employee_no: Some("H002".into()), status: MemberStatus::Active,
             },
             User {
                 id: "u_chen".into(),
@@ -185,6 +365,7 @@ impl PersistedState {
                 color: "#a7c7c2".into(),
                 acp_agent: None,
                 instructions: None,
+                org_id: Some(DEFAULT_ORG_ID.into()), department_id: Some("dept_engineering".into()), manager_id: None, employee_no: Some("H003".into()), status: MemberStatus::Active,
             },
             User {
                 id: AGENT_USER_ID.into(),
@@ -194,6 +375,7 @@ impl PersistedState {
                 color: "#f59e0b".into(),
                 acp_agent: None,
                 instructions: None,
+                org_id: Some(DEFAULT_ORG_ID.into()), department_id: Some("dept_digital".into()), manager_id: Some("u_me".to_string()), employee_no: Some("D001".into()), status: MemberStatus::Active,
             },
         ];
         let conversations = vec![
@@ -266,6 +448,8 @@ impl PersistedState {
             users,
             conversations,
             messages,
+            organization: org,
+            departments,
         }
     }
 
@@ -344,6 +528,11 @@ impl AppState {
                 color: "#f59e0b".into(),
                 acp_agent: None,
                 instructions: None,
+                org_id: Some(DEFAULT_ORG_ID.into()),
+                department_id: Some(DEPT_DIGITAL.into()),
+                manager_id: None,
+                employee_no: None,
+                status: MemberStatus::Active,
             });
         }
         let fresh_or_recovered = state.conversations.is_empty() || restored_from_backup;
@@ -365,8 +554,9 @@ impl AppState {
                 eprintln!("[im-service] replayed {replayed} journal event(s)");
             }
         }
+        let org_filled = state.ensure_org_defaults();
         let state = Self::build(config, data_dir, state);
-        if fresh_or_recovered {
+        if fresh_or_recovered || org_filled {
             state.persist().await;
         }
         state
@@ -465,11 +655,62 @@ impl AppState {
 }
 
 impl PersistedState {
+    fn ensure_org_defaults(&mut self) -> bool {
+        let mut changed = false;
+        if self.organization.id.trim().is_empty() {
+            self.organization = default_organization();
+            changed = true;
+        }
+        if self.organization.name.trim().is_empty() {
+            self.organization.name = "Super Agent 组织".into();
+            changed = true;
+        }
+        if self.organization.created_at.trim().is_empty() {
+            self.organization.created_at = now_iso();
+            changed = true;
+        }
+        if self.departments.is_empty() {
+            self.departments = default_departments(&self.organization.id);
+            changed = true;
+        }
+        let org_id = self.organization.id.clone();
+        for d in &mut self.departments {
+            if d.org_id.trim().is_empty() {
+                d.org_id = org_id.clone();
+                changed = true;
+            }
+            if d.created_at.trim().is_empty() {
+                d.created_at = now_iso();
+                changed = true;
+            }
+        }
+        for u in &mut self.users {
+            if u.org_id.is_none() {
+                u.org_id = Some(org_id.clone());
+                changed = true;
+            }
+            if u.department_id.is_none() {
+                u.department_id = Some(default_department_for(&u.kind, &u.title).into());
+                changed = true;
+            }
+        }
+        // Built-in 超级助手 always belongs to the digital-employee department.
+        if let Some(agent) = self.users.iter_mut().find(|u| u.id == AGENT_USER_ID) {
+            if agent.department_id.is_none() {
+                agent.department_id = Some(DEPT_DIGITAL.into());
+                changed = true;
+            }
+        }
+        changed
+    }
+
     fn snapshot(&self) -> PersistedState {
         PersistedState {
             users: self.users.clone(),
             conversations: self.conversations.clone(),
             messages: self.messages.clone(),
+            organization: self.organization.clone(),
+            departments: self.departments.clone(),
         }
     }
 
@@ -501,6 +742,23 @@ impl PersistedState {
                     self.users.push(user);
                 }
             }
+            JournalEvent::Organization { organization } => {
+                self.organization = organization;
+            }
+            JournalEvent::Department { department } => {
+                if let Some(existing) = self
+                    .departments
+                    .iter_mut()
+                    .find(|d| d.id == department.id)
+                {
+                    *existing = department;
+                } else {
+                    self.departments.push(department);
+                }
+            }
+            JournalEvent::DepartmentRemoved { id } => {
+                self.departments.retain(|d| d.id != id);
+            }
         }
     }
 }
@@ -515,6 +773,9 @@ enum JournalEvent {
     Message { message: ChatMessage },
     Conversation { conversation: Conversation },
     User { user: User },
+    Organization { organization: Organization },
+    Department { department: Department },
+    DepartmentRemoved { id: String },
 }
 
 // ---------------------------------------------------------------------------
@@ -535,7 +796,14 @@ pub fn app(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/ws", get(ws_upgrade))
         .route("/api/bootstrap", get(bootstrap))
+        .route("/api/organization", get(get_organization).patch(update_organization))
+        .route("/api/departments", post(create_department))
+        .route(
+            "/api/departments/{id}",
+            patch(update_department).delete(delete_department),
+        )
         .route("/api/users", get(list_users).post(create_user))
+        .route("/api/users/{id}", patch(update_member))
         .route("/api/users/import", post(import_users))
         .route("/api/agents", post(register_agent))
         .route("/api/agents/{id}", patch(update_agent))
@@ -627,6 +895,8 @@ async fn bootstrap(State(state): State<AppState>) -> Json<Value> {
         "me": "u_me",
         "agent_id": AGENT_USER_ID,
         "instance_id": state.instance_id,
+        "organization": inner.organization,
+        "departments": inner.departments,
         "users": inner.users,
         "conversations": inner.conversations,
         "recent_messages": recent,
@@ -643,6 +913,12 @@ struct CreateUserBody {
     name: String,
     #[serde(default)]
     title: Option<String>,
+    #[serde(default)]
+    department_id: Option<String>,
+    #[serde(default)]
+    manager_id: Option<String>,
+    #[serde(default)]
+    employee_no: Option<String>,
 }
 
 /// Register a human IM member. The response is broadcast as `user.created`.
@@ -655,14 +931,27 @@ async fn create_user(
         let name =
             validate_member_name(&body.name, &inner.users, &UserKind::Human, None)
                 .map_err(bad_request)?;
+        let title = clean_title(body.title.as_deref(), "团队成员");
+        let org_id = inner.organization.id.clone();
+        let dept_default = default_department_for(&UserKind::Human, &title);
+        let department_id = resolve_department(&inner, body.department_id.as_deref(), dept_default)
+            .map_err(bad_request)?;
+        let manager_id = resolve_manager(&inner, body.manager_id.as_deref(), None)
+            .map_err(bad_request)?;
+        let employee_no = clean_optional_text(body.employee_no.as_deref(), 40);
         let user = User {
             id: new_id("u"),
             name,
             kind: UserKind::Human,
-            title: clean_title(body.title.as_deref(), "团队成员"),
+            title,
             color: pick_color(&UserKind::Human, &inner.users),
             acp_agent: None,
             instructions: None,
+            org_id: Some(org_id),
+            department_id: Some(department_id),
+            manager_id,
+            employee_no,
+            status: MemberStatus::Active,
         };
         inner.users.push(user.clone());
         user
@@ -684,14 +973,20 @@ struct RegisterAgentBody {
     /// ACP adapter binding (`opencode`, `mock`, ...). Empty = default binding.
     #[serde(default)]
     acp_agent: Option<String>,
-    /// Optional persona / extra instructions for this Agent.
+    /// Optional persona / extra instructions for this digital employee.
     #[serde(default)]
     instructions: Option<String>,
+    #[serde(default)]
+    department_id: Option<String>,
+    #[serde(default)]
+    manager_id: Option<String>,
+    #[serde(default)]
+    employee_no: Option<String>,
 }
 
-/// Register a custom Agent IM identity. Mentioning `@<name>` in a group (or
-/// starting a direct chat) routes the request to `acp_agent` (or the default)
-/// and injects `instructions` as the Agent persona.
+/// Register a custom digital employee (IM Agent identity). Mentioning `@<name>`
+/// in a group (or starting a direct chat) routes the request to `acp_agent` (or
+/// the default) and injects `instructions` as the persona.
 async fn register_agent(
     State(state): State<AppState>,
     Json(body): Json<RegisterAgentBody>,
@@ -703,14 +998,26 @@ async fn register_agent(
                 .map_err(bad_request)?;
         let binding = clean_binding(body.acp_agent.as_deref()).map_err(bad_request)?;
         let instructions = clean_instructions(body.instructions.as_deref()).map_err(bad_request)?;
+        let title = clean_title(body.title.as_deref(), "数字员工");
+        let org_id = inner.organization.id.clone();
+        let department_id = resolve_department(&inner, body.department_id.as_deref(), DEPT_DIGITAL)
+            .map_err(bad_request)?;
+        let manager_id = resolve_manager(&inner, body.manager_id.as_deref(), None)
+            .map_err(bad_request)?;
+        let employee_no = clean_optional_text(body.employee_no.as_deref(), 40);
         let user = User {
             id: new_id("u_agent"),
             name,
             kind: UserKind::Agent,
-            title: clean_title(body.title.as_deref(), "AI 协作助手"),
+            title,
             color: pick_color(&UserKind::Agent, &inner.users),
             acp_agent: binding,
             instructions,
+            org_id: Some(org_id),
+            department_id: Some(department_id),
+            manager_id,
+            employee_no,
+            status: MemberStatus::Active,
         };
         inner.users.push(user.clone());
         user
@@ -724,49 +1031,64 @@ async fn register_agent(
     Ok(Json(user))
 }
 
-#[derive(Debug, Deserialize)]
-struct UpdateAgentBody {
+#[derive(Debug, Default, Deserialize)]
+struct UpdateMemberBody {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
     title: Option<String>,
+    #[serde(default)]
+    department_id: Option<String>,
+    #[serde(default)]
+    manager_id: Option<String>,
+    #[serde(default)]
+    employee_no: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
     #[serde(default)]
     acp_agent: Option<String>,
     #[serde(default)]
     instructions: Option<String>,
 }
 
-/// Update an Agent identity: name, title, ACP binding and/or persona.
-/// Only provided fields change; an empty `acp_agent`/`instructions` clears it.
-async fn update_agent(
+/// Update any member (human or digital employee): profile, org placement,
+/// manager, status, and — for digital employees — ACP binding / persona.
+async fn update_member(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Json(body): Json<UpdateAgentBody>,
+    Json(body): Json<UpdateMemberBody>,
 ) -> Result<Json<User>, (StatusCode, Json<Value>)> {
     let updated = {
         let mut inner = state.inner.write().await;
-        let Some(index) = inner.users.iter().position(|u| u.id == id) else {
-            return Err(not_found("agent not found"));
-        };
-        if inner.users[index].kind != UserKind::Agent {
-            return Err(bad_request("user is not an agent"));
+        match apply_member_update(&mut inner, &id, &body, None) {
+            Ok(user) => user,
+            Err(err) if err == "member not found" => return Err(not_found(err)),
+            Err(err) => return Err(bad_request(err)),
         }
-        let mut user = inner.users[index].clone();
-        if let Some(raw_name) = body.name.as_deref() {
-            user.name = validate_member_name(raw_name, &inner.users, &UserKind::Agent, Some(&id))
-                .map_err(bad_request)?;
+    };
+    state
+        .record(JournalEvent::User {
+            user: updated.clone(),
+        })
+        .await;
+    state.broadcast("user.updated", json!(updated));
+    Ok(Json(updated))
+}
+
+/// Update a digital employee identity (kept as `/api/agents/{id}` for 1.0
+/// compatibility; accepts profile/org fields as well).
+async fn update_agent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateMemberBody>,
+) -> Result<Json<User>, (StatusCode, Json<Value>)> {
+    let updated = {
+        let mut inner = state.inner.write().await;
+        match apply_member_update(&mut inner, &id, &body, Some(&UserKind::Agent)) {
+            Ok(user) => user,
+            Err(err) if err == "member not found" => return Err(not_found("agent not found")),
+            Err(err) => return Err(bad_request(err)),
         }
-        if let Some(raw_title) = body.title.as_deref() {
-            user.title = clean_title(Some(raw_title), "AI 协作助手");
-        }
-        if let Some(raw_binding) = body.acp_agent.as_deref() {
-            user.acp_agent = clean_binding(Some(raw_binding)).map_err(bad_request)?;
-        }
-        if let Some(raw_instructions) = body.instructions.as_deref() {
-            user.instructions = clean_instructions(Some(raw_instructions)).map_err(bad_request)?;
-        }
-        inner.users[index] = user.clone();
-        user
     };
     state
         .record(JournalEvent::User {
@@ -787,6 +1109,12 @@ struct ImportUserRow {
     name: String,
     #[serde(default)]
     title: Option<String>,
+    #[serde(default)]
+    department_id: Option<String>,
+    #[serde(default)]
+    manager_id: Option<String>,
+    #[serde(default)]
+    employee_no: Option<String>,
 }
 
 /// Bulk-import human members (CSV/people directory import). Invalid or duplicate
@@ -808,17 +1136,32 @@ async fn import_users(
                 .map_err(|err| err.to_string());
             match parsed {
                 Ok(name) => {
-                    let user = User {
-                        id: new_id("u"),
-                        name,
-                        kind: UserKind::Human,
-                        title: clean_title(row.title.as_deref(), "团队成员"),
-                        color: pick_color(&UserKind::Human, &inner.users),
-                        acp_agent: None,
-                        instructions: None,
-                    };
-                    inner.users.push(user.clone());
-                    Ok(user)
+                    let title = clean_title(row.title.as_deref(), "团队成员");
+                    let org_id = inner.organization.id.clone();
+                    let dept_default = default_department_for(&UserKind::Human, &title);
+                    let dept = resolve_department(&inner, row.department_id.as_deref(), dept_default);
+                    let manager = resolve_manager(&inner, row.manager_id.as_deref(), None);
+                    match (dept, manager) {
+                        (Ok(department_id), Ok(manager_id)) => {
+                            let user = User {
+                                id: new_id("u"),
+                                name,
+                                kind: UserKind::Human,
+                                title,
+                                color: pick_color(&UserKind::Human, &inner.users),
+                                acp_agent: None,
+                                instructions: None,
+                                org_id: Some(org_id),
+                                department_id: Some(department_id),
+                                manager_id,
+                                employee_no: clean_optional_text(row.employee_no.as_deref(), 40),
+                                status: MemberStatus::Active,
+                            };
+                            inner.users.push(user.clone());
+                            Ok(user)
+                        }
+                        (Err(err), _) | (_, Err(err)) => Err(err),
+                    }
                 }
                 Err(err) => Err(err),
             }
@@ -837,6 +1180,241 @@ async fn import_users(
         }
     }
     Ok(Json(json!({ "created": created, "skipped": skipped })))
+}
+
+// ---------------------------------------------------------------------------
+// Organization / departments (2.0)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct UpdateOrganizationBody {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+async fn get_organization(State(state): State<AppState>) -> Json<Value> {
+    let inner = state.inner.read().await;
+    Json(json!({
+        "organization": inner.organization,
+        "departments": inner.departments,
+        "members": inner.users,
+    }))
+}
+
+async fn update_organization(
+    State(state): State<AppState>,
+    Json(body): Json<UpdateOrganizationBody>,
+) -> Result<Json<Organization>, (StatusCode, Json<Value>)> {
+    let updated = {
+        let mut inner = state.inner.write().await;
+        let mut org = inner.organization.clone();
+        if let Some(raw_name) = body.name.as_deref() {
+            let name = raw_name.trim();
+            if name.is_empty() {
+                return Err(bad_request("organization name is required"));
+            }
+            if name.chars().count() > 80 {
+                return Err(bad_request("organization name is too long (max 80 chars)"));
+            }
+            org.name = name.to_string();
+        }
+        if let Some(raw_desc) = body.description.as_deref() {
+            org.description = raw_desc.trim().chars().take(500).collect();
+        }
+        inner.organization = org.clone();
+        org
+    };
+    state
+        .record(JournalEvent::Organization {
+            organization: updated.clone(),
+        })
+        .await;
+    state.broadcast("organization.updated", json!(updated));
+    Ok(Json(updated))
+}
+
+#[derive(Debug, Deserialize)]
+struct DepartmentBody {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    parent_id: Option<String>,
+}
+
+fn validate_department_parent(
+    inner: &PersistedState,
+    department_id: Option<&str>,
+    raw_parent: &str,
+) -> Result<Option<String>, String> {
+    let parent = raw_parent.trim();
+    if parent.is_empty() {
+        return Ok(None);
+    }
+    if Some(parent) == department_id {
+        return Err("department cannot be its own parent".into());
+    }
+    if !inner.departments.iter().any(|d| d.id == parent) {
+        return Err(format!("unknown parent department: {parent}"));
+    }
+    if let Some(id) = department_id {
+        // Walk up from the proposed parent and reject cycles.
+        let mut cursor = Some(parent.to_string());
+        let mut hops = 0;
+        while let Some(current) = cursor {
+            if current == id {
+                return Err("department hierarchy cycle detected".into());
+            }
+            hops += 1;
+            if hops > 64 {
+                break;
+            }
+            cursor = inner
+                .departments
+                .iter()
+                .find(|d| d.id == current)
+                .and_then(|d| d.parent_id.clone());
+        }
+    }
+    Ok(Some(parent.to_string()))
+}
+
+async fn create_department(
+    State(state): State<AppState>,
+    Json(body): Json<DepartmentBody>,
+) -> Result<Json<Department>, (StatusCode, Json<Value>)> {
+    let created = {
+        let mut inner = state.inner.write().await;
+        let name = body.name.as_deref().unwrap_or("").trim().to_string();
+        if name.is_empty() {
+            return Err(bad_request("department name is required"));
+        }
+        if name.chars().count() > 60 {
+            return Err(bad_request("department name is too long (max 60 chars)"));
+        }
+        if inner
+            .departments
+            .iter()
+            .any(|d| d.name.eq_ignore_ascii_case(&name))
+        {
+            return Err(bad_request(format!("department already exists: {name}")));
+        }
+        let parent_id = validate_department_parent(
+            &inner,
+            None,
+            body.parent_id.as_deref().unwrap_or(""),
+        )
+        .map_err(bad_request)?;
+        let dept = Department {
+            id: new_id("dept"),
+            org_id: inner.organization.id.clone(),
+            name,
+            parent_id,
+            description: body
+                .description
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(300)
+                .collect(),
+            created_at: now_iso(),
+        };
+        inner.departments.push(dept.clone());
+        dept
+    };
+    state
+        .record(JournalEvent::Department {
+            department: created.clone(),
+        })
+        .await;
+    state.broadcast("department.created", json!(created));
+    Ok(Json(created))
+}
+
+async fn update_department(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<DepartmentBody>,
+) -> Result<Json<Department>, (StatusCode, Json<Value>)> {
+    let updated = {
+        let mut inner = state.inner.write().await;
+        let Some(index) = inner.departments.iter().position(|d| d.id == id) else {
+            return Err(not_found("department not found"));
+        };
+        let mut dept = inner.departments[index].clone();
+        if let Some(raw_name) = body.name.as_deref() {
+            let name = raw_name.trim();
+            if name.is_empty() {
+                return Err(bad_request("department name is required"));
+            }
+            if name.chars().count() > 60 {
+                return Err(bad_request("department name is too long (max 60 chars)"));
+            }
+            if inner
+                .departments
+                .iter()
+                .any(|d| d.id != id && d.name.eq_ignore_ascii_case(name))
+            {
+                return Err(bad_request(format!("department already exists: {name}")));
+            }
+            dept.name = name.to_string();
+        }
+        if let Some(raw_desc) = body.description.as_deref() {
+            dept.description = raw_desc.trim().chars().take(300).collect();
+        }
+        if let Some(raw_parent) = body.parent_id.as_deref() {
+            dept.parent_id =
+                validate_department_parent(&inner, Some(&id), raw_parent).map_err(bad_request)?;
+        }
+        inner.departments[index] = dept.clone();
+        dept
+    };
+    state
+        .record(JournalEvent::Department {
+            department: updated.clone(),
+        })
+        .await;
+    state.broadcast("department.updated", json!(updated));
+    Ok(Json(updated))
+}
+
+async fn delete_department(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    {
+        let mut inner = state.inner.write().await;
+        if !inner.departments.iter().any(|d| d.id == id) {
+            return Err(not_found("department not found"));
+        }
+        let member_count = inner
+            .users
+            .iter()
+            .filter(|u| u.department_id.as_deref() == Some(id.as_str()))
+            .count();
+        if member_count > 0 {
+            return Err(bad_request(format!(
+                "department still has {member_count} member(s); move them first"
+            )));
+        }
+        if inner
+            .departments
+            .iter()
+            .any(|d| d.parent_id.as_deref() == Some(id.as_str()))
+        {
+            return Err(bad_request("department has child departments"));
+        }
+        inner.departments.retain(|d| d.id != id);
+    }
+    state
+        .record(JournalEvent::DepartmentRemoved { id: id.clone() })
+        .await;
+    state.broadcast("department.deleted", json!({ "id": id }));
+    Ok(Json(json!({ "ok": true, "id": id })))
 }
 
 async fn list_messages(
@@ -879,12 +1457,29 @@ async fn create_conversation(
             list.push(id.to_string());
         }
     };
-    push_unique(&mut member_ids, "u_me");
     for id in &body.member_ids {
         if inner.user(id).is_none() {
             return Err(bad_request(format!("unknown member: {id}")));
         }
         push_unique(&mut member_ids, id);
+    }
+    match body.kind {
+        ConversationKind::Group => {
+            // Groups always include the built-in human owner `u_me`.
+            if !member_ids.iter().any(|v| v == "u_me") {
+                member_ids.insert(0, "u_me".into());
+            }
+        }
+        ConversationKind::Direct => {
+            // 1.0 compatibility: a single target (human or digital employee)
+            // means DM with `u_me`. 2.0: any two explicit members can DM
+            // (human↔human, human↔digital employee, digital employee↔digital employee).
+            if member_ids.is_empty() {
+                member_ids.push("u_me".into());
+            } else if member_ids.len() == 1 && member_ids[0] != "u_me" {
+                member_ids.insert(0, "u_me".into());
+            }
+        }
     }
     if member_ids.len() < 2 {
         return Err(bad_request("conversation needs at least one other member"));
@@ -1165,6 +1760,9 @@ async fn post_message(
         if !conv.member_ids.iter().any(|id| id == &sender.id) {
             return Err(bad_request("sender is not a member of this conversation"));
         }
+        if sender.status == MemberStatus::Disabled {
+            return Err(bad_request("member is disabled"));
+        }
         let sender_kind = match sender.kind {
             UserKind::Human => SenderKind::Human,
             UserKind::Agent => SenderKind::Agent,
@@ -1380,10 +1978,13 @@ pub fn strip_member_mentions(conv: &Conversation, users: &[User], content: &str)
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Resolve which Agent members should run for this message:
-/// - direct chat with an Agent member: that Agent, without needing `@`;
-/// - group chat: only Agent members explicitly mentioned (`@<name>`/aliases);
-/// - Agent senders and human-only chats never trigger anything.
+/// Resolve which digital employees should run for this message:
+/// - direct chat: the other member if it is an active digital employee;
+/// - group chat: only active digital employees explicitly mentioned
+///   (`@<name>`/aliases), never the sender itself;
+/// - humans and digital employees can both be senders (2.0: DE↔DE IM
+///   communication works by explicitly @mentioning / DMing another DE);
+/// - disabled members are never triggered.
 pub fn trigger_targets_for(
     conv: &Conversation,
     users: &[User],
@@ -1391,9 +1992,6 @@ pub fn trigger_targets_for(
     content: &str,
     cleaned_text: &str,
 ) -> Vec<TriggerTarget> {
-    if sender.kind == UserKind::Agent {
-        return Vec::new();
-    }
     let target = |user: &User| TriggerTarget {
         agent_user_id: user.id.clone(),
         acp_agent: user.acp_agent.clone(),
@@ -1406,7 +2004,7 @@ pub fn trigger_targets_for(
             .iter()
             .filter(|id| *id != &sender.id)
             .filter_map(|id| users.iter().find(|u| &u.id == id))
-            .filter(|u| u.kind == UserKind::Agent)
+            .filter(|u| u.kind == UserKind::Agent && u.status == MemberStatus::Active)
             .map(target)
             .collect(),
         ConversationKind::Group => {
@@ -1414,7 +2012,11 @@ pub fn trigger_targets_for(
             mentioned
                 .iter()
                 .filter_map(|id| users.iter().find(|u| &u.id == id))
-                .filter(|u| u.kind == UserKind::Agent && u.id != sender.id)
+                .filter(|u| {
+                    u.kind == UserKind::Agent
+                        && u.status == MemberStatus::Active
+                        && u.id != sender.id
+                })
                 .map(target)
                 .collect()
         }
@@ -2120,6 +2722,11 @@ mod tests {
             color: "#60a5fa".into(),
             acp_agent: Some("mock".into()),
             instructions: Some("你是严谨的文档工程师，先给结论。".into()),
+            org_id: Some(DEFAULT_ORG_ID.into()),
+            department_id: Some(DEPT_DIGITAL.into()),
+            manager_id: None,
+            employee_no: None,
+            status: MemberStatus::Active,
         });
         inner.users.push(User {
             id: "u_zhao".into(),
@@ -2129,6 +2736,11 @@ mod tests {
             color: "#c4b5fd".into(),
             acp_agent: None,
             instructions: None,
+            org_id: Some(DEFAULT_ORG_ID.into()),
+            department_id: Some(DEPT_ENGINEERING.into()),
+            manager_id: None,
+            employee_no: None,
+            status: MemberStatus::Active,
         });
         {
             let group = inner
@@ -2197,8 +2809,14 @@ mod tests {
             .find(|u| u.id == "u_doc_agent")
             .unwrap()
             .clone();
+        // 2.0: a digital employee may @mention another digital employee in IM.
+        let agent_to_agent =
+            trigger_targets_for(&group, &inner.users, &doc_agent, "@超级助手 hi", "hi");
+        assert_eq!(agent_to_agent.len(), 1);
+        assert_eq!(agent_to_agent[0].agent_user_id, AGENT_USER_ID);
+        // ...but never triggers itself on a self-mention.
         assert!(
-            trigger_targets_for(&group, &inner.users, &doc_agent, "@超级助手 hi", "hi").is_empty()
+            trigger_targets_for(&group, &inner.users, &doc_agent, "@文档助手 hi", "hi").is_empty()
         );
     }
 
@@ -2309,5 +2927,287 @@ mod tests {
         assert!(inner.users.iter().any(|u| u.name == "韩梅梅" && u.kind == UserKind::Human));
         let stored = inner.users.iter().find(|u| u.id == agent_id).unwrap();
         assert!(stored.instructions.is_none());
+    }
+
+    async fn request_json(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        payload: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let builder = Request::builder().method(method).uri(uri).header("content-type", "application/json");
+        let req = match payload {
+            Some(v) => builder.body(Body::from(v.to_string())).unwrap(),
+            None => builder.body(Body::empty()).unwrap(),
+        };
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let body = body_json(resp).await;
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn organization_departments_and_digital_employee_lifecycle() {
+        let dir = std::env::temp_dir().join(format!("im-org-{}", new_id("t")));
+        let state = AppState::load(Config::for_tests(), dir.clone()).await;
+        let router = app(state.clone());
+
+        // Bootstrap exposes organization, departments and member placement.
+        let (status, boot) = request_json(&router, "GET", "/api/bootstrap", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(boot["organization"]["id"], DEFAULT_ORG_ID);
+        assert_eq!(boot["organization"]["name"], "Super Agent 组织");
+        assert_eq!(boot["departments"].as_array().unwrap().len(), 4);
+        let seeded_agent = boot["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["id"] == AGENT_USER_ID)
+            .unwrap();
+        assert_eq!(seeded_agent["department_id"], DEPT_DIGITAL);
+        let seeded_lin = boot["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["id"] == "u_lin")
+            .unwrap();
+        assert_eq!(seeded_lin["department_id"], DEPT_PRODUCT);
+        assert_eq!(seeded_lin["status"], "active");
+
+        // Organization rename.
+        let (status, org) = request_json(
+            &router,
+            "PATCH",
+            "/api/organization",
+            Some(json!({"name": "示例科技", "description": "2.0 组织"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(org["name"], "示例科技");
+
+        // Create/update a department.
+        let (status, dept) = request_json(
+            &router,
+            "POST",
+            "/api/departments",
+            Some(json!({"name": "体验设计部", "description": "设计与体验"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let dept_id = dept["id"].as_str().unwrap().to_string();
+        assert_eq!(dept["org_id"], DEFAULT_ORG_ID);
+        let (status, dept) = request_json(
+            &router,
+            "PATCH",
+            &format!("/api/departments/{dept_id}"),
+            Some(json!({"name": "体验设计中心"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(dept["name"], "体验设计中心");
+
+        // Register a digital employee like a real member (department/manager/no).
+        let (status, agent) = request_json(
+            &router,
+            "POST",
+            "/api/agents",
+            Some(json!({
+                "name": "小艺",
+                "title": "视觉设计数字员工",
+                "department_id": dept_id,
+                "manager_id": "u_me",
+                "employee_no": "D900",
+                "acp_agent": "claudecode",
+                "instructions": "负责视觉设计"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let agent_id = agent["id"].as_str().unwrap().to_string();
+        assert_eq!(agent["kind"], "agent");
+        assert_eq!(agent["department_id"], dept_id);
+        assert_eq!(agent["manager_id"], "u_me");
+        assert_eq!(agent["employee_no"], "D900");
+        assert_eq!(agent["acp_agent"], "claudecode");
+        assert_eq!(agent["status"], "active");
+
+        // Department with members cannot be deleted.
+        let (status, err) = request_json(&router, "DELETE", &format!("/api/departments/{dept_id}"), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(err["error"].as_str().unwrap().contains("member"));
+
+        // Update member profile + org placement + disable.
+        let (status, updated) = request_json(
+            &router,
+            "PATCH",
+            &format!("/api/users/{agent_id}"),
+            Some(json!({
+                "title": "体验设计数字员工",
+                "department_id": DEPT_ENGINEERING,
+                "employee_no": "D901",
+                "status": "disabled"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(updated["department_id"], DEPT_ENGINEERING);
+        assert_eq!(updated["employee_no"], "D901");
+        assert_eq!(updated["status"], "disabled");
+
+        // Empty department can be deleted now.
+        let (status, deleted) = request_json(&router, "DELETE", &format!("/api/departments/{dept_id}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(deleted["ok"], true);
+
+        // Persistence: reload from disk and verify org/dept/member data survives.
+        let reloaded = AppState::load(Config::for_tests(), dir.clone()).await;
+        let app2 = app(reloaded);
+        let (status, org) = request_json(&app2, "GET", "/api/organization", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(org["organization"]["name"], "示例科技");
+        assert!(org["departments"].as_array().unwrap().iter().all(|d| d["id"] != dept_id.as_str()));
+        let member = org["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["id"] == agent_id.as_str())
+            .unwrap();
+        assert_eq!(member["employee_no"], "D901");
+        assert_eq!(member["status"], "disabled");
+    }
+
+    fn make_agent(id: &str, name: &str, status: MemberStatus) -> User {
+        User {
+            id: id.into(),
+            name: name.into(),
+            kind: UserKind::Agent,
+            title: "数字员工".into(),
+            color: "#60a5fa".into(),
+            acp_agent: Some("mock".into()),
+            instructions: None,
+            org_id: Some(DEFAULT_ORG_ID.into()),
+            department_id: Some(DEPT_DIGITAL.into()),
+            manager_id: None,
+            employee_no: None,
+            status,
+        }
+    }
+
+    #[test]
+    fn digital_employees_can_trigger_each_other_via_im_mentions_and_dm() {
+        let mut inner = PersistedState::seeded();
+        inner.users.push(make_agent("u_a", "甲助理", MemberStatus::Active));
+        inner.users.push(make_agent("u_b", "乙助理", MemberStatus::Active));
+        inner.users.push(make_agent("u_c", "丙助理", MemberStatus::Disabled));
+        let group = Conversation {
+            id: "c_team".into(),
+            kind: ConversationKind::Group,
+            title: "数字员工协作".into(),
+            member_ids: vec!["u_me".into(), "u_a".into(), "u_b".into(), "u_c".into()],
+            created_at: now_iso(),
+        };
+        let sender = inner.users.iter().find(|u| u.id == "u_a").unwrap().clone();
+        let content = "@乙助理 请把设计稿同步给 @丙助理";
+        let cleaned = strip_member_mentions(&group, &inner.users, content);
+        assert_eq!(cleaned, "请把设计稿同步给");
+        // Active B is triggered; sender A and disabled C are not.
+        let targets = trigger_targets_for(&group, &inner.users, &sender, content, &cleaned);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].agent_user_id, "u_b");
+        assert_eq!(targets[0].text, "请把设计稿同步给");
+
+        // Digital employee self-mention never triggers itself.
+        let self_content = "@甲助理 自己记录一下";
+        let self_cleaned = strip_member_mentions(&group, &inner.users, self_content);
+        assert!(trigger_targets_for(&group, &inner.users, &sender, self_content, &self_cleaned).is_empty());
+
+        // Disabled digital employee is never triggered.
+        let disabled_content = "@丙助理 继续";
+        let disabled_cleaned = strip_member_mentions(&group, &inner.users, disabled_content);
+        assert!(trigger_targets_for(&group, &inner.users, &sender, disabled_content, &disabled_cleaned).is_empty());
+
+        // Direct chat between two digital employees: the other member is triggered.
+        let dm = Conversation {
+            id: "c_dm_ab".into(),
+            kind: ConversationKind::Direct,
+            title: String::new(),
+            member_ids: vec!["u_a".into(), "u_b".into()],
+            created_at: now_iso(),
+        };
+        let dm_targets = trigger_targets_for(&dm, &inner.users, &sender, "同步一下进度", "同步一下进度");
+        assert_eq!(dm_targets.len(), 1);
+        assert_eq!(dm_targets[0].agent_user_id, "u_b");
+    }
+
+    #[tokio::test]
+    async fn im_api_allows_agent_agent_dm_and_message_but_blocks_disabled_sender() {
+        let state = test_state();
+        let app = app(state.clone());
+        // Seed two digital employees through the public API.
+        let (status, a) = request_json(
+            &app,
+            "POST",
+            "/api/agents",
+            Some(json!({"name": "甲助理", "title": "调研数字员工", "acp_agent": "dsh"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, b) = request_json(
+            &app,
+            "POST",
+            "/api/agents",
+            Some(json!({"name": "乙助理", "title": "写作数字员工", "acp_agent": "claudecode"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let a_id = a["id"].as_str().unwrap().to_string();
+        let b_id = b["id"].as_str().unwrap().to_string();
+
+        // Explicit two-member direct chat between digital employees does not auto-add u_me.
+        let (status, conv) = request_json(
+            &app,
+            "POST",
+            "/api/conversations",
+            Some(json!({"kind": "direct", "member_ids": [a_id, b_id]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let conv_id = conv["id"].as_str().unwrap().to_string();
+        let members: Vec<&str> = conv["member_ids"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert_eq!(members.len(), 2);
+        assert!(members.contains(&a_id.as_str()) && members.contains(&b_id.as_str()));
+
+        // Digital employee A sends a message in the DM -> B is an active target; message is persisted as A.
+        let (status, msg) = request_json(
+            &app,
+            "POST",
+            &format!("/api/conversations/{conv_id}/messages"),
+            Some(json!({"sender_id": a_id, "content": "乙助理，请把这份调研整理成周报"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(msg["sender_id"], a_id.as_str());
+        assert_eq!(msg["sender_kind"], "agent");
+        let stored = state.inner.read().await.messages.iter().find(|m| m.id == msg["id"].as_str().unwrap()).cloned().unwrap();
+        assert_eq!(stored.sender_name, "甲助理");
+
+        // Disable B, then B cannot send messages.
+        let (status, _) = request_json(
+            &app,
+            "PATCH",
+            &format!("/api/users/{b_id}"),
+            Some(json!({"status": "disabled"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, err) = request_json(
+            &app,
+            "POST",
+            &format!("/api/conversations/{conv_id}/messages"),
+            Some(json!({"sender_id": b_id, "content": "收到"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(err["error"].as_str().unwrap().contains("disabled"));
     }
 }

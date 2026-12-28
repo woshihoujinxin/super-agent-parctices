@@ -2,6 +2,8 @@
 
 Super Agent IM 的可运行工程实践：人在 IM 里提需求、看交付、做验收；Planner 与 Worker 作为两类 Agent job，共享上下文完成规划、执行、验证与部署。
 
+> **版本：2.0（产品化演进）** — 1.0 MVP 文档已冻结归档到 [`docs/versions/1.0/`](docs/versions/1.0/README.md)；2.0 新增组织/部门/成员/数字员工管理与 IM 互通，概念与设计见 [`docs/versions/2.0/`](docs/versions/2.0/README.md)，版本索引见 [`docs/README.md`](docs/README.md)。
+
 ## 先看这里：怎么读文档
 
 核心文档 5 篇，每篇只回答一类问题，不重复讲同一件事：
@@ -15,6 +17,7 @@ Super Agent IM 的可运行工程实践：人在 IM 里提需求、看交付、�
 | **[docs/BEST-PRACTICES.md](docs/BEST-PRACTICES.md)** | 什么算“最佳”？Planner 如何决定拆不拆/怎么拆？上下文有哪些类型与怎么载入？ | `reply/confirm/act/plan` 四档执行模式与路由规则、过度拆分红线、拆分质量护栏与评估集、11 类上下文与按角色 `ContextPack`、SSH 探测案例复盘、路线图 |
 
 - IM UI 对比 POC（Mattermost vs Zulip，保留旧 WebUI 并行测试）：[docs/IM-POC.md](docs/IM-POC.md)。
+- 当前版本 2.0 文档（组织、人、数字员工、IM 互通与路线图）：[docs/versions/2.0/README.md](docs/versions/2.0/README.md)；1.0 MVP 文档归档：[docs/versions/1.0/README.md](docs/versions/1.0/README.md)。
 - 产品参考调研（Orca / Slack Code / OpenHands / Copilot / Mattermost Agents 等，以及我们的取舍）：[docs/PRODUCT-RESEARCH.md](docs/PRODUCT-RESEARCH.md)。
 - UI 设计统一方案（参考 Mattermost 与飞书 H5）：[docs/UI-DESIGN.md](docs/UI-DESIGN.md)；参考源码/观察素材在 [references/](references/README.md)。
 - 子项目分工与端口：[projects/README.md](projects/README.md)；每个子项目 `projects/<name>/docs/README.md` 只写自己的边界和入口。

@@ -1,0 +1,167 @@
+# 2.0 组织、人与数字员工管理（设计 + 实现说明）
+
+> 对应代码：`projects/contracts/code/src/lib.rs`、`projects/im-service/code/src/lib.rs`、`projects/web-client/code/web/`。
+
+## 1. 数据模型与持久化
+
+### 1.1 数据契约（`super-agent-contracts`）
+
+```rust
+pub enum UserKind { Human, Agent }              // API 值: "human" | "agent"
+pub enum MemberStatus { Active, Disabled }      // API 值: "active" | "disabled"（默认 active）
+
+pub struct User {
+    pub id: String,
+    pub name: String,
+    pub kind: UserKind,
+    pub title: String,          // 岗位/职责
+    pub color: String,
+    pub acp_agent: Option<String>,   // 仅数字员工
+    pub instructions: Option<String>, // 仅数字员工
+    pub org_id: Option<String>,
+    pub department_id: Option<String>,
+    pub manager_id: Option<String>,
+    pub employee_no: Option<String>,
+    pub status: MemberStatus,
+}
+
+pub struct Organization { pub id, pub name, pub description, pub created_at }
+pub struct Department { pub id, pub org_id, pub name, pub parent_id: Option<String>, pub description, pub created_at }
+```
+
+新增字段全部带 `#[serde(default)]`，1.0 的 `state.json` / API 调用方可以无缝加载。
+
+### 1.2 im-service 持久化
+
+`PersistedState` 新增：
+
+```rust
+organization: Organization,     // #[serde(default)] 默认 org_default
+departments: Vec<Department>,   // #[serde(default)] 空时自动补默认 4 个部门
+```
+
+- 所有变更写入 `journal.jsonl`（新增 `organization` / `department` / `department_removed` 事件），再原子写 `state.json` + `.bak`；
+- 重启/回放时：旧数据没有组织字段 → `ensure_org_defaults()` 自动补齐默认组织、部门与成员归属；
+- 1.0 已有成员自动迁移：
+  - 所有 `kind=agent`（含 `u_agent`、自定义 Agent）→ `dept_digital`（数字员工部），`org_default`；
+  - `u_lin`/title 含产品 → `dept_product`；title 含运维/ops → `dept_ops`；其余人类 → `dept_engineering`；
+  - 状态默认 `active`。
+
+## 2. REST API（im-service）
+
+### 2.1 组织与部门
+
+| 方法/路径 | 请求 | 返回/说明 |
+|---|---|---|
+| `GET /api/bootstrap` | — | 新增 `organization`、`departments`；`users` 中包含组织字段 |
+| `GET /api/organization` | — | `{organization, departments, members}` |
+| `PATCH /api/organization` | `{name?, description?}` | 更新组织名称/说明（名称必填、≤80 字） |
+| `POST /api/departments` | `{name, parent_id?, description?}` | 创建部门；名称唯一、≤60 字；`parent_id` 必须存在 |
+| `PATCH /api/departments/{id}` | `{name?, parent_id?, description?}` | 修改部门；校验重名与父子环 |
+| `DELETE /api/departments/{id}` | — | 删除部门；有成员或有子部门时返回 400 |
+
+广播事件：`organization.updated`、`department.created`、`department.updated`、`department.deleted`。
+
+### 2.2 成员（人类 + 数字员工）
+
+| 方法/路径 | 请求 | 说明 |
+|---|---|---|
+| `GET /api/users` | — | 成员列表（含组织字段） |
+| `POST /api/users` | `{name, title?, department_id?, manager_id?, employee_no?}` | 创建人类成员；默认部门按岗位推导（产品→产品部、运维→运维部、其他→研发部） |
+| `POST /api/agents` | `{name, title?, acp_agent?, instructions?, department_id?, manager_id?, employee_no?}` | 创建数字员工；默认部门 `dept_digital`（数字员工部） |
+| `POST /api/users/import` | `{users:[{name,title?,department_id?,manager_id?,employee_no?}]}` | 批量导入人类成员；非法行跳过并返回原因 |
+| `PATCH /api/users/{id}` | `{name?, title?, department_id?, manager_id?, employee_no?, status?, acp_agent?, instructions?}` | 更新任意成员（人类/数字员工）；`status` 支持 `active|disabled`；空字符串可清除 `manager_id/employee_no`；人类成员不允许设置 `acp_agent/instructions` |
+| `PATCH /api/agents/{id}` | 同上（仅数字员工） | 1.0 兼容接口；非数字员工返回 400 |
+
+广播事件：`user.created`、`user.updated`。
+校验错误：未知部门（`unknown department: id`）、未知上级、自己是自己上级、重复名字、非法状态、停用成员发消息等均返回 400 + `{error}`。
+
+## 3. IM 互通（人 ↔ 人、人 ↔ 数字员工、数字员工 ↔ 数字员工）
+
+### 3.1 会话创建
+
+- `POST /api/conversations`：
+  - `group`：自动补 `u_me`，其余成员按 `member_ids` 去重加入；
+  - `direct`：
+    - 只传一个成员（≠ `u_me`）：自动补 `u_me`，保持 1.0 与“你”的单聊行为；
+    - 显式传两个不同成员：按这两人创建，**不再强行加入 `u_me`** → 支持数字员工↔数字员工、人类↔人类的单聊；
+    - 单聊仍按成员集合去重（顺序无关）。
+
+### 3.2 消息与触发规则（`trigger_targets_for`）
+
+一条消息由 `POST /api/conversations/{id}/messages` 创建，`sender_id` 可以是会话中任意 `active` 成员（人类或数字员工）：
+
+| 会话类型 | 发送者 | 触发目标 |
+|---|---|---|
+| 单聊 | 人类 | 对方若为 active 数字员工 → 触发对方 |
+| 单聊 | 数字员工 | 对方若为 active 数字员工 → 触发对方（DE↔DE 协作）；对方为人类 → 不触发 |
+| 群聊 | 人类 | 当前消息 `@` 到的 active 数字员工（排除自己；`@` 人类不触发） |
+| 群聊 | 数字员工 | 当前消息 `@` 到的其他 active 数字员工（排除自己；不限内置/自定义） |
+| 任意 | disabled 成员 | 发送被拒绝（400 `member is disabled`）；且永远不会被选为触发目标 |
+| 任何任务反馈 | 数字员工 | `deliver_feedback` 产生的 Agent 消息/卡片不会再次触发其他数字员工（防循环） |
+
+触发后仍走 1.0 相同链路：`AgentTrigger { requester_id/requester_name = 发送成员, agent_user_id = 目标数字员工, agent = 目标.acp_agent, agent_instructions = 目标.instructions, attachments, history }` → orchestrator → gateway → ACP worker；结果以目标数字员工身份返回该会话。
+
+### 3.3 防循环与治理
+
+- 数字员工之间只在**明确 @**（群聊）或**单聊**时触发对方；不会因为“看到消息”自动触发。
+- 数字员工的 Planner/Worker 结果作为 `AgentFeedback` 发回会话，不进入 `post_message` 触发路径。
+- 单条消息对每个目标最多触发一次。
+- 后续可扩展：最大委派链深度（如 3 跳）、速率限制、数字员工可委派白名单、审批确认。
+
+## 4. WebUI（`projects/web-client`）
+
+### 4.1 入口
+
+侧栏新增 **「组织与数字员工」** 按钮（`#btn-org`），打开独立的管理弹窗；原「添加 Agent / 同事」「群成员」弹窗继续保留以兼容 1.0 流程。
+
+### 4.2 功能
+
+- **组织信息**：编辑组织名称/说明并保存。
+- **部门管理**：部门列表（含人数、上级、说明）、新增/编辑/删除部门、上级部门选择。
+- **成员目录**：
+  - 统计：成员总数、人类成员、数字员工、停用数、部门数；
+  - 按部门/类型/关键词筛选；
+  - 每行展示头像、姓名、成员类型徽标（人类成员/数字员工）、部门、岗位、工号、直属上级、ACP 绑定/人设、状态；
+  - 操作：**单聊**（创建/打开与该成员的 1:1 会话，支持人类↔人类、人类↔数字员工）、**编辑**、**停用/启用**。
+- **添加/编辑成员**：
+  - 类型：人类成员 / 数字员工；
+  - 字段：姓名、岗位/职责、部门、直属上级、工号、状态、数字员工专属 ACP 执行后端与人设；
+  - 编辑时类型锁定；保存后实时刷新列表与目录。
+
+### 4.3 实时更新
+
+WebSocket 新增事件接入：`organization.updated` / `department.created/updated/deleted` / `user.created/updated` 会刷新当前组织弹窗与会话列表。
+
+## 5. 兼容性与迁移
+
+- 1.0 的客户端/脚本调用 `POST /api/users`、`POST /api/agents`、`PATCH /api/agents/{id}` 仍然可用，新字段可选。
+- 1.0 的 `state.json` 加载时自动补组织/部门/成员字段；`journal.jsonl` 可继续 replay。
+- `PATCH /api/agents/{id}` 对非 Agent 仍返回 400（与 1.0 测试一致）；通用成员编辑请用 `PATCH /api/users/{id}`。
+- 旧 `User` JSON 没有 `status` 时默认 `active`。
+
+## 6. 验证用例（自动化测试）
+
+> 运行栈与 WebUI 实测记录见 [ROADMAP.md §4](ROADMAP.md#4-运行验证记录2026-12-28)；界面截图 `docs/assets/ui-24-org-management-2.0.png`。
+
+`projects/im-service/code/src/lib.rs` 的测试覆盖：
+
+1. **`organization_departments_and_digital_employee_lifecycle`**
+   - 默认组织/4 个部门/成员归属；
+   - 改组织名、建部门、改部门；
+   - 创建数字员工并带部门/上级/工号/ACP/人设；
+   - 有成员的部门禁止删除；
+   - 更新成员岗位/部门/工号/状态（停用）；
+   - 移走成员后删除部门成功；
+   - 从磁盘重载后组织/部门/成员数据仍在。
+2. **`digital_employees_can_trigger_each_other_via_im_mentions_and_dm`**
+   - 群聊数字员工 A @ 数字员工 B → 只触发 B；
+   - A @ 自己 → 不触发；
+   - A @ 停用的 C → 不触发；
+   - A 与 B 单聊 → 触发 B。
+3. **`im_api_allows_agent_agent_dm_and_message_but_blocks_disabled_sender`**
+   - API 创建数字员工 A/B；
+   - 显式两成员单聊不自动加 `u_me`；
+   - A 发消息成功并落库为 A 身份；
+   - 停用 B 后 B 发消息返回 400。
+4. 既有 `multi_agent_mentions_and_direct_agent_routing` 更新为 2.0：数字员工 @ 其他数字员工可触发，但 @ 自己不触发。

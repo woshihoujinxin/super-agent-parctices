@@ -41,6 +41,9 @@
     mention: { open: false, items: [], index: 0, start: 0, end: 0, query: "" },
     // WebUI attachments uploaded via /api/uploads and waiting to be sent.
     pendingAttachments: [],
+    // 2.0 organization / digital employee directory.
+    organization: null,
+    departments: [],
   };
 
   const $ = (id) => document.getElementById(id);
@@ -217,6 +220,8 @@
       state.users = boot.users || [];
       state.conversations = boot.conversations || [];
       state.messages = boot.recent_messages || {};
+      state.organization = boot.organization || null;
+      state.departments = boot.departments || [];
       state.instanceId = boot.instance_id || null;
       renderConvList();
       connectWs();
@@ -276,6 +281,8 @@
       state.users = boot.users || [];
       state.conversations = boot.conversations || [];
       state.messages = boot.recent_messages || {};
+      state.organization = boot.organization || state.organization;
+      state.departments = boot.departments || [];
       const changed = boot.instance_id && state.instanceId && boot.instance_id !== state.instanceId;
       state.instanceId = boot.instance_id || state.instanceId;
       state.selectedRootId = null;
@@ -330,6 +337,28 @@
     }
     if (evt.type === "user.created" || evt.type === "user.updated") {
       upsertUser(evt.data);
+      if (isOrgModalOpen()) renderOrgModal();
+      return;
+    }
+    if (evt.type === "organization.updated") {
+      state.organization = evt.data;
+      if (isOrgModalOpen()) renderOrgModal();
+      return;
+    }
+    if (evt.type === "department.created" || evt.type === "department.updated") {
+      const dept = evt.data;
+      if (dept && dept.id) {
+        const idx = state.departments.findIndex((d) => d.id === dept.id);
+        if (idx === -1) state.departments.push(dept);
+        else state.departments[idx] = dept;
+      }
+      if (isOrgModalOpen()) renderOrgModal();
+      return;
+    }
+    if (evt.type === "department.deleted") {
+      const id = evt.data && evt.data.id;
+      state.departments = state.departments.filter((d) => d.id !== id);
+      if (isOrgModalOpen()) renderOrgModal();
       return;
     }
     if (evt.type === "message.created") {
@@ -401,6 +430,7 @@
     state.selectedRootId = latestRootInConversation(id);
     closeMentionPopup();
     closeMembersModal();
+    closeOrgModal();
     renderConvList();
     renderHeader();
     renderMessages();
@@ -3055,6 +3085,453 @@
   }
 
   // -------------------------------------------------------------------------
+  // 2.0 Organization & digital employee management
+  // -------------------------------------------------------------------------
+
+  function isOrgModalOpen() {
+    const backdrop = $("org-backdrop");
+    return Boolean(backdrop && !backdrop.classList.contains("hidden"));
+  }
+
+  function deptById(id) {
+    return (state.departments || []).find((d) => d.id === id) || null;
+  }
+
+  function deptName(id) {
+    const dept = deptById(id);
+    return dept ? dept.name : "未分配部门";
+  }
+
+  function closeOrgModal() {
+    const backdrop = $("org-backdrop");
+    if (backdrop) backdrop.classList.add("hidden");
+  }
+
+  function orgDeptOptions(selected, allLabel) {
+    const current = selected || "";
+    const opts = allLabel ? [`<option value="">${escapeHtml(allLabel)}</option>`] : [];
+    for (const dept of state.departments || []) {
+      opts.push(`<option value="${escapeHtml(dept.id)}"${dept.id === current ? " selected" : ""}>${escapeHtml(dept.name)}</option>`);
+    }
+    return opts.join("");
+  }
+
+  function orgManagerOptions(selected, excludeId) {
+    const current = selected || "";
+    const opts = [`<option value="">无直属上级</option>`];
+    for (const user of state.users || []) {
+      if (excludeId && user.id === excludeId) continue;
+      const label = `${user.name}（${isAgentUser(user) ? "数字员工" : "人类成员"}${user.title ? ` · ${user.title}` : ""}）`;
+      opts.push(`<option value="${escapeHtml(user.id)}"${user.id === current ? " selected" : ""}>${escapeHtml(label)}</option>`);
+    }
+    return opts.join("");
+  }
+
+  function syncOrgEditorKind() {
+    const kindEl = $("org-new-kind");
+    const isAgent = Boolean(kindEl && kindEl.value === "agent");
+    const binding = $("org-new-binding");
+    const instructions = $("org-new-instructions");
+    if (binding) binding.classList.toggle("hidden", !isAgent);
+    if (instructions) instructions.classList.toggle("hidden", !isAgent);
+    const editId = $("org-edit-id") && $("org-edit-id").value;
+    if (!editId) {
+      const deptSel = $("org-new-dept");
+      if (deptSel) {
+        const preferred = isAgent ? "dept_digital" : "dept_engineering";
+        if (deptById(preferred) && (!deptSel.value || !deptById(deptSel.value))) {
+          deptSel.value = preferred;
+        }
+      }
+    }
+  }
+
+  function resetOrgEditor() {
+    const editId = $("org-edit-id");
+    if (editId) editId.value = "";
+    const kindEl = $("org-new-kind");
+    if (kindEl) {
+      kindEl.disabled = false;
+      kindEl.value = "human";
+    }
+    for (const id of ["org-new-name", "org-new-title", "org-new-employee-no", "org-new-instructions"]) {
+      const el = $(id);
+      if (el) el.value = "";
+    }
+    const deptSel = $("org-new-dept");
+    if (deptSel) deptSel.value = "dept_engineering";
+    const managerSel = $("org-new-manager");
+    if (managerSel) managerSel.value = "";
+    const statusSel = $("org-new-status");
+    if (statusSel) statusSel.value = "active";
+    const bindingSel = $("org-new-binding");
+    if (bindingSel) bindingSel.innerHTML = agentBindingOptions("");
+    const title = $("org-editor-title");
+    if (title) title.textContent = "添加成员 / 数字员工";
+    const saveBtn = $("org-member-save");
+    if (saveBtn) saveBtn.textContent = "添加成员";
+    for (const id of ["org-member-cancel", "org-editor-reset"]) {
+      const el = $(id);
+      if (el) el.classList.add("hidden");
+    }
+    syncOrgEditorKind();
+  }
+
+  function startEditOrgMember(user) {
+    if (!user) return;
+    const editId = $("org-edit-id");
+    if (editId) editId.value = user.id;
+    const kindEl = $("org-new-kind");
+    if (kindEl) {
+      kindEl.value = isAgentUser(user) ? "agent" : "human";
+      kindEl.disabled = true;
+    }
+    $("org-new-name").value = user.name || "";
+    $("org-new-title").value = user.title || "";
+    $("org-new-dept").innerHTML = orgDeptOptions(user.department_id || "");
+    $("org-new-dept").value = user.department_id || "";
+    $("org-new-manager").innerHTML = orgManagerOptions(user.manager_id || "", user.id);
+    $("org-new-manager").value = user.manager_id || "";
+    $("org-new-employee-no").value = user.employee_no || "";
+    $("org-new-status").value = user.status === "disabled" ? "disabled" : "active";
+    $("org-new-binding").innerHTML = agentBindingOptions(user.acp_agent || "");
+    $("org-new-binding").value = user.acp_agent || "";
+    $("org-new-instructions").value = user.instructions || "";
+    $("org-editor-title").textContent = `编辑成员 · ${user.name}`;
+    $("org-member-save").textContent = "保存修改";
+    $("org-member-cancel").classList.remove("hidden");
+    $("org-editor-reset").classList.remove("hidden");
+    syncOrgEditorKind();
+  }
+
+  function renderOrgModal() {
+    const org = state.organization || { id: "org_default", name: "Super Agent 组织", description: "" };
+    const nameInput = $("org-name");
+    if (nameInput && document.activeElement !== nameInput) nameInput.value = org.name || "";
+    const descInput = $("org-description");
+    if (descInput && document.activeElement !== descInput) descInput.value = org.description || "";
+
+    const users = state.users || [];
+    const departments = state.departments || [];
+    const humans = users.filter((u) => !isAgentUser(u)).length;
+    const agents = users.filter((u) => isAgentUser(u)).length;
+    const disabled = users.filter((u) => u.status === "disabled").length;
+    const statsEl = $("org-stats");
+    if (statsEl) {
+      statsEl.textContent = `组织成员 ${users.length} 人 · 人类成员 ${humans} · 数字员工 ${agents} · 停用 ${disabled} · 部门 ${departments.length}`;
+    }
+
+    // Department list with member counts.
+    const deptList = $("org-dept-list");
+    if (deptList) {
+      const currentDeptFilter = $("org-filter-dept") ? $("org-filter-dept").value : "";
+      const counts = {};
+      for (const u of users) {
+        const key = u.department_id || "";
+        counts[key] = (counts[key] || 0) + 1;
+      }
+      deptList.innerHTML = departments.length
+        ? departments
+            .map((dept) => {
+              const parent = dept.parent_id ? deptById(dept.parent_id) : null;
+              const meta = `${counts[dept.id] || 0} 人${parent ? ` · 上级 ${parent.name}` : ""}${dept.description ? ` · ${dept.description}` : ""}`;
+              return `<div class="org-dept-row${currentDeptFilter === dept.id ? " active" : ""}" data-org-dept-row="${escapeHtml(dept.id)}">
+                <div class="org-dept-main">
+                  <div class="org-dept-name">${escapeHtml(dept.name)}</div>
+                  <div class="org-dept-meta" title="${escapeHtml(meta)}">${escapeHtml(meta)}</div>
+                </div>
+                <div class="org-dept-actions">
+                  <button class="small-btn member-action" type="button" data-org-dept-edit="${escapeHtml(dept.id)}">编辑</button>
+                  <button class="small-btn danger member-action" type="button" data-org-dept-delete="${escapeHtml(dept.id)}">删除</button>
+                </div>
+              </div>`;
+            })
+            .join("")
+        : `<div class="members-empty">暂无部门，点击「新增部门」创建</div>`;
+    }
+
+    // Filter selects preserve current values.
+    const filterDept = $("org-filter-dept");
+    if (filterDept) {
+      const prev = filterDept.value;
+      filterDept.innerHTML = orgDeptOptions(prev, "全部部门");
+      filterDept.value = prev && deptById(prev) ? prev : "";
+    }
+    const newDept = $("org-new-dept");
+    if (newDept) {
+      const prev = newDept.value;
+      newDept.innerHTML = orgDeptOptions(prev);
+      if (prev && deptById(prev)) newDept.value = prev;
+    }
+    const deptParent = $("org-dept-parent");
+    if (deptParent) {
+      const prev = deptParent.value;
+      deptParent.innerHTML = orgDeptOptions(prev, "无上级部门");
+      deptParent.value = prev && deptById(prev) ? prev : "";
+    }
+    const managerSel = $("org-new-manager");
+    if (managerSel) {
+      const prev = managerSel.value;
+      const editId = $("org-edit-id") ? $("org-edit-id").value : "";
+      managerSel.innerHTML = orgManagerOptions(prev, editId);
+      managerSel.value = prev;
+    }
+    const bindingSel = $("org-new-binding");
+    if (bindingSel) {
+      const prev = bindingSel.value;
+      bindingSel.innerHTML = agentBindingOptions(prev);
+      bindingSel.value = prev;
+    }
+    syncOrgEditorKind();
+
+    // Member list with filters.
+    const filterKind = $("org-filter-kind") ? $("org-filter-kind").value : "";
+    const deptFilter = $("org-filter-dept") ? $("org-filter-dept").value : "";
+    const q = $("org-search") ? $("org-search").value.trim().toLowerCase() : "";
+    const qMatch = (u) => {
+      if (!q) return true;
+      const hay = [u.name, u.title, u.employee_no, u.id, deptName(u.department_id), u.acp_agent || ""].join(" ").toLowerCase();
+      return hay.includes(q);
+    };
+    const filtered = users
+      .filter((u) => !deptFilter || u.department_id === deptFilter)
+      .filter((u) => !filterKind || (filterKind === "agent" ? isAgentUser(u) : !isAgentUser(u)))
+      .filter(qMatch)
+      .sort((a, b) => {
+        if (isAgentUser(a) !== isAgentUser(b)) return isAgentUser(a) ? 1 : -1;
+        return String(a.name || "").localeCompare(String(b.name || ""), "zh-CN");
+      });
+    const memberList = $("org-member-list");
+    if (memberList) {
+      memberList.innerHTML = filtered.length
+        ? filtered
+            .map((user) => {
+              const isMe = user.id === state.me;
+              const isDigital = isAgentUser(user);
+              const disabled = user.status === "disabled";
+              const manager = user.manager_id ? userById(user.manager_id) : null;
+              const metaParts = [deptName(user.department_id), user.title || "成员"];
+              if (user.employee_no) metaParts.push(`工号 ${user.employee_no}`);
+              if (manager) metaParts.push(`上级 ${manager.name}`);
+              if (isDigital) metaParts.push(`ACP ${user.acp_agent ? "acp:" + user.acp_agent : "默认后端"}${user.instructions ? " · 已设人设" : ""}`);
+              return `<div class="org-member-row" data-org-member-row="${escapeHtml(user.id)}">
+                <span class="mini-avatar" style="background:${escapeHtml(user.color || "#d6d3cb")}">${escapeHtml(initials(user.name))}</span>
+                <div class="org-member-main">
+                  <div class="org-member-name">
+                    <span>${escapeHtml(user.name)}</span>
+                    <span class="org-badge${isDigital ? " digital" : ""}">${isDigital ? "数字员工" : "人类成员"}</span>
+                    ${disabled ? '<span class="org-badge disabled">已停用</span>' : ""}
+                    ${isMe ? '<span class="member-self">（我）</span>' : ""}
+                  </div>
+                  <div class="org-member-meta" title="${escapeHtml(metaParts.join(" · "))}">${escapeHtml(metaParts.join(" · "))}</div>
+                </div>
+                <div class="org-member-actions">
+                  ${isMe ? "" : `<button class="small-btn member-action" type="button" data-org-member-chat="${escapeHtml(user.id)}">单聊</button>`}
+                  <button class="small-btn member-action" type="button" data-org-member-edit="${escapeHtml(user.id)}">编辑</button>
+                  ${isMe ? "" : `<button class="small-btn ${disabled ? "" : "danger"} member-action" type="button" data-org-member-toggle="${escapeHtml(user.id)}">${disabled ? "启用" : "停用"}</button>`}
+                </div>
+              </div>`;
+            })
+            .join("")
+        : `<div class="members-empty">没有符合条件的成员</div>`;
+    }
+  }
+
+  async function refreshOrgData() {
+    const data = await api("/api/organization");
+    if (!data) return;
+    state.organization = data.organization || state.organization;
+    state.departments = data.departments || [];
+    if (Array.isArray(data.members)) state.users = data.members;
+    renderOrgModal();
+    renderConvList();
+    renderHeader();
+  }
+
+  async function openOrgModal() {
+    resetOrgEditor();
+    renderOrgModal();
+    $("org-backdrop").classList.remove("hidden");
+    try {
+      await refreshOrgData();
+    } catch (err) {
+      toast(err.message);
+    }
+  }
+
+  async function saveOrganizationInfo() {
+    const name = $("org-name").value.trim();
+    const description = $("org-description").value.trim();
+    if (!name) {
+      toast("请填写组织名称");
+      $("org-name").focus();
+      return;
+    }
+    const button = $("org-save");
+    button.disabled = true;
+    try {
+      const org = await api("/api/organization", {
+        method: "PATCH",
+        body: JSON.stringify({ name, description }),
+      });
+      state.organization = org;
+      renderOrgModal();
+      toast("已保存组织信息");
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function openDeptForm(dept) {
+    const form = $("org-dept-form");
+    if (!form) return;
+    form.classList.remove("hidden");
+    $("org-dept-id").value = dept ? dept.id : "";
+    $("org-dept-name").value = dept ? dept.name : "";
+    $("org-dept-desc").value = dept ? dept.description || "" : "";
+    const parentSel = $("org-dept-parent");
+    parentSel.innerHTML = orgDeptOptions(dept ? dept.parent_id || "" : "", "无上级部门");
+    parentSel.value = dept ? dept.parent_id || "" : "";
+    const saveBtn = $("org-dept-save");
+    if (saveBtn) saveBtn.textContent = dept ? "保存部门修改" : "创建部门";
+    $("org-dept-name").focus();
+  }
+
+  function closeDeptForm() {
+    const form = $("org-dept-form");
+    if (form) form.classList.add("hidden");
+    $("org-dept-id").value = "";
+  }
+
+  async function saveOrgDept() {
+    const id = $("org-dept-id").value;
+    const name = $("org-dept-name").value.trim();
+    const description = $("org-dept-desc").value.trim();
+    const parent_id = $("org-dept-parent").value;
+    if (!name) {
+      toast("请填写部门名称");
+      $("org-dept-name").focus();
+      return;
+    }
+    const button = $("org-dept-save");
+    button.disabled = true;
+    try {
+      const dept = await api(id ? `/api/departments/${encodeURIComponent(id)}` : "/api/departments", {
+        method: id ? "PATCH" : "POST",
+        body: JSON.stringify({ name, description, parent_id }),
+      });
+      if (dept && dept.id) {
+        const idx = state.departments.findIndex((d) => d.id === dept.id);
+        if (idx === -1) state.departments.push(dept);
+        else state.departments[idx] = dept;
+      }
+      closeDeptForm();
+      renderOrgModal();
+      toast(id ? "已保存部门" : "已创建部门");
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function deleteOrgDept(id) {
+    const dept = deptById(id);
+    if (!dept || !window.confirm(`确定删除部门「${dept.name}」吗？部门下有成员或子部门时无法删除。`)) return;
+    try {
+      await api(`/api/departments/${encodeURIComponent(id)}`, { method: "DELETE" });
+      state.departments = state.departments.filter((d) => d.id !== id);
+      renderOrgModal();
+      toast(`已删除部门 ${dept.name}`);
+    } catch (err) {
+      toast(err.message);
+    }
+  }
+
+  async function saveOrgMember() {
+    const id = $("org-edit-id").value;
+    const kind = $("org-new-kind").value;
+    const isAgent = kind === "agent";
+    const name = $("org-new-name").value.trim();
+    const title = $("org-new-title").value.trim();
+    if (!name) {
+      toast(isAgent ? "请填写数字员工名字" : "请填写成员姓名");
+      $("org-new-name").focus();
+      return;
+    }
+    const payload = {
+      name,
+      title,
+      department_id: $("org-new-dept").value,
+      manager_id: $("org-new-manager").value,
+      employee_no: $("org-new-employee-no").value.trim(),
+    };
+    if (id) payload.status = $("org-new-status").value;
+    if (isAgent) {
+      payload.acp_agent = $("org-new-binding").value;
+      payload.instructions = $("org-new-instructions").value.trim();
+    }
+    const button = $("org-member-save");
+    button.disabled = true;
+    try {
+      let saved;
+      if (id) {
+        saved = await api(`/api/users/${encodeURIComponent(id)}`, {
+          method: "PATCH",
+          body: JSON.stringify(payload),
+        });
+      } else if (isAgent) {
+        saved = await api("/api/agents", { method: "POST", body: JSON.stringify(payload) });
+      } else {
+        saved = await api("/api/users", { method: "POST", body: JSON.stringify(payload) });
+      }
+      upsertUser(saved);
+      resetOrgEditor();
+      await refreshOrgData();
+      toast(id ? `已保存 ${saved.name} 的成员信息` : `已添加${isAgent ? "数字员工" : "成员"} ${saved.name}`);
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function toggleOrgMember(user) {
+    if (!user || user.id === state.me) return;
+    const nextStatus = user.status === "disabled" ? "active" : "disabled";
+    try {
+      const updated = await api(`/api/users/${encodeURIComponent(user.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      upsertUser(updated);
+      renderOrgModal();
+      toast(`${updated.name} 已${nextStatus === "disabled" ? "停用" : "启用"}`);
+    } catch (err) {
+      toast(err.message);
+    }
+  }
+
+  async function openDirectWithOrgMember(userId) {
+    if (!userId || userId === state.me) return;
+    try {
+      const conv = await api("/api/conversations", {
+        method: "POST",
+        body: JSON.stringify({ kind: "direct", member_ids: [state.me, userId] }),
+      });
+      upsertConversation(conv);
+      closeOrgModal();
+      selectConversation(conv.id);
+      const user = userById(userId);
+      toast(`已打开与 ${user ? user.name : "成员"} 的单聊`);
+    } catch (err) {
+      toast(err.message);
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // Composer @ mention autocomplete (members = humans + Agents)
   // -------------------------------------------------------------------------
 
@@ -3514,6 +3991,67 @@
   $("modal-backdrop").addEventListener("click", (event) => {
     if (event.target === $("modal-backdrop")) closeModal();
   });
+  const btnOrg = $("btn-org");
+  if (btnOrg) btnOrg.addEventListener("click", openOrgModal);
+  const orgClose = $("org-close");
+  if (orgClose) orgClose.addEventListener("click", closeOrgModal);
+  const orgBackdrop = $("org-backdrop");
+  if (orgBackdrop) {
+    orgBackdrop.addEventListener("click", (event) => {
+      if (event.target === orgBackdrop) closeOrgModal();
+    });
+  }
+  const orgSave = $("org-save");
+  if (orgSave) orgSave.addEventListener("click", saveOrganizationInfo);
+  const orgDeptAdd = $("org-dept-add");
+  if (orgDeptAdd) orgDeptAdd.addEventListener("click", () => openDeptForm(null));
+  const orgDeptCancel = $("org-dept-cancel");
+  if (orgDeptCancel) orgDeptCancel.addEventListener("click", closeDeptForm);
+  const orgDeptSave = $("org-dept-save");
+  if (orgDeptSave) orgDeptSave.addEventListener("click", saveOrgDept);
+  const orgDeptList = $("org-dept-list");
+  if (orgDeptList) {
+    orgDeptList.addEventListener("click", (event) => {
+      const editBtn = event.target.closest && event.target.closest("[data-org-dept-edit]");
+      if (editBtn) {
+        openDeptForm(deptById(editBtn.getAttribute("data-org-dept-edit")));
+        return;
+      }
+      const delBtn = event.target.closest && event.target.closest("[data-org-dept-delete]");
+      if (delBtn) deleteOrgDept(delBtn.getAttribute("data-org-dept-delete"));
+    });
+  }
+  const orgFilterDept = $("org-filter-dept");
+  if (orgFilterDept) orgFilterDept.addEventListener("change", renderOrgModal);
+  const orgFilterKind = $("org-filter-kind");
+  if (orgFilterKind) orgFilterKind.addEventListener("change", renderOrgModal);
+  const orgSearch = $("org-search");
+  if (orgSearch) orgSearch.addEventListener("input", renderOrgModal);
+  const orgMemberList = $("org-member-list");
+  if (orgMemberList) {
+    orgMemberList.addEventListener("click", (event) => {
+      const editBtn = event.target.closest && event.target.closest("[data-org-member-edit]");
+      if (editBtn) {
+        startEditOrgMember(userById(editBtn.getAttribute("data-org-member-edit")));
+        return;
+      }
+      const chatBtn = event.target.closest && event.target.closest("[data-org-member-chat]");
+      if (chatBtn) {
+        openDirectWithOrgMember(chatBtn.getAttribute("data-org-member-chat"));
+        return;
+      }
+      const toggleBtn = event.target.closest && event.target.closest("[data-org-member-toggle]");
+      if (toggleBtn) toggleOrgMember(userById(toggleBtn.getAttribute("data-org-member-toggle")));
+    });
+  }
+  const orgNewKind = $("org-new-kind");
+  if (orgNewKind) orgNewKind.addEventListener("change", syncOrgEditorKind);
+  const orgMemberSave = $("org-member-save");
+  if (orgMemberSave) orgMemberSave.addEventListener("click", saveOrgMember);
+  const orgMemberCancel = $("org-member-cancel");
+  if (orgMemberCancel) orgMemberCancel.addEventListener("click", resetOrgEditor);
+  const orgEditorReset = $("org-editor-reset");
+  if (orgEditorReset) orgEditorReset.addEventListener("click", resetOrgEditor);
   const sidebarToggle = $("btn-sidebar-toggle");
   if (sidebarToggle) sidebarToggle.addEventListener("click", () => setSidebarOpen(true));
   const sidebarClose = $("btn-sidebar-close");
@@ -3550,6 +4088,11 @@
     const modalBackdrop = $("modal-backdrop");
     if (modalBackdrop && !modalBackdrop.classList.contains("hidden")) {
       closeModal();
+      return;
+    }
+    const orgBackdropEsc = $("org-backdrop");
+    if (orgBackdropEsc && !orgBackdropEsc.classList.contains("hidden")) {
+      closeOrgModal();
       return;
     }
     const agentBackdrop = $("agent-settings-backdrop");

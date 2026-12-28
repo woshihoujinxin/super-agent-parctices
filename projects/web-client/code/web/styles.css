@@ -1815,3 +1815,49 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .msg-attachments { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .msg-row.mine .msg-attachments { justify-content: flex-end; }
 .msg-attachments .attach-chip { background: #fff; }
+
+/* 2.0 Organization & digital employee management */
+.modal-org { width: min(1040px, calc(100vw - 32px)); max-width: 1040px; }
+.org-body { padding-top: 10px; }
+.org-layout { display: grid; grid-template-columns: 280px minmax(0, 1fr); gap: 18px; align-items: start; }
+.org-side { border-right: 1px solid var(--line); padding-right: 16px; min-width: 0; }
+.org-section-title { font-size: 13px; font-weight: 800; color: var(--ink); margin-bottom: 8px; }
+.org-section-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 14px 0 8px; font-size: 12.5px; font-weight: 800; color: var(--ink-soft); }
+.org-save-btn { margin-top: 8px; }
+.org-dept-list { display: flex; flex-direction: column; gap: 5px; max-height: 230px; overflow: auto; }
+.org-dept-row { display: flex; align-items: center; gap: 6px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 9px; background: #fff; font-size: 12px; }
+.org-dept-row.active { border-color: var(--accent-line); background: var(--accent-soft); }
+.org-dept-main { flex: 1; min-width: 0; }
+.org-dept-name { font-weight: 700; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.org-dept-meta { color: var(--ink-faint); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.org-dept-actions { display: flex; gap: 3px; flex: 0 0 auto; }
+.org-dept-form { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; padding: 8px; border: 1px dashed var(--line-strong); border-radius: 10px; background: var(--panel-2); }
+.org-dept-form.hidden { display: none; }
+.org-form-actions { display: flex; gap: 6px; align-items: center; }
+.org-main { min-width: 0; }
+.org-toolbar { display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }
+.org-stats { font-size: 12px; color: var(--ink-soft); }
+.org-filters { display: flex; flex-wrap: wrap; gap: 6px; }
+.org-search { flex: 1 1 180px; min-width: 140px; }
+.org-filter { width: auto; min-width: 120px; }
+.org-member-list { display: flex; flex-direction: column; gap: 6px; max-height: 300px; overflow: auto; padding-right: 2px; }
+.org-member-row { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: #fff; }
+.org-member-main { flex: 1; min-width: 0; }
+.org-member-name { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; font-size: 12.5px; font-weight: 700; color: var(--ink); }
+.org-member-meta { font-size: 11px; color: var(--ink-faint); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.org-member-actions { display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end; flex: 0 0 auto; }
+.org-badge { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 700; border: 1px solid var(--line-strong); color: var(--ink-soft); background: var(--panel-2); }
+.org-badge.digital { color: #7c3aed; border-color: #d8c7ff; background: #f5f0ff; }
+.org-badge.disabled { color: #b42318; border-color: #fecdca; background: #fef3f2; }
+.org-editor { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+.org-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.org-form-grid .text-input { width: 100%; min-width: 0; }
+.org-persona-input { width: 100%; margin-top: 6px; }
+.org-editor .org-form-actions { margin-top: 8px; }
+.org-member-list .members-empty { padding: 14px 8px; color: var(--ink-faint); font-size: 12px; text-align: center; }
+@media (max-width: 860px) {
+  .org-layout { grid-template-columns: 1fr; }
+  .org-side { border-right: 0; border-bottom: 1px solid var(--line); padding-right: 0; padding-bottom: 12px; }
+  .org-form-grid { grid-template-columns: 1fr; }
+  .modal-org { width: calc(100vw - 16px); max-height: calc(100vh - 16px); }
+}

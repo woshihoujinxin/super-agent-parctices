@@ -35,6 +35,10 @@
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M19 8v6M22 11h-6"/></svg>
           <span>添加 Agent / 同事</span>
         </button>
+        <button id="btn-org" class="ghost-btn sidebar-wide" type="button">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+          <span>组织与数字员工</span>
+        </button>
       </div>
 
       <nav id="conv-list" class="conv-list" aria-label="会话列表"></nav>
@@ -232,6 +236,85 @@
       <div class="modal-foot">
         <button id="agent-settings-cancel" class="ghost-btn" type="button">取消</button>
         <button id="agent-settings-save" class="primary-btn" type="button">保存设置</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="org-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="org-title">
+    <div class="modal modal-org">
+      <div class="modal-head">
+        <div class="modal-title" id="org-title">组织与数字员工</div>
+        <button id="org-close" class="icon-btn" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body org-body">
+        <div class="org-layout">
+          <aside class="org-side">
+            <div class="org-section-title">组织信息</div>
+            <label class="field-label" for="org-name">组织名称</label>
+            <input id="org-name" class="text-input" maxlength="80" autocomplete="off" />
+            <label class="field-label" for="org-description">组织说明</label>
+            <textarea id="org-description" class="text-input" rows="2" maxlength="500"></textarea>
+            <button id="org-save" class="small-btn primary org-save-btn" type="button">保存组织信息</button>
+            <div class="org-section-head">
+              <span>部门</span>
+              <button id="org-dept-add" class="tiny-btn" type="button">＋ 新增部门</button>
+            </div>
+            <div id="org-dept-list" class="org-dept-list"></div>
+            <div id="org-dept-form" class="org-dept-form hidden">
+              <input id="org-dept-id" type="hidden" />
+              <input id="org-dept-name" class="text-input" placeholder="部门名称（如 体验设计部）" maxlength="60" />
+              <select id="org-dept-parent" class="text-input" aria-label="上级部门"></select>
+              <input id="org-dept-desc" class="text-input" placeholder="部门说明（可选）" maxlength="300" />
+              <div class="org-form-actions">
+                <button id="org-dept-save" class="small-btn primary" type="button">保存部门</button>
+                <button id="org-dept-cancel" class="small-btn" type="button">取消</button>
+              </div>
+            </div>
+          </aside>
+          <section class="org-main">
+            <div class="org-toolbar">
+              <div id="org-stats" class="org-stats"></div>
+              <div class="org-filters">
+                <input id="org-search" class="text-input org-search" placeholder="搜索成员 / 岗位 / 工号" />
+                <select id="org-filter-dept" class="text-input org-filter" aria-label="按部门筛选"></select>
+                <select id="org-filter-kind" class="text-input org-filter" aria-label="按成员类型筛选">
+                  <option value="">全部成员</option>
+                  <option value="human">人类成员</option>
+                  <option value="agent">数字员工</option>
+                </select>
+              </div>
+            </div>
+            <div id="org-member-list" class="org-member-list"></div>
+            <div class="org-editor">
+              <div class="org-section-head">
+                <span id="org-editor-title">添加成员 / 数字员工</span>
+                <button id="org-editor-reset" class="tiny-btn hidden" type="button">切换为新增</button>
+              </div>
+              <div class="org-form-grid">
+                <select id="org-new-kind" class="text-input" aria-label="成员类型">
+                  <option value="human">人类成员</option>
+                  <option value="agent">数字员工</option>
+                </select>
+                <input id="org-new-name" class="text-input" placeholder="姓名 / 数字员工名字" maxlength="24" autocomplete="off" />
+                <input id="org-new-title" class="text-input" placeholder="岗位 / 职责（如 产品经理 / 前端工程师）" maxlength="80" autocomplete="off" />
+                <select id="org-new-dept" class="text-input" aria-label="所属部门"></select>
+                <select id="org-new-manager" class="text-input" aria-label="直属上级"></select>
+                <input id="org-new-employee-no" class="text-input" placeholder="工号（可选，如 H004 / D002）" maxlength="40" autocomplete="off" />
+                <select id="org-new-status" class="text-input" aria-label="成员状态">
+                  <option value="active">在职 / 启用</option>
+                  <option value="disabled">停用</option>
+                </select>
+                <select id="org-new-binding" class="text-input" aria-label="数字员工 ACP 执行后端"></select>
+              </div>
+              <textarea id="org-new-instructions" class="text-input org-persona-input" rows="3" maxlength="8000" placeholder="数字员工人设 / 职责说明（可选；仅数字员工生效）"></textarea>
+              <input id="org-edit-id" type="hidden" />
+              <div class="org-form-actions">
+                <button id="org-member-save" class="small-btn primary" type="button">添加成员</button>
+                <button id="org-member-cancel" class="small-btn hidden" type="button">取消编辑</button>
+              </div>
+            </div>
+          </section>
+        </div>
       </div>
     </div>
   </div>
