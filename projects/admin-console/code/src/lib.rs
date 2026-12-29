@@ -124,6 +124,19 @@ pub fn app(state: AppState) -> Router {
             "/api/identities/{id}",
             patch(proxy_update_identity).delete(proxy_delete_identity),
         )
+        .route("/api/projects", get(proxy_projects).post(proxy_create_project))
+        .route(
+            "/api/projects/{id}",
+            patch(proxy_update_project).delete(proxy_delete_project),
+        )
+        .route(
+            "/api/channel-bindings",
+            get(proxy_channel_bindings).post(proxy_create_channel_binding),
+        )
+        .route(
+            "/api/channel-bindings/{id}",
+            patch(proxy_update_channel_binding).delete(proxy_delete_channel_binding),
+        )
         .route("/api/members/human", post(proxy_create_human))
         .route("/api/members/digital", post(proxy_create_digital))
         .route("/api/members/{id}", patch(proxy_update_member))
@@ -382,6 +395,94 @@ async fn proxy_delete_identity(State(state): State<AppState>, Path(id): Path<Str
     .await
 }
 
+async fn proxy_projects(State(state): State<AppState>) -> Response {
+    forward_json(
+        &state,
+        reqwest::Method::GET,
+        &format!("{}/api/projects", state.config.im_url),
+        None,
+    )
+    .await
+}
+
+async fn proxy_create_project(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+    forward_json(
+        &state,
+        reqwest::Method::POST,
+        &format!("{}/api/projects", state.config.im_url),
+        Some(body),
+    )
+    .await
+}
+
+async fn proxy_update_project(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    forward_json(
+        &state,
+        reqwest::Method::PATCH,
+        &format!("{}/api/projects/{id}", state.config.im_url),
+        Some(body),
+    )
+    .await
+}
+
+async fn proxy_delete_project(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    forward_json(
+        &state,
+        reqwest::Method::DELETE,
+        &format!("{}/api/projects/{id}", state.config.im_url),
+        None,
+    )
+    .await
+}
+
+async fn proxy_channel_bindings(State(state): State<AppState>) -> Response {
+    forward_json(
+        &state,
+        reqwest::Method::GET,
+        &format!("{}/api/channel-bindings", state.config.im_url),
+        None,
+    )
+    .await
+}
+
+async fn proxy_create_channel_binding(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+    forward_json(
+        &state,
+        reqwest::Method::POST,
+        &format!("{}/api/channel-bindings", state.config.im_url),
+        Some(body),
+    )
+    .await
+}
+
+async fn proxy_update_channel_binding(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    forward_json(
+        &state,
+        reqwest::Method::PATCH,
+        &format!("{}/api/channel-bindings/{id}", state.config.im_url),
+        Some(body),
+    )
+    .await
+}
+
+async fn proxy_delete_channel_binding(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    forward_json(
+        &state,
+        reqwest::Method::DELETE,
+        &format!("{}/api/channel-bindings/{id}", state.config.im_url),
+        None,
+    )
+    .await
+}
+
 async fn proxy_create_human(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
     forward_json(
         &state,
@@ -490,12 +591,16 @@ async fn overview(State(state): State<AppState>) -> Json<Value> {
     let org_url = format!("{}/api/organization", cfg.im_url);
     let teams_url = format!("{}/api/teams", cfg.im_url);
     let identities_url = format!("{}/api/identities", cfg.im_url);
+    let projects_url = format!("{}/api/projects", cfg.im_url);
+    let bindings_url = format!("{}/api/channel-bindings", cfg.im_url);
     let agents_url = format!("{}/api/agents", cfg.orchestrator_url);
     let runtime_url = format!("{}/api/runtime", cfg.orchestrator_url);
-    let (org_res, teams_res, identities_res, agents_res, runtime_res) = tokio::join!(
+    let (org_res, teams_res, identities_res, projects_res, bindings_res, agents_res, runtime_res) = tokio::join!(
         fetch_json(&http, reqwest::Method::GET, &org_url, None),
         fetch_json(&http, reqwest::Method::GET, &teams_url, None),
         fetch_json(&http, reqwest::Method::GET, &identities_url, None),
+        fetch_json(&http, reqwest::Method::GET, &projects_url, None),
+        fetch_json(&http, reqwest::Method::GET, &bindings_url, None),
         fetch_json(&http, reqwest::Method::GET, &agents_url, None),
         fetch_json(&http, reqwest::Method::GET, &runtime_url, None),
     );
@@ -515,6 +620,14 @@ async fn overview(State(state): State<AppState>) -> Json<Value> {
     let (_, identities) = match identities_res {
         Ok((_, value)) => (StatusCode::OK, value),
         Err(err) => (StatusCode::BAD_GATEWAY, json!({"error": err, "identities": []})),
+    };
+    let (_, projects) = match projects_res {
+        Ok((_, value)) => (StatusCode::OK, value),
+        Err(err) => (StatusCode::BAD_GATEWAY, json!({"error": err, "projects": []})),
+    };
+    let (_, bindings) = match bindings_res {
+        Ok((_, value)) => (StatusCode::OK, value),
+        Err(err) => (StatusCode::BAD_GATEWAY, json!({"error": err, "channel_bindings": []})),
     };
     let (agents_status, agents) = match agents_res {
         Ok((status, value)) => (status, value),
@@ -550,6 +663,8 @@ async fn overview(State(state): State<AppState>) -> Json<Value> {
         "members": org.get("members").cloned().unwrap_or(json!([])),
         "teams": teams.get("teams").cloned().unwrap_or(json!([])),
         "identities": identities.get("identities").cloned().unwrap_or(json!([])),
+        "projects": projects.get("projects").cloned().unwrap_or(json!([])),
+        "channel_bindings": bindings.get("channel_bindings").cloned().unwrap_or(json!([])),
         "agents": agents.get("agents").cloned().unwrap_or(json!([])),
         "default_agent": agents.get("default_agent").cloned().unwrap_or(Value::Null),
         "definitions": agents.get("definitions").cloned().unwrap_or(json!([])),

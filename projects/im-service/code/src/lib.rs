@@ -29,8 +29,8 @@ use serde_json::{Value, json};
 use base64::Engine as _;
 use super_agent_contracts::{
     AGENT_MENTIONS, AGENT_NAME, AGENT_USER_ID, AgentAction, AgentFeedback, AgentTrigger,
-    Attachment, Card, ChatMessage, Conversation, ConversationKind, Department, FeedbackAck,
-    HistoryTurn, MemberIdentity, MemberStatus, Organization, SenderKind, Team, User, UserKind, new_id, now_iso,
+    Attachment, Card, ChannelBinding, ChatMessage, Conversation, ConversationKind, Department, FeedbackAck,
+    HistoryTurn, MemberIdentity, MemberStatus, Organization, Project, SenderKind, Team, User, UserKind, new_id, now_iso,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, RwLock, broadcast};
@@ -333,6 +333,10 @@ struct PersistedState {
     teams: Vec<Team>,
     #[serde(default)]
     identities: Vec<MemberIdentity>,
+    #[serde(default)]
+    projects: Vec<Project>,
+    #[serde(default)]
+    channel_bindings: Vec<ChannelBinding>,
 }
 
 impl PersistedState {
@@ -456,6 +460,8 @@ impl PersistedState {
             departments,
             teams: Vec::new(),
             identities: Vec::new(),
+            projects: Vec::new(),
+            channel_bindings: Vec::new(),
         }
     }
 
@@ -719,6 +725,8 @@ impl PersistedState {
             departments: self.departments.clone(),
             teams: self.teams.clone(),
             identities: self.identities.clone(),
+            projects: self.projects.clone(),
+            channel_bindings: self.channel_bindings.clone(),
         }
     }
 
@@ -787,6 +795,27 @@ impl PersistedState {
             JournalEvent::IdentityRemoved { id } => {
                 self.identities.retain(|i| i.id != id);
             }
+            JournalEvent::Project { project } => {
+                if let Some(existing) = self.projects.iter_mut().find(|p| p.id == project.id) {
+                    *existing = project;
+                } else {
+                    self.projects.push(project);
+                }
+            }
+            JournalEvent::ProjectRemoved { id } => {
+                self.projects.retain(|p| p.id != id);
+                self.channel_bindings.retain(|b| b.project_id != id);
+            }
+            JournalEvent::ChannelBinding { binding } => {
+                if let Some(existing) = self.channel_bindings.iter_mut().find(|b| b.id == binding.id) {
+                    *existing = binding;
+                } else {
+                    self.channel_bindings.push(binding);
+                }
+            }
+            JournalEvent::ChannelBindingRemoved { id } => {
+                self.channel_bindings.retain(|b| b.id != id);
+            }
         }
     }
 }
@@ -808,6 +837,10 @@ enum JournalEvent {
     TeamRemoved { id: String },
     Identity { identity: MemberIdentity },
     IdentityRemoved { id: String },
+    Project { project: Project },
+    ProjectRemoved { id: String },
+    ChannelBinding { binding: ChannelBinding },
+    ChannelBindingRemoved { id: String },
 }
 
 // ---------------------------------------------------------------------------
@@ -843,6 +876,19 @@ pub fn app(state: AppState) -> Router {
         .route(
             "/api/identities/{id}",
             patch(update_identity).delete(delete_identity),
+        )
+        .route("/api/projects", get(list_projects).post(create_project))
+        .route(
+            "/api/projects/{id}",
+            patch(update_project).delete(delete_project),
+        )
+        .route(
+            "/api/channel-bindings",
+            get(list_channel_bindings).post(create_channel_binding),
+        )
+        .route(
+            "/api/channel-bindings/{id}",
+            patch(update_channel_binding).delete(delete_channel_binding),
         )
         .route("/api/users", get(list_users).post(create_user))
         .route("/api/users/{id}", patch(update_member))
@@ -941,6 +987,8 @@ async fn bootstrap(State(state): State<AppState>) -> Json<Value> {
         "departments": inner.departments,
         "teams": inner.teams,
         "identities": inner.identities,
+        "projects": inner.projects,
+        "channel_bindings": inner.channel_bindings,
         "users": inner.users,
         "conversations": inner.conversations,
         "recent_messages": recent,
@@ -1852,6 +1900,372 @@ async fn delete_identity(
     }
     state.record(JournalEvent::IdentityRemoved { id: id.clone() }).await;
     state.broadcast("identity.deleted", json!({ "id": id }));
+    Ok(Json(json!({ "ok": true, "id": id })))
+}
+
+// ---------------------------------------------------------------------------
+// Projects & Channel Bindings (2.0): software-factory project registry and
+// IM channel/thread -> project bindings.
+// ---------------------------------------------------------------------------
+
+async fn list_projects(State(state): State<AppState>) -> Json<Value> {
+    let inner = state.inner.read().await;
+    Json(json!({ "projects": inner.projects }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ProjectBody {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    team_id: Option<String>,
+    #[serde(default)]
+    repo_path: Option<String>,
+    #[serde(default)]
+    default_branch: Option<String>,
+    #[serde(default)]
+    owner_department_id: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+}
+
+fn validate_project_status(raw: &str) -> Result<String, String> {
+    let status = raw.trim().to_ascii_lowercase();
+    if status.is_empty() {
+        return Ok("active".into());
+    }
+    match status.as_str() {
+        "active" | "archived" => Ok(status),
+        _ => Err("invalid project status (expected active|archived)".into()),
+    }
+}
+
+fn clean_optional_ref(raw: Option<&str>, max: usize) -> Option<String> {
+    let trimmed = raw.unwrap_or("").trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(max).collect())
+    }
+}
+
+fn validate_project_refs(
+    inner: &PersistedState,
+    team_id: &Option<String>,
+    owner_department_id: &Option<String>,
+) -> Result<(), String> {
+    if let Some(team_id) = team_id {
+        if !inner.teams.iter().any(|t| &t.id == team_id) {
+            return Err(format!("unknown team: {team_id}"));
+        }
+    }
+    if let Some(dept_id) = owner_department_id {
+        if !inner.departments.iter().any(|d| &d.id == dept_id) {
+            return Err(format!("unknown department: {dept_id}"));
+        }
+    }
+    Ok(())
+}
+
+async fn create_project(
+    State(state): State<AppState>,
+    Json(body): Json<ProjectBody>,
+) -> Result<Json<Project>, (StatusCode, Json<Value>)> {
+    let created = {
+        let inner = state.inner.write().await;
+        let name = body.name.as_deref().unwrap_or("").trim().to_string();
+        if name.is_empty() {
+            return Err(bad_request("project name is required"));
+        }
+        if name.chars().count() > 80 {
+            return Err(bad_request("project name is too long (max 80 chars)"));
+        }
+        if inner.projects.iter().any(|p| p.name.eq_ignore_ascii_case(&name)) {
+            return Err(bad_request(format!("project already exists: {name}")));
+        }
+        let team_id = clean_optional_ref(body.team_id.as_deref(), 120);
+        let owner_department_id = clean_optional_ref(body.owner_department_id.as_deref(), 120);
+        validate_project_refs(&inner, &team_id, &owner_department_id).map_err(bad_request)?;
+        let status = validate_project_status(body.status.as_deref().unwrap_or("")).map_err(bad_request)?;
+        let now = now_iso();
+        let project = Project {
+            id: new_id("proj"),
+            org_id: inner.organization.id.clone(),
+            team_id,
+            name,
+            description: body.description.as_deref().unwrap_or("").trim().chars().take(500).collect(),
+            repo_path: body.repo_path.as_deref().unwrap_or("").trim().chars().take(500).collect(),
+            default_branch: {
+                let b = body.default_branch.as_deref().unwrap_or("").trim();
+                if b.is_empty() { "main".to_string() } else { b.chars().take(120).collect() }
+            },
+            owner_department_id,
+            status,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        drop(inner);
+        let mut inner = state.inner.write().await;
+        inner.projects.push(project.clone());
+        project
+    };
+    state
+        .record(JournalEvent::Project {
+            project: created.clone(),
+        })
+        .await;
+    state.broadcast("project.created", json!(created));
+    Ok(Json(created))
+}
+
+async fn update_project(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ProjectBody>,
+) -> Result<Json<Project>, (StatusCode, Json<Value>)> {
+    let updated = {
+        let mut inner = state.inner.write().await;
+        let Some(index) = inner.projects.iter().position(|p| p.id == id) else {
+            return Err(not_found("project not found"));
+        };
+        let mut project = inner.projects[index].clone();
+        if let Some(raw_name) = body.name.as_deref() {
+            let name = raw_name.trim();
+            if name.is_empty() {
+                return Err(bad_request("project name is required"));
+            }
+            if name.chars().count() > 80 {
+                return Err(bad_request("project name is too long (max 80 chars)"));
+            }
+            if inner
+                .projects
+                .iter()
+                .any(|p| p.id != id && p.name.eq_ignore_ascii_case(name))
+            {
+                return Err(bad_request(format!("project already exists: {name}")));
+            }
+            project.name = name.to_string();
+        }
+        if let Some(raw_description) = body.description.as_deref() {
+            project.description = raw_description.trim().chars().take(500).collect();
+        }
+        if let Some(raw_team) = body.team_id.as_deref() {
+            project.team_id = clean_optional_ref(Some(raw_team), 120);
+        }
+        if let Some(raw_repo) = body.repo_path.as_deref() {
+            project.repo_path = raw_repo.trim().chars().take(500).collect();
+        }
+        if let Some(raw_branch) = body.default_branch.as_deref() {
+            let b = raw_branch.trim();
+            project.default_branch = if b.is_empty() { "main".to_string() } else { b.chars().take(120).collect() };
+        }
+        if let Some(raw_dept) = body.owner_department_id.as_deref() {
+            project.owner_department_id = clean_optional_ref(Some(raw_dept), 120);
+        }
+        if let Some(raw_status) = body.status.as_deref() {
+            project.status = validate_project_status(raw_status).map_err(bad_request)?;
+        }
+        validate_project_refs(&inner, &project.team_id, &project.owner_department_id).map_err(bad_request)?;
+        project.updated_at = now_iso();
+        inner.projects[index] = project.clone();
+        project
+    };
+    state
+        .record(JournalEvent::Project {
+            project: updated.clone(),
+        })
+        .await;
+    state.broadcast("project.updated", json!(updated));
+    Ok(Json(updated))
+}
+
+async fn delete_project(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let removed_bindings;
+    {
+        let mut inner = state.inner.write().await;
+        if !inner.projects.iter().any(|p| p.id == id) {
+            return Err(not_found("project not found"));
+        }
+        inner.projects.retain(|p| p.id != id);
+        let before = inner.channel_bindings.len();
+        inner.channel_bindings.retain(|b| b.project_id != id);
+        removed_bindings = before - inner.channel_bindings.len();
+    }
+    state.record(JournalEvent::ProjectRemoved { id: id.clone() }).await;
+    state.broadcast("project.deleted", json!({ "id": id }));
+    Ok(Json(json!({ "ok": true, "id": id, "removed_bindings": removed_bindings })))
+}
+
+async fn list_channel_bindings(State(state): State<AppState>) -> Json<Value> {
+    let inner = state.inner.read().await;
+    Json(json!({ "channel_bindings": inner.channel_bindings }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ChannelBindingBody {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    team_id: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    external_channel_id: Option<String>,
+    #[serde(default)]
+    external_thread_id: Option<String>,
+    #[serde(default)]
+    external_team_id: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+fn validate_external_channel_id(raw: &str) -> Result<String, String> {
+    let id = raw.trim();
+    if id.is_empty() {
+        return Err("external_channel_id is required".into());
+    }
+    if id.chars().count() > 160 {
+        return Err("external_channel_id is too long (max 160 chars)".into());
+    }
+    Ok(id.to_string())
+}
+
+async fn create_channel_binding(
+    State(state): State<AppState>,
+    Json(body): Json<ChannelBindingBody>,
+) -> Result<Json<ChannelBinding>, (StatusCode, Json<Value>)> {
+    let created = {
+        let mut inner = state.inner.write().await;
+        let project_id = body.project_id.as_deref().unwrap_or("").trim().to_string();
+        let Some(project) = inner.projects.iter().find(|p| p.id == project_id).cloned() else {
+            return Err(bad_request("unknown project_id"));
+        };
+        let team_id = clean_optional_ref(body.team_id.as_deref(), 120).or_else(|| project.team_id.clone());
+        if let Some(team_id) = &team_id {
+            if !inner.teams.iter().any(|t| &t.id == team_id) {
+                return Err(bad_request(format!("unknown team: {team_id}")));
+            }
+        }
+        let provider = validate_provider(body.provider.as_deref().unwrap_or("")).map_err(bad_request)?;
+        let external_channel_id =
+            validate_external_channel_id(body.external_channel_id.as_deref().unwrap_or("")).map_err(bad_request)?;
+        let external_thread_id = body.external_thread_id.as_deref().unwrap_or("").trim().chars().take(160).collect::<String>();
+        if inner.channel_bindings.iter().any(|b| {
+            b.provider == provider
+                && b.external_channel_id == external_channel_id
+                && b.external_thread_id == external_thread_id
+        }) {
+            return Err(bad_request(format!(
+                "channel {external_channel_id} is already bound on {provider}"
+            )));
+        }
+        let binding = ChannelBinding {
+            id: new_id("bind"),
+            project_id,
+            team_id,
+            provider,
+            external_channel_id,
+            external_thread_id,
+            external_team_id: body.external_team_id.as_deref().unwrap_or("").trim().chars().take(160).collect(),
+            label: body.label.as_deref().unwrap_or("").trim().chars().take(160).collect(),
+            created_at: now_iso(),
+        };
+        inner.channel_bindings.push(binding.clone());
+        binding
+    };
+    state
+        .record(JournalEvent::ChannelBinding {
+            binding: created.clone(),
+        })
+        .await;
+    state.broadcast("channel_binding.created", json!(created));
+    Ok(Json(created))
+}
+
+async fn update_channel_binding(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ChannelBindingBody>,
+) -> Result<Json<ChannelBinding>, (StatusCode, Json<Value>)> {
+    let updated = {
+        let mut inner = state.inner.write().await;
+        let Some(index) = inner.channel_bindings.iter().position(|b| b.id == id) else {
+            return Err(not_found("channel binding not found"));
+        };
+        let mut binding = inner.channel_bindings[index].clone();
+        if let Some(raw_project) = body.project_id.as_deref() {
+            let project_id = raw_project.trim().to_string();
+            if !inner.projects.iter().any(|p| p.id == project_id) {
+                return Err(bad_request("unknown project_id"));
+            }
+            binding.project_id = project_id;
+        }
+        if let Some(raw_team) = body.team_id.as_deref() {
+            binding.team_id = clean_optional_ref(Some(raw_team), 120);
+            if let Some(team_id) = &binding.team_id {
+                if !inner.teams.iter().any(|t| &t.id == team_id) {
+                    return Err(bad_request(format!("unknown team: {team_id}")));
+                }
+            }
+        }
+        if let Some(raw_provider) = body.provider.as_deref() {
+            binding.provider = validate_provider(raw_provider).map_err(bad_request)?;
+        }
+        if let Some(raw_channel) = body.external_channel_id.as_deref() {
+            binding.external_channel_id = validate_external_channel_id(raw_channel).map_err(bad_request)?;
+        }
+        if let Some(raw_thread) = body.external_thread_id.as_deref() {
+            binding.external_thread_id = raw_thread.trim().chars().take(160).collect();
+        }
+        if let Some(raw_external_team) = body.external_team_id.as_deref() {
+            binding.external_team_id = raw_external_team.trim().chars().take(160).collect();
+        }
+        if let Some(raw_label) = body.label.as_deref() {
+            binding.label = raw_label.trim().chars().take(160).collect();
+        }
+        if inner.channel_bindings.iter().any(|b| {
+            b.id != id
+                && b.provider == binding.provider
+                && b.external_channel_id == binding.external_channel_id
+                && b.external_thread_id == binding.external_thread_id
+        }) {
+            return Err(bad_request(format!(
+                "channel {} is already bound on {}",
+                binding.external_channel_id, binding.provider
+            )));
+        }
+        inner.channel_bindings[index] = binding.clone();
+        binding
+    };
+    state
+        .record(JournalEvent::ChannelBinding {
+            binding: updated.clone(),
+        })
+        .await;
+    state.broadcast("channel_binding.updated", json!(updated));
+    Ok(Json(updated))
+}
+
+async fn delete_channel_binding(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    {
+        let mut inner = state.inner.write().await;
+        if !inner.channel_bindings.iter().any(|b| b.id == id) {
+            return Err(not_found("channel binding not found"));
+        }
+        inner.channel_bindings.retain(|b| b.id != id);
+    }
+    state
+        .record(JournalEvent::ChannelBindingRemoved { id: id.clone() })
+        .await;
+    state.broadcast("channel_binding.deleted", json!({ "id": id }));
     Ok(Json(json!({ "ok": true, "id": id })))
 }
 
@@ -3830,5 +4244,156 @@ mod tests {
         assert_eq!(deleted["ok"], true);
         let (_, listed) = request_json(&router2, "GET", "/api/identities", None).await;
         assert_eq!(listed["identities"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn projects_and_channel_bindings_lifecycle_and_persistence() {
+        let dir = std::env::temp_dir().join(format!("im-proj-{}", new_id("t")));
+        let state = AppState::load(Config::for_tests(), dir.clone()).await;
+        let router = app(state.clone());
+
+        // Need a team to attach the project to.
+        let (status, team) = request_json(
+            &router,
+            "POST",
+            "/api/teams",
+            Some(json!({"name": "平台交付组", "kind": "project"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let team_id = team["id"].as_str().unwrap().to_string();
+
+        // Create project with repo path, branch, team and department.
+        let (status, project) = request_json(
+            &router,
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "Super Agent 2.0",
+                "description": "组织 + 数字员工 + 软件工厂",
+                "team_id": team_id,
+                "repo_path": "C:/Users/woshi/RustroverProjects/super-agent-parctices",
+                "default_branch": "master",
+                "owner_department_id": "dept_engineering"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(project["org_id"], DEFAULT_ORG_ID);
+        assert_eq!(project["status"], "active");
+        assert_eq!(project["default_branch"], "master");
+        assert_eq!(project["team_id"], team_id);
+        let project_id = project["id"].as_str().unwrap().to_string();
+
+        // Duplicate name / unknown team / unknown department / invalid status rejected.
+        let (status, _) = request_json(&router, "POST", "/api/projects", Some(json!({"name": "super agent 2.0"}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = request_json(&router, "POST", "/api/projects", Some(json!({"name": "坏项目", "team_id": "team_missing"}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = request_json(&router, "POST", "/api/projects", Some(json!({"name": "坏部门项目", "owner_department_id": "dept_missing"}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = request_json(&router, "POST", "/api/projects", Some(json!({"name": "坏状态项目", "status": "weird"}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Update: archive + clear team via empty string + default branch blank resets to main.
+        let (status, updated) = request_json(
+            &router,
+            "PATCH",
+            &format!("/api/projects/{project_id}"),
+            Some(json!({"status": "archived", "team_id": "", "default_branch": ""})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(updated["status"], "archived");
+        assert!(updated["team_id"].is_null());
+        assert_eq!(updated["default_branch"], "main");
+
+        // Channel binding: inherits project team when team_id is omitted.
+        let (status, binding) = request_json(
+            &router,
+            "POST",
+            "/api/channel-bindings",
+            Some(json!({
+                "project_id": project_id,
+                "provider": "mattermost",
+                "external_channel_id": "chan_demo_1",
+                "external_team_id": "mm_team_demo",
+                "label": "#super-agent-dev"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(binding["provider"], "mattermost");
+        assert_eq!(binding["project_id"], project_id);
+        let binding_id = binding["id"].as_str().unwrap().to_string();
+
+        // Duplicate channel binding / unknown project rejected.
+        let (status, _) = request_json(
+            &router,
+            "POST",
+            "/api/channel-bindings",
+            Some(json!({"project_id": project_id, "provider": "mattermost", "external_channel_id": "chan_demo_1"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = request_json(
+            &router,
+            "POST",
+            "/api/channel-bindings",
+            Some(json!({"project_id": "proj_missing", "provider": "mattermost", "external_channel_id": "chan_demo_2"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Thread-specific binding on same channel is allowed.
+        let (status, thread_binding) = request_json(
+            &router,
+            "POST",
+            "/api/channel-bindings",
+            Some(json!({
+                "project_id": project_id,
+                "provider": "feishu",
+                "external_channel_id": "oc_demo",
+                "external_thread_id": "om_thread_1",
+                "label": "飞书项目群 / 话题"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Update binding label / thread.
+        let (status, patched) = request_json(
+            &router,
+            "PATCH",
+            &format!("/api/channel-bindings/{binding_id}"),
+            Some(json!({"label": "#sa-dev", "external_thread_id": "root_1"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(patched["label"], "#sa-dev");
+        assert_eq!(patched["external_thread_id"], "root_1");
+
+        // Persistence across reload.
+        let reloaded = AppState::load(Config::for_tests(), dir.clone()).await;
+        let router2 = app(reloaded);
+        let (_, projects) = request_json(&router2, "GET", "/api/projects", None).await;
+        assert_eq!(projects["projects"].as_array().unwrap().len(), 1);
+        let (_, bindings) = request_json(&router2, "GET", "/api/channel-bindings", None).await;
+        assert_eq!(bindings["channel_bindings"].as_array().unwrap().len(), 2);
+
+        // Delete single binding.
+        let (status, deleted) = request_json(&router2, "DELETE", &format!("/api/channel-bindings/{binding_id}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(deleted["ok"], true);
+        let (_, bindings) = request_json(&router2, "GET", "/api/channel-bindings", None).await;
+        assert_eq!(bindings["channel_bindings"].as_array().unwrap().len(), 1);
+
+        // Deleting the project cascades remaining bindings.
+        let (status, deleted) = request_json(&router2, "DELETE", &format!("/api/projects/{project_id}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(deleted["removed_bindings"], 1);
+        let (_, bindings) = request_json(&router2, "GET", "/api/channel-bindings", None).await;
+        assert!(bindings["channel_bindings"].as_array().unwrap().is_empty());
+        let _ = thread_binding;
     }
 }

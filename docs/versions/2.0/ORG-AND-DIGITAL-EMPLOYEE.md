@@ -39,6 +39,28 @@ pub struct Team {
     pub created_at: String,
 }
 
+// 项目 / 仓库登记（软件工厂项目上下文）
+pub struct Project {
+    pub id: String, pub org_id: String, pub team_id: Option<String>,
+    pub name: String, pub description: String,
+    pub repo_path: String,             // 本地路径或 Git URL
+    pub default_branch: String,        // 默认 "main"
+    pub owner_department_id: Option<String>,
+    pub status: String,                // "active" | "archived"
+    pub created_at: String, pub updated_at: String,
+}
+
+// IM 频道/话题 -> 项目绑定（同一外部频道/话题只能绑定一个项目）
+pub struct ChannelBinding {
+    pub id: String, pub project_id: String, pub team_id: Option<String>,
+    pub provider: String,              // mattermost | feishu | slack | teams | wecom | dingtalk
+    pub external_channel_id: String,
+    pub external_thread_id: String,    // 空=整个频道；非空=具体话题/线程
+    pub external_team_id: String,
+    pub label: String,
+    pub created_at: String,
+}
+
 // 平台账号映射（一个数字员工在每个 IM 平台一个独立账号，不共享 bot）
 pub struct MemberIdentity {
     pub id: String, pub member_id: String,
@@ -62,9 +84,11 @@ organization: Organization,     // #[serde(default)] 默认 org_default
 departments: Vec<Department>,   // #[serde(default)] 空时自动补默认 4 个部门
 teams: Vec<Team>,               // #[serde(default)] 协作团队
 identities: Vec<MemberIdentity>,// #[serde(default)] IM 账号映射
+projects: Vec<Project>,         // #[serde(default)] 项目/仓库
+channel_bindings: Vec<ChannelBinding>, // #[serde(default)] 频道绑定
 ```
 
-- 所有变更写入 `journal.jsonl`（新增 `organization` / `department` / `department_removed` / `team` / `team_removed` / `identity` / `identity_removed` 事件），再原子写 `state.json` + `.bak`；
+- 所有变更写入 `journal.jsonl`（新增 `organization` / `department` / `department_removed` / `team` / `team_removed` / `identity` / `identity_removed` / `project` / `project_removed` / `channel_binding` / `channel_binding_removed` 事件；`project_removed` 回放时同步级联移除其频道绑定），再原子写 `state.json` + `.bak`；
 - 重启/回放时：旧数据没有组织字段 → `ensure_org_defaults()` 自动补齐默认组织、部门与成员归属；
 - 1.0 已有成员自动迁移：
   - 所有 `kind=agent`（含 `u_agent`、自定义 Agent）→ `dept_digital`（数字员工部），`org_default`；
@@ -121,6 +145,21 @@ identities: Vec<MemberIdentity>,// #[serde(default)] IM 账号映射
 | `DELETE /api/identities/{id}` | — | 解除映射（不删除历史消息/审计） |
 
 广播事件：`identity.created`、`identity.updated`、`identity.deleted`。语义：**一个数字员工，一个账号**；Mattermost 对应独立 Bot Account，飞书目标为独立 Bot/App 身份；账号开通/自动创建在 Admin Console 后续迭代接入 Mattermost API。
+
+### 2.5 项目与频道绑定（Project / ChannelBinding）
+
+| 方法/路径 | 请求 | 说明 |
+|---|---|---|
+| `GET /api/projects` | — | `{projects:[...]}`；`GET /api/bootstrap` 也返回 `projects` |
+| `POST /api/projects` | `{name, description?, repo_path?, default_branch?, owner_department_id?, team_id?, status?}` | 创建项目；`name` 必填且唯一（≤80 字）；`default_branch` 空默认 `main`；`team_id`/`owner_department_id` 必须存在；`status` 默认 `active` |
+| `PATCH /api/projects/{id}` | 同上字段可选 | 编辑/归档；`team_id`/`owner_department_id` 传空字符串可清除关联；`default_branch` 空字符串重置为 `main` |
+| `DELETE /api/projects/{id}` | — | 删除项目，**级联解除**其全部频道绑定；返回 `{ok, id, removed_bindings}` |
+| `GET /api/channel-bindings` | — | `{channel_bindings:[...]}`；`GET /api/bootstrap` 也返回 `channel_bindings` |
+| `POST /api/channel-bindings` | `{project_id, provider, external_channel_id, external_thread_id?, external_team_id?, label?, team_id?}` | 绑定频道/话题到项目；`project_id` 必须存在；`team_id` 为空时继承项目团队；同一 `(provider, external_channel_id, external_thread_id)` 只能绑定一次 |
+| `PATCH /api/channel-bindings/{id}` | 同上字段可选 | 改绑项目/平台/频道/话题/标签/团队；校验唯一性 |
+| `DELETE /api/channel-bindings/{id}` | — | 解除绑定 |
+
+广播事件：`project.created`、`project.updated`、`project.deleted`、`channel_binding.created`、`channel_binding.updated`、`channel_binding.deleted`。语义：同一外部频道/话题只绑一个项目；线程（`external_thread_id`）可精确到话题；具体任务 worktree 落入项目 `repo_path` 为后续迭代。
 
 ## 3. IM 互通（人 ↔ 人、人 ↔ 数字员工、数字员工 ↔ 数字员工）
 

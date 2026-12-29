@@ -17,6 +17,7 @@
 | 概览 | `#/overview` | 组织横幅、成员/部门/团队/IM 账号/任务/ACP Agent 统计、6 服务健康探针、Agent 池在线状态、最近任务 |
 | 组织架构 | `#/organization` | 编辑组织信息；部门树新增/编辑/删除；部门成员统计 |
 | 协作团队 | `#/teams` | 新建/编辑/归档/恢复/删除 Team；类型 `project|squad|temporary`；Mattermost Team ID 绑定；跨部门成员（人类 + 数字员工） |
+| 项目与频道 | `#/projects` | Project 仓库/默认分支/负责部门/协作团队/状态 CRUD；ChannelBinding 绑定/编辑/解绑（频道/话题、平台、项目、团队、外部 Team ID）；删除项目级联解绑 |
 | 成员与数字员工 | `#/members` | 搜索/部门/类型/状态筛选；新增/编辑/停用成员与数字员工；**IM 账号映射**（添加/停用/启用/解除；一成员一平台一账号） |
 | ACP Agents | `#/agents` | Agent 池（在线/不可用、默认 Agent、绑定数字员工）、AgentDefinition 角色表 |
 | 任务与运行 | `#/tasks` | orchestrator `/api/runtime` 任务列表（状态/工单/计划来源/节点进度/会话/创建时间） |
@@ -34,7 +35,7 @@
 | `GET /api/overview` | 聚合组织/部门/成员/团队/身份映射/Agents/任务/服务健康 |
 | `GET /api/tasks` | 归一化的任务列表（来源 orchestrator `/api/runtime`） |
 | `GET /api/runtime/agents` | 代理 orchestrator `/api/agents` |
-| `GET/POST /api/organization`、`/api/departments*`、`/api/teams*`、`/api/members/*`、`/api/identities*` | 代理 `im-service`（组织/部门/团队/成员/数字员工/IM 账号映射） |
+| `GET/POST /api/organization`、`/api/departments*`、`/api/teams*`、`/api/projects*`、`/api/channel-bindings*`、`/api/members/*`、`/api/identities*` | 代理 `im-service`（组织/部门/团队/项目/频道绑定/成员/数字员工/IM 账号映射） |
 
 数据权威存储仍在 `im-service` / `agent-orchestrator`；Admin Console 不另存一份，不做业务规则重复实现（校验由 im-service 统一返回 400 `{error}`，前端 toast 展示）。
 
@@ -69,7 +70,7 @@ pwsh scripts/start-all.ps1
 
 ## 后续
 
-- 项目/仓库与 Channel 绑定页、Skills/策略/审批收件箱/审计/用量；
+- Skills/策略/审批收件箱/审计/用量；
 - SSO/RBAC 与细粒度权限；
 - Mattermost Bot Account 自动开通（创建 Bot + 写 `MemberIdentity`）与飞书独立 Bot/App 身份适配；
 - 从 Admin Console 一键跳转 Mattermost DM；

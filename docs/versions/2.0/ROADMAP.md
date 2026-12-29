@@ -16,6 +16,7 @@
 - WebUI「组织与数字员工」弹窗（过渡）：组织信息、部门管理、成员目录、按部门/类型/关键词筛选、添加/编辑/停用成员、与任意成员发起单聊。
 - **协作团队（Team）**：`contracts::Team` + im-service `/api/teams` CRUD（`project|squad|temporary`、`active|archived`、`external_team_id`、`member_ids`），强制 Organization 1:N Team（非 Mattermost Team 1:1），持久化 journal/snapshot。
 - **IM 账号映射（MemberIdentity）**：`contracts::MemberIdentity` + im-service `/api/identities` CRUD；一个成员在每个 IM 平台仅一个账号（数字员工默认 Bot 账号）；扩展账号、重复外部账号均被拒绝；停用不删除历史。
+- **项目与频道绑定**：`contracts::Project`、`contracts::ChannelBinding` + im-service `/api/projects*`、`/api/channel-bindings*` CRUD；项目登记 `repo_path/default_branch/owner_department_id/team_id/status`，频道/话题绑定到项目（`provider/external_channel_id/external_thread_id/external_team_id/label`）；同一频道/话题仅能绑定一个项目；删除项目级联解除绑定。
 - **独立 Admin Console（`projects/admin-console`，`:8088`）**：不再依赖自研 WebUI 作为管理入口。
 
 ### 1.2 IM 互通（组织成员像同事一样沟通）
@@ -46,18 +47,19 @@
   - **概览**：组织信息、成员/部门/团队/IM 账号/任务/ACP Agent 统计、服务健康、最近任务；
   - **组织架构**：编辑组织名称/说明，部门树新增/编辑/删除、部门成员统计；
   - **协作团队**：Team 卡片（类型/状态/Mattermost Team 绑定/成员头像），新建/编辑/归档/删除，支持跨部门人类成员 + 数字员工；
+  - **项目与频道**：Project 列表（仓库路径/默认分支/负责部门/协作团队/状态/绑定频道），新建/编辑/归档/恢复/删除；ChannelBinding 表格与绑定弹窗（项目、平台、频道/话题 ID、显示名、外部 Team ID、协作团队），编辑/解绑；
   - **成员与数字员工**：搜索/部门/类型/状态筛选，新增/编辑/停用人类成员与数字员工（岗位、部门、上级、工号、ACP 后端、人设），**IM 账号**列与账号映射弹窗（添加/停用/启用/解除，一成员一平台一账号）；
   - **ACP Agents**：Agent 池在线状态、默认 Agent、绑定的数字员工、AgentDefinition 角色表；
   - **任务与运行**：来自 orchestrator `/api/runtime` 的任务列表（状态/工单/计划来源/节点进度/会话/创建时间）；
   - **系统状态**：6 个后端服务健康探针（im / orchestrator / artifact / gateway / bridge / workitem）与 Mattermost / H5 / IM WebUI 入口链接。
 - 体验：中性专业后台色板、暗/亮主题切换（localStorage）、响应式窄屏侧边栏、loading/empty/error 状态、toast、Esc 关闭弹窗、确认防误删、`ADMIN_CONSOLE_TOKEN` 令牌门（401 时浏览器提示输入），`/favicon.ico` 204。
 - 启动集成：`scripts/start-all.ps1` 新增 `admin-console` 服务（默认 `0.0.0.0:8088`，可通过 `ADMIN_CONSOLE_BIND`/`ADMIN_CONSOLE_TOKEN` 覆盖），`stop-all.ps1` 通过 `pids.json` 管理。
-- 实现截图：`docs/versions/2.0/assets/admin-console-overview.png`、`admin-console-members.png`、`admin-console-identity-modal.png`。
-- 说明：本轮为独立 Admin Console 的**可运行起步版**（组织/团队/成员/数字员工/账号映射 + 观测）；项目/仓库、Skills/策略、审计/用量、SSO/RBAC、Mattermost Bot 自动开通为后续迭代。
+- 实现截图：`docs/versions/2.0/assets/admin-console-overview.png`、`admin-console-members.png`、`admin-console-identity-modal.png`、`admin-console-projects.png`。
+- 说明：本轮 Admin Console 覆盖组织/部门/协作团队/项目与频道绑定/成员/数字员工/账号映射/Agents/任务/系统健康；Skills/策略、审批收件箱、审计/用量、SSO/RBAC、Mattermost Bot 自动开通为后续迭代。
 
 ### 1.6 验证
 
-- `cargo test -p im-service`：14 个测试通过（含组织/部门/数字员工生命周期、协作团队 CRUD 与持久化、MemberIdentity 一账号约束与持久化、数字员工互触发、agent-agent 单聊与停用拦截、旧多 Agent 路由更新）。
+- `cargo test -p im-service`：15 个测试通过（含组织/部门/数字员工生命周期、协作团队 CRUD 与持久化、MemberIdentity 一账号约束与持久化、Project 与 ChannelBinding 生命周期/级联/持久化、数字员工互触发、agent-agent 单聊与停用拦截、旧多 Agent 路由更新）。
 - `cargo test -p admin-console`：2 个测试通过（内嵌 SPA/健康检查；`ADMIN_CONSOLE_TOKEN` 令牌门）。
 - `cargo test --workspace`、`python projects/im-bridge/code/test_im_bridge.py`（17 tests）全部通过。
 - 真实运行栈验证（见下方“运行验证记录”）。
@@ -75,7 +77,7 @@
    - 产物预览/下载、DAG/trace/checks 展示。
 2. **Admin Console 专业化（独立骨架已落地，继续补齐）**
    - 已落地：独立 `projects/admin-console`（`:8088`）——概览/组织架构/协作团队/成员与数字员工/IM 账号映射/ACP Agents/任务与运行/系统状态；
-   - 待补齐：项目/仓库与 Channel 绑定、Skills/策略、审批收件箱、审计/用量、SSO/RBAC、Mattermost Bot 自动开通、单聊入口跳转；
+   - 待补齐：Skills/策略、审批收件箱、审计/用量、SSO/RBAC、Mattermost Bot 自动开通、单聊入口跳转；
    - 不再把自研 WebUI 当聊天 IM 继续堆功能。
 3. **项目/仓库绑定 + 每任务独立 git worktree + branch**
    - 增加 `Project{id, org_id, owner_department_id, repo_path, default_branch}` 与 `ChannelBinding`；
@@ -107,9 +109,10 @@
 - [x] 1.0 数据与 API 兼容；重启后组织/成员数据恢复。
 - [x] 1.0 文档归档、2.0 概念/设计/路线图文档齐全。
 - [x] 相关自动化测试与 workspace 测试通过。
-- [x] 独立 Admin Console 可完成组织/部门/协作团队/成员/数字员工/IM 账号映射的增删改查与停启用，并查看 Agent 池、任务与系统健康（Playwright 实测，无 console/page error）。
+- [x] 独立 Admin Console 可完成组织/部门/协作团队/项目与频道绑定/成员/数字员工/IM 账号映射的增删改查与停启用，并查看 Agent 池、任务与系统健康（Playwright 实测，无 console/page error）。
 - [x] 协作团队支持临时/项目/常设小组、跨部门成员、Mattermost Team ID 绑定与归档；Organization 与 Mattermost Team 非 1:1。
 - [x] 数字员工的 IM 账号映射服从“一个数字员工，一个账号”（每平台唯一）。
+- [x] 项目登记仓库/默认分支/负责部门/协作团队；Mattermost/飞书等频道或话题可绑定项目，同一频道/话题唯一绑定，删除项目级联解绑。
 
 ### 2.x 下一阶段验收
 

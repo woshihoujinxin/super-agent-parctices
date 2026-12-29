@@ -164,6 +164,101 @@ impl Default for MemberIdentity {
     }
 }
 
+/// Project / repository registry (2.0): a software-factory project owned by an
+/// organization, optionally attached to a collaboration team and department.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Project {
+    pub id: String,
+    pub org_id: String,
+    #[serde(default)]
+    pub team_id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// Local repo path or git URL (source of truth for task worktrees later).
+    #[serde(default)]
+    pub repo_path: String,
+    #[serde(default = "default_project_branch")]
+    pub default_branch: String,
+    #[serde(default)]
+    pub owner_department_id: Option<String>,
+    /// `active` | `archived`
+    #[serde(default = "default_project_status")]
+    pub status: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+fn default_project_branch() -> String {
+    "main".into()
+}
+
+fn default_project_status() -> String {
+    "active".into()
+}
+
+impl Default for Project {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            org_id: String::new(),
+            team_id: None,
+            name: String::new(),
+            description: String::new(),
+            repo_path: String::new(),
+            default_branch: default_project_branch(),
+            owner_department_id: None,
+            status: default_project_status(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+}
+
+/// Binding between an IM channel/thread and a Project (and optionally a Team).
+/// One external channel/thread maps to at most one project.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChannelBinding {
+    pub id: String,
+    pub project_id: String,
+    #[serde(default)]
+    pub team_id: Option<String>,
+    /// IM provider key: `mattermost` | `feishu` | `slack` | ...
+    #[serde(default = "default_binding_provider")]
+    pub provider: String,
+    pub external_channel_id: String,
+    #[serde(default)]
+    pub external_thread_id: String,
+    #[serde(default)]
+    pub external_team_id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+fn default_binding_provider() -> String {
+    "mattermost".into()
+}
+
+impl Default for ChannelBinding {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            project_id: String::new(),
+            team_id: None,
+            provider: default_binding_provider(),
+            external_channel_id: String::new(),
+            external_thread_id: String::new(),
+            external_team_id: String::new(),
+            label: String::new(),
+            created_at: String::new(),
+        }
+    }
+}
+
 /// Collaboration team (2.0): a temporary or standing squad/project team inside
 /// an organization. Mattermost Teams map to this entity — NOT to Organization.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -9,6 +9,7 @@
     page: "overview",
     membersFilter: { q: "", dept: "", kind: "", status: "" },
     teamsFilter: { q: "", kind: "", status: "" },
+    projectsFilter: { q: "", status: "" },
     tasksFilter: { q: "", state: "" },
     modal: null,
     modalBusy: false,
@@ -20,6 +21,7 @@
     tasks: { title: "任务与运行", crumb: "工作台 / 任务与运行" },
     organization: { title: "组织架构", crumb: "组织 / 组织架构" },
     teams: { title: "协作团队", crumb: "组织 / 协作团队" },
+    projects: { title: "项目与频道", crumb: "组织 / 项目与频道" },
     members: { title: "成员与数字员工", crumb: "组织 / 成员与数字员工" },
     agents: { title: "ACP Agents", crumb: "平台 / ACP Agents" },
     system: { title: "系统状态", crumb: "平台 / 系统状态" },
@@ -94,6 +96,29 @@
   }
   function identities() {
     return overview().identities || [];
+  }
+  function projects() {
+    return overview().projects || [];
+  }
+  function channelBindings() {
+    return overview().channel_bindings || [];
+  }
+  function teamName(id) {
+    if (!id) return "—";
+    const t = teams().find((x) => x.id === id);
+    return t ? t.name : "未知团队";
+  }
+  function projectName(id) {
+    const p = projects().find((x) => x.id === id);
+    return p ? p.name : "未知项目";
+  }
+  function bindingsForProject(projectId) {
+    return channelBindings().filter((b) => b.project_id === projectId);
+  }
+  function projectStatusPill(status) {
+    return String(status) === "archived"
+      ? '<span class="pill gray">已归档</span>'
+      : '<span class="pill green">启用中</span>';
   }
   function identitiesFor(memberId) {
     return identities().filter((i) => i.member_id === memberId);
@@ -219,7 +244,7 @@
       state.overview = data;
       state.lastError = "";
       updateChrome();
-      if (!silent || ["overview", "organization", "teams", "members", "agents", "system"].includes(state.page)) {
+      if (!silent || ["overview", "organization", "teams", "projects", "members", "agents", "system"].includes(state.page)) {
         renderCurrent();
       }
     } catch (err) {
@@ -257,6 +282,7 @@
     if (page === "overview") html += renderOverview();
     else if (page === "organization") html += renderOrganization();
     else if (page === "teams") html += renderTeams();
+    else if (page === "projects") html += renderProjects();
     else if (page === "members") html += renderMembers();
     else if (page === "agents") html += renderAgents();
     else if (page === "tasks") html += renderTasks();
@@ -339,7 +365,7 @@
       </section>
       <div class="stat-grid">
         <div class="stat-card accent"><div class="stat-label">组织成员</div><div class="stat-value">${all.length}</div><div class="stat-sub">人类 ${humans.length} · 数字员工 ${digital.length}${disabled.length ? ` · 停用 ${disabled.length}` : ""} · IM 账号 ${identities().length}</div></div>
-        <div class="stat-card"><div class="stat-label">组织与协作</div><div class="stat-value">${departments().length}<span style="font-size:14px;font-weight:600;color:var(--ink-faint)"> 部门</span></div><div class="stat-sub">协作团队 ${teams().length} 个（Org 1:N Team，非 Mattermost Team 1:1）</div></div>
+        <div class="stat-card"><div class="stat-label">组织与协作</div><div class="stat-value">${departments().length}<span style="font-size:14px;font-weight:600;color:var(--ink-faint)"> 部门</span></div><div class="stat-sub">协作团队 ${teams().length} · 项目 ${projects().length} · 频道绑定 ${channelBindings().length}（Org 1:N Team）</div></div>
         <div class="stat-card"><div class="stat-label">任务与运行</div><div class="stat-value">${Number(ts.total || 0)}</div><div class="stat-sub">近期运行中 ${running} · 状态：${esc(Object.entries(ts.states || {}).map(([k, v]) => `${taskStateLabel(k)} ${v}`).join(" / ") || "—")}</div></div>
         <div class="stat-card"><div class="stat-label">ACP Agents</div><div class="stat-value">${online.length}<span style="font-size:14px;font-weight:600;color:var(--ink-faint)"> / ${agentList.length} 在线</span></div><div class="stat-sub">默认：${esc(overview().default_agent || "—")}</div></div>
       </div>
@@ -485,6 +511,106 @@
         </div>
       </div>
       <div id="teams-cards" class="section-gap">${teamCardsHtml()}</div>`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Projects & channel bindings
+  // ---------------------------------------------------------------------------
+  function projectFiltered() {
+    const f = state.projectsFilter;
+    const q = f.q.trim().toLowerCase();
+    return projects().filter((p) => {
+      if (f.status && (p.status || "active") !== f.status) return false;
+      if (q) {
+        const hay = [p.name, p.description, p.repo_path, p.default_branch, p.id, p.owner_department_id ? deptName(p.owner_department_id) : "", p.team_id ? teamName(p.team_id) : ""]
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function projectRowsHtml() {
+    const list = projectFiltered();
+    if (!list.length) {
+      return '<tr><td colspan="6"><div class="empty"><strong>暂无项目</strong>点击「新建项目」登记仓库、默认分支、负责部门与协作团队；随后把 IM 频道绑定到项目。</div></td></tr>';
+    }
+    return list
+      .map((p) => {
+        const bindings = bindingsForProject(p.id);
+        const archived = p.status === "archived";
+        return `<tr>
+          <td><div class="cell-main">${esc(p.name)}${archived ? ' <span class="badge muted">已归档</span>' : ""}</div><div class="cell-sub">${esc(p.description || "—")}</div><div class="mono">${esc(p.id)}</div></td>
+          <td>${p.repo_path ? `<span class="mono">${esc(p.repo_path)}</span>` : '<span class="cell-sub">未设置仓库</span>'}<div class="cell-sub">默认分支 ${esc(p.default_branch || "main")}</div></td>
+          <td>${esc(p.owner_department_id ? deptName(p.owner_department_id) : "—")}<div class="cell-sub">${p.team_id ? `协作团队：${esc(teamName(p.team_id))}` : "未关联协作团队"}</div></td>
+          <td>${bindings.length ? bindings.map((b) => `<span class="identity-chip" title="${esc(b.external_channel_id)}">${esc(providerLabel(b.provider))} ${esc(b.label || b.external_channel_id)}</span>`).join(" ") : '<span class="pill gray">未绑定</span>'}</td>
+          <td>${projectStatusPill(p.status)}</td>
+          <td><div class="row-actions">
+            <button class="btn sm" data-action="edit-project" data-id="${esc(p.id)}">编辑</button>
+            <button class="btn sm" data-action="toggle-project" data-id="${esc(p.id)}">${archived ? "恢复" : "归档"}</button>
+            <button class="btn sm danger" data-action="delete-project" data-id="${esc(p.id)}">删除</button>
+          </div></td>
+        </tr>`;
+      })
+      .join("");
+  }
+
+  function bindingRowsHtml() {
+    const list = channelBindings();
+    if (!list.length) {
+      return '<tr><td colspan="6"><div class="empty"><strong>还没有频道绑定</strong>把 Mattermost 或飞书频道/话题绑定到项目，频道内任务将自动归属该项目。</div></td></tr>';
+    }
+    return list
+      .map(
+        (b) => `<tr>
+        <td><span class="cell-main">${esc(b.label || b.external_channel_id)}</span><div class="cell-sub mono">${esc(b.external_channel_id)}${b.external_thread_id ? ` / thread ${esc(b.external_thread_id)}` : ""}</div></td>
+        <td><span class="badge muted">${esc(providerLabel(b.provider))}</span></td>
+        <td><span class="cell-main">${esc(projectName(b.project_id))}</span></td>
+        <td>${esc(teamName(b.team_id))}</td>
+        <td class="mono">${esc(b.external_team_id || "—")}</td>
+        <td><div class="row-actions">
+          <button class="btn sm" data-action="edit-binding" data-id="${esc(b.id)}">编辑</button>
+          <button class="btn sm danger" data-action="delete-binding" data-id="${esc(b.id)}">解绑</button>
+        </div></td>
+      </tr>`
+      )
+      .join("");
+  }
+
+  function renderProjects() {
+    const f = state.projectsFilter;
+    return `
+      <div class="note-box"><strong>项目（Project）= 软件交付的仓库与上下文边界：</strong>登记 repo_path / 默认分支 / 负责部门 / 协作团队；<strong>频道绑定（ChannelBinding）</strong>把 Mattermost 或飞书频道/话题映射到项目，后续每任务 worktree、产物、权限与审计都归属该项目。一个频道/话题只能绑定一个项目。</div>
+      <div class="card" style="padding:14px 16px">
+        <div class="toolbar">
+          <input id="projects-search" class="input search" placeholder="搜索项目名称 / 说明 / 仓库路径 / 部门 / 团队" value="${esc(f.q)}" />
+          <select id="projects-status" class="input">
+            <option value="">全部状态</option>
+            <option value="active"${f.status === "active" ? " selected" : ""}>启用中</option>
+            <option value="archived"${f.status === "archived" ? " selected" : ""}>已归档</option>
+          </select>
+          <div class="spacer"></div>
+          <button class="btn primary" data-action="add-project">＋ 新建项目</button>
+        </div>
+        <div class="card-sub">共 ${projects().length} 个项目 · ${channelBindings().length} 个频道绑定；删除项目会同时解除其频道绑定</div>
+      </div>
+      <section class="card section-gap" style="padding-top:6px">
+        <div class="table-wrap"><table class="data">
+          <thead><tr><th>项目</th><th>仓库 / 默认分支</th><th>负责部门 / 协作团队</th><th>频道绑定</th><th>状态</th><th style="text-align:right">操作</th></tr></thead>
+          <tbody id="projects-tbody">${projectRowsHtml()}</tbody>
+        </table></div>
+      </section>
+      <section class="card section-gap">
+        <div class="card-head">
+          <div><div class="card-title">IM 频道绑定（ChannelBinding）</div><div class="card-sub">平台频道 / 话题 ↔ 项目；当前支持 Mattermost、飞书、Slack、Teams、企业微信、钉钉 key</div></div>
+          <button class="btn sm primary" data-action="add-binding"${projects().length ? "" : ' disabled title="请先创建项目"'}>＋ 绑定频道</button>
+        </div>
+        <div class="table-wrap"><table class="data">
+          <thead><tr><th>频道 / 话题</th><th>平台</th><th>绑定项目</th><th>协作团队</th><th>外部 Team ID</th><th style="text-align:right">操作</th></tr></thead>
+          <tbody>${bindingRowsHtml()}</tbody>
+        </table></div>
+      </section>`;
   }
 
   // ---------------------------------------------------------------------------
@@ -696,6 +822,7 @@
           <tr><td style="width:180px" class="cell-sub">Admin Console 后端</td><td><span class="mono">${esc(location.origin)}</span></td></tr>
           <tr><td class="cell-sub">组织</td><td>${esc(organization().name || "—")} <span class="mono">(${esc(organization().id || "—")})</span></td></tr>
           <tr><td class="cell-sub">成员 / 团队 / 部门</td><td>${members().length} 成员 · ${teams().length} 协作团队 · ${departments().length} 部门</td></tr>
+          <tr><td class="cell-sub">项目 / 频道绑定</td><td>${projects().length} 项目 · ${channelBindings().length} 频道绑定</td></tr>
           <tr><td class="cell-sub">数据源</td><td>im-service（组织/成员/团队）+ agent-orchestrator（Agents/任务）+ 各服务健康探针</td></tr>
         </tbody></table></div>
       </section>`;
@@ -735,6 +862,18 @@
         const el = $(id);
         if (el) el.onchange = update;
       });
+    }
+    const projectsSearch = $("projects-search");
+    if (projectsSearch) {
+      const update = () => {
+        state.projectsFilter.q = projectsSearch.value;
+        state.projectsFilter.status = $("projects-status").value;
+        const tbody = $("projects-tbody");
+        if (tbody) tbody.innerHTML = projectRowsHtml();
+      };
+      projectsSearch.oninput = update;
+      const statusSel = $("projects-status");
+      if (statusSel) statusSel.onchange = update;
     }
     const tasksSearch = $("tasks-search");
     if (tasksSearch) {
@@ -908,6 +1047,110 @@
         toast(isEdit ? "已保存协作团队" : "已创建协作团队", "success");
       },
     });
+  }
+
+  function openProjectModal(project) {
+    const isEdit = Boolean(project);
+    const p = project || { name: "", description: "", repo_path: "", default_branch: "main", owner_department_id: "", team_id: "", status: "active" };
+    openModal({
+      title: isEdit ? `编辑项目 · ${p.name}` : "新建项目",
+      sub: "项目 = 仓库 / 分支 / 负责部门 / 协作团队；后续任务 worktree 与产物归属该项目",
+      size: "lg",
+      submitLabel: isEdit ? "保存修改" : "创建项目",
+      body: `<div class="form-grid">
+          <div class="field"><label>项目名称</label><input class="input" name="name" maxlength="80" required value="${esc(p.name)}" placeholder="如：Super Agent 2.0" /></div>
+          <div class="field"><label>默认分支</label><input class="input" name="default_branch" maxlength="120" value="${esc(p.default_branch || "main")}" placeholder="main" /></div>
+          <div class="field full"><label>仓库路径 / Git URL</label><input class="input" name="repo_path" maxlength="500" value="${esc(p.repo_path)}" placeholder="如：C:/Users/woshi/RustroverProjects/super-agent-parctices 或 git@github.com:org/repo.git" /></div>
+          <div class="field"><label>负责部门</label><select class="input" name="owner_department_id"><option value="">不指定部门</option>${departments().map((d) => `<option value="${esc(d.id)}"${p.owner_department_id === d.id ? " selected" : ""}>${esc(d.name)}</option>`).join("")}</select></div>
+          <div class="field"><label>协作团队（可选）</label><select class="input" name="team_id"><option value="">不关联协作团队</option>${teams().map((t) => `<option value="${esc(t.id)}"${p.team_id === t.id ? " selected" : ""}>${esc(t.name)}</option>`).join("")}</select></div>
+          <div class="field"><label>状态</label><select class="input" name="status"><option value="active"${p.status !== "archived" ? " selected" : ""}>启用中</option><option value="archived"${p.status === "archived" ? " selected" : ""}>已归档</option></select></div>
+          <div class="field full"><label>项目说明</label><textarea class="input" name="description" maxlength="500" rows="2" placeholder="项目目标、范围与交付内容">${esc(p.description)}</textarea></div>
+        </div>`,
+      onSubmit: async (form) => {
+        const payload = formObject(form);
+        await api(isEdit ? `/api/projects/${encodeURIComponent(p.id)}` : "/api/projects", {
+          method: isEdit ? "PATCH" : "POST",
+          body: JSON.stringify(payload),
+        });
+        await loadOverview(true);
+        toast(isEdit ? "已保存项目" : "已创建项目", "success");
+      },
+    });
+  }
+
+  async function toggleProject(id) {
+    const p = projects().find((x) => x.id === id);
+    if (!p) return;
+    const next = p.status === "archived" ? "active" : "archived";
+    try {
+      await api(`/api/projects/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ status: next }) });
+      await loadOverview(true);
+      toast(`项目 ${p.name} 已${next === "archived" ? "归档" : "恢复"}`, "success");
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  async function deleteProject(id) {
+    const p = projects().find((x) => x.id === id);
+    if (!p) return;
+    const n = bindingsForProject(id).length;
+    if (!window.confirm(`确定删除项目「${p.name}」吗？${n ? `将同时解除 ${n} 个频道绑定。` : ""}`)) return;
+    try {
+      await api(`/api/projects/${encodeURIComponent(id)}`, { method: "DELETE" });
+      await loadOverview(true);
+      toast(`已删除项目 ${p.name}`, "success");
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  function openBindingModal(binding) {
+    const isEdit = Boolean(binding);
+    const list = projects();
+    if (!list.length) {
+      toast("请先创建项目，再绑定频道", "error");
+      return;
+    }
+    const b = binding || { project_id: list[0].id, provider: "mattermost", external_channel_id: "", external_thread_id: "", external_team_id: "", label: "", team_id: "" };
+    const providers = ["mattermost", "feishu", "slack", "teams", "wecom", "dingtalk"];
+    openModal({
+      title: isEdit ? "编辑频道绑定" : "绑定 IM 频道到项目",
+      sub: "一个平台频道/话题只能绑定一个项目；线程（thread）可选，用于把话题精确绑定到项目",
+      size: "lg",
+      submitLabel: isEdit ? "保存修改" : "创建绑定",
+      body: `<div class="form-grid">
+          <div class="field"><label>绑定项目</label><select class="input" name="project_id">${list.map((p) => `<option value="${esc(p.id)}"${b.project_id === p.id ? " selected" : ""}>${esc(p.name)}</option>`).join("")}</select></div>
+          <div class="field"><label>IM 平台</label><select class="input" name="provider">${providers.map((v) => `<option value="${v}"${b.provider === v ? " selected" : ""}>${esc(providerLabel(v))}</option>`).join("")}</select></div>
+          <div class="field"><label>频道 ID（Channel ID / chat_id）</label><input class="input" name="external_channel_id" maxlength="160" required value="${esc(b.external_channel_id)}" placeholder="如 Mattermost channel id / 飞书 chat_id" /></div>
+          <div class="field"><label>话题 / 线程 ID（可选）</label><input class="input" name="external_thread_id" maxlength="160" value="${esc(b.external_thread_id)}" placeholder="不填表示整个频道绑定项目" /></div>
+          <div class="field"><label>频道显示名（可选）</label><input class="input" name="label" maxlength="160" value="${esc(b.label)}" placeholder="如：#super-agent-dev" /></div>
+          <div class="field"><label>外部 Team / Space ID（可选）</label><input class="input" name="external_team_id" maxlength="160" value="${esc(b.external_team_id)}" placeholder="如 Mattermost Team ID" /></div>
+          <div class="field full"><label>协作团队（可选，默认继承项目团队）</label><select class="input" name="team_id"><option value="">继承项目团队</option>${teams().map((t) => `<option value="${esc(t.id)}"${b.team_id === t.id ? " selected" : ""}>${esc(t.name)}</option>`).join("")}</select></div>
+        </div>`,
+      onSubmit: async (form) => {
+        const payload = formObject(form);
+        await api(isEdit ? `/api/channel-bindings/${encodeURIComponent(b.id)}` : "/api/channel-bindings", {
+          method: isEdit ? "PATCH" : "POST",
+          body: JSON.stringify(payload),
+        });
+        await loadOverview(true);
+        toast(isEdit ? "已保存频道绑定" : "已绑定频道到项目", "success");
+      },
+    });
+  }
+
+  async function deleteBinding(id) {
+    const b = channelBindings().find((x) => x.id === id);
+    if (!b) return;
+    if (!window.confirm(`确定解除频道「${b.label || b.external_channel_id}」与项目「${projectName(b.project_id)}」的绑定吗？`)) return;
+    try {
+      await api(`/api/channel-bindings/${encodeURIComponent(id)}`, { method: "DELETE" });
+      await loadOverview(true);
+      toast("已解除频道绑定", "success");
+    } catch (err) {
+      toast(err.message, "error");
+    }
   }
 
   function openIdentityModal(member) {
@@ -1154,6 +1397,13 @@
     else if (action === "add-dept") openDeptModal(null);
     else if (action === "edit-dept") openDeptModal(departments().find((d) => d.id === id));
     else if (action === "delete-dept") deleteDept(id);
+    else if (action === "add-project") openProjectModal(null);
+    else if (action === "edit-project") openProjectModal(projects().find((p) => p.id === id));
+    else if (action === "toggle-project") toggleProject(id);
+    else if (action === "delete-project") deleteProject(id);
+    else if (action === "add-binding") openBindingModal(null);
+    else if (action === "edit-binding") openBindingModal(channelBindings().find((b) => b.id === id));
+    else if (action === "delete-binding") deleteBinding(id);
     else if (action === "add-team") openTeamModal(null);
     else if (action === "edit-team") openTeamModal(teams().find((t) => t.id === id));
     else if (action === "toggle-team") toggleTeam(id);
