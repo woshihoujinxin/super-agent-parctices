@@ -20,7 +20,7 @@ projects/web-client/code/
 
 ## 界面设计（参考 Mattermost × 飞书 H5）
 
-详见 [docs/UI-DESIGN.md](../../../docs/UI-DESIGN.md)，参考源码/观察素材在 [references/](../../../references/UI-REFERENCE.md)。
+详见 [../../../docs/versions/1.0/UI-DESIGN.md](../../../docs/versions/1.0/UI-DESIGN.md)，参考源码/观察素材在 [references/](../../../references/UI-REFERENCE.md)。
 
 - **统一**：主色 `#3370ff`、中性色 `#1f2329/#646a73/#8f959e`、边框 `#e4e7ec`、底色 `#f5f6f7`；白卡片 + 轻边框、带圆点状态药丸、蓝底主按钮、分段 Tab（运行实况三视图）、居中空状态；与 `projects/feishu-h5` 共用 token。
 - **桌面外壳（Mattermost 式）**：侧栏 280px（会话按「群聊 / 私信」分组）、会话列（头部标题 + 运行实况 + 工作台开关）、右侧工作台 368px；`#btn-workbench` 可在 ≥1281px 折叠工作台为两栏。
@@ -58,4 +58,4 @@ node scripts/ui-layout-check.mjs         # 响应式布局：桌面三栏折叠 
 # 运行实况专项（三视图/缩放/回放）另有浏览器自动化检查，生成 docs/assets/ui-08-replay.png
 ```
 
-> 修改 `code/web/*` 后 `im-service` 需要重新 `cargo build -p im-service` 才会嵌入新资源。截图见 `docs/assets/ui-11..16` 与 [docs/UI-DESIGN.md](../../../docs/UI-DESIGN.md)。
+> 修改 `code/web/*` 后 `im-service` 需要重新 `cargo build -p im-service` 才会嵌入新资源。截图见 `docs/assets/ui-11..16` 与 [../../../docs/versions/1.0/UI-DESIGN.md](../../../docs/versions/1.0/UI-DESIGN.md)。

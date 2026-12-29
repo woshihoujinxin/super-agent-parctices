@@ -2,7 +2,7 @@
 
 ## 定位
 
-**IM 网关 + Web 客户端托管 + 实时广播**（见 [IM 选型](../../../docs/IM-CLIENT-OPTIONS.md)）：
+**IM 网关 + Web 客户端托管 + 实时广播**（见 [IM 选型](../../../docs/versions/1.0/IM-CLIENT-OPTIONS.md)）：
 维护用户/会话/消息，识别哪些消息该唤起 Agent，把 Agent 的进度/交付卡片实时推到前端。
 它是「可替换的 IM 适配器参考实现」，Agent 编排/ACP 执行/共享上下文在 orchestrator、acp-gateway、acp-bridge，不在这里。
 

@@ -14,7 +14,7 @@
 - 节点详情新增「模型思考过程」折叠区（`details.thought-det`，展示 `live.acp.thought_text` / `output.thought_text`；仅有思考流且非空时显示）；
 - `<details>` 折叠区展开状态跨轮询保留（含思考过程）；API 鉴权失败时提示从飞书任务卡重新打开；
 - 卡片链接只指向飞书 H5 面板，不指向 Mattermost / 旧 WebUI。
-- 视觉 token 与 WebUI 统一（主色 `#3370ff`、正文 `#1f2329`、次级 `#646a73`、边框 `#e4e7ec`、底色 `#f5f6f7`、圆角/语义色），见 [docs/UI-DESIGN.md](../../../docs/UI-DESIGN.md)；参考素材在 [references/](../../../references/feishu-h5/README.md)。
+- 视觉 token 与 WebUI 统一（主色 `#3370ff`、正文 `#1f2329`、次级 `#646a73`、边框 `#e4e7ec`、底色 `#f5f6f7`、圆角/语义色），见 [../../../docs/versions/1.0/UI-DESIGN.md](../../../docs/versions/1.0/UI-DESIGN.md)；参考素材在 [references/](../../../references/feishu-h5/README.md)。
 
 ## 截图
 

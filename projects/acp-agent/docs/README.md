@@ -16,7 +16,7 @@
 ## 边界
 
 - 只依赖 `agent` 抽象、`contracts`、`reqwest`；不依赖 `acp-gateway` crate，不实现 ACP 协议/工作区/产物。
-- 端点/ACP 会话/长任务监督见 [docs/ACP-RUNTIME.md](../../../docs/ACP-RUNTIME.md)；调用上下文见 [docs/ARCHITECTURE.md](../../../docs/ARCHITECTURE.md) §7。
+- 端点/ACP 会话/长任务监督见 [../../../docs/versions/1.0/ACP-RUNTIME.md](../../../docs/versions/1.0/ACP-RUNTIME.md)；调用上下文见 [../../../docs/versions/1.0/ARCHITECTURE.md](../../../docs/versions/1.0/ARCHITECTURE.md) §7。
 
 ## 测试
 

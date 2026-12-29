@@ -1,6 +1,7 @@
 # 2.0 概念模型（CONCEPTS）
 
 > 目的：先把概念定义、关系、不变量讲清楚；后续代码、API、UI 都以此为准。
+> 软件工厂映射、目标架构、IM 插件集成与 UI 线框图见 [DESIGN.md](DESIGN.md)、[ARCHITECTURE.md](ARCHITECTURE.md)、[IM-INTEGRATION.md](IM-INTEGRATION.md)、[UI-UX.md](UI-UX.md)。
 
 ## 1. 核心概念
 

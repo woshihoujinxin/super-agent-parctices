@@ -1,6 +1,6 @@
 # 子项目索引
 
-核心架构与流程见 [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md)；上下文见 [docs/CONTEXT-LAYER.md](../docs/CONTEXT-LAYER.md)；ACP 后端见 [docs/ACP-RUNTIME.md](../docs/ACP-RUNTIME.md)；API/配置/持久化/验证见 [docs/SYSTEM-DESIGN.md](../docs/SYSTEM-DESIGN.md)。
+核心架构与流程见 [../docs/versions/1.0/ARCHITECTURE.md](../docs/versions/1.0/ARCHITECTURE.md)；上下文见 [../docs/versions/1.0/CONTEXT-LAYER.md](../docs/versions/1.0/CONTEXT-LAYER.md)；ACP 后端见 [../docs/versions/1.0/ACP-RUNTIME.md](../docs/versions/1.0/ACP-RUNTIME.md)；API/配置/持久化/验证见 [../docs/versions/1.0/SYSTEM-DESIGN.md](../docs/versions/1.0/SYSTEM-DESIGN.md)。
 
 | 层 | 子项目 | 形态/端口 | 职责（只列边界） |
 |---|---|---|---|
@@ -24,4 +24,4 @@
 
 `im-service :8081` → `agent-orchestrator :8082` → `acp-gateway :8085` → `acp-bridge :8086`，加 `artifact-service :8084`、`workitem-service :8087`。`agent`、`agent-context`、`acp-agent`、`contracts`、`web-client` 是库，不单独起进程。
 
-各服务数据目录、端口环境变量、启动与恢复命令见 [docs/SYSTEM-DESIGN.md](../docs/SYSTEM-DESIGN.md) §4–§6。
+各服务数据目录、端口环境变量、启动与恢复命令见 [../docs/versions/1.0/SYSTEM-DESIGN.md](../docs/versions/1.0/SYSTEM-DESIGN.md) §4–§6。

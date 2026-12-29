@@ -12,8 +12,8 @@ ACP v1 客户端桥 + 适配器注册表（`:8086`）：把本地 ACP 适配器�
 
 ## 端点与配置
 
-- HTTP 端点与 `AcpRunRequest/AcpRunResponse` 字段见 [docs/ACP-RUNTIME.md](../../../docs/ACP-RUNTIME.md) §2.2。
-- 环境变量总表见 [docs/SYSTEM-DESIGN.md](../../../docs/SYSTEM-DESIGN.md) §5（`BRIDGE_*`、`BRIDGE_AGENTS_CONFIG`、`MOCK_AGENT_DELAY_MS`、`ACP_OPENCODE_*` 等）。
+- HTTP 端点与 `AcpRunRequest/AcpRunResponse` 字段见 [../../../docs/versions/1.0/ACP-RUNTIME.md](../../../docs/versions/1.0/ACP-RUNTIME.md) §2.2。
+- 环境变量总表见 [../../../docs/versions/1.0/SYSTEM-DESIGN.md](../../../docs/versions/1.0/SYSTEM-DESIGN.md) §5（`BRIDGE_*`、`BRIDGE_AGENTS_CONFIG`、`MOCK_AGENT_DELAY_MS`、`ACP_OPENCODE_*` 等）。
 - 手工验证：`GET :8086/api/agents` 看适配器可用性；`GET :8086/api/acp/live` 看实时 ACP 会话。
 
 ## 测试

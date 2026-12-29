@@ -2,7 +2,8 @@
 
 > 版本：**2.0**（基于 1.0 / `v0.1.0-mvp`）
 > 日期：2026-12-28
-> 1.0 冻结归档：[../1.0/README.md](../1.0/README.md)
+> 1.0 文档归档（物理迁移，docs 根目录不再保留 1.0 副本）：[../1.0/README.md](../1.0/README.md)
+> 设计决策：**不自研 IM 客户端**；Mattermost 作为主 IM 宿主并通过官方插件嵌入 Super Agent，飞书/H5 作为外部/移动入口；独立 Admin Console 做组织与平台管理。
 > 本版本主题：**组织 + 人 + 数字员工统一管理，以及它们在 IM 中的互通**
 
 ## 为什么有 2.0
@@ -20,9 +21,14 @@
 
 | 文档 | 回答的问题 |
 |---|---|
+| **[DESIGN.md](DESIGN.md)** | **2.0 总体设计**：新型组织在软件上的映射、软件工厂模型、目标架构、关键流程、阶段计划、设计决策（ADR）与待决策问题；含 ER/流水线/架构/时序/状态机图 |
 | [CONCEPTS.md](CONCEPTS.md) | 2.0 的核心概念是什么？组织、部门、人、数字员工、成员、会话、任务、Agent、Workspace、Approval 怎么定义？有哪些不变量和边界？ |
-| [ORG-AND-DIGITAL-EMPLOYEE.md](ORG-AND-DIGITAL-EMPLOYEE.md) | 组织/部门/成员/数字员工的数据模型、API、WebUI、IM 互通规则（含防循环）、权限与兼容性怎么实现？ |
-| [ROADMAP.md](ROADMAP.md) | 1.0 → 2.0 做了什么；2.0 后续产品化路线（worktree、沙箱、审批、Skills/MCP、控制面）和验收标准是什么？ |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | 2.0 技术架构：组件职责、接口/事件、数据模型与持久化、worktree/PR 设计、隔离安全部署、兼容性与可观测性 |
+| [IM-INTEGRATION.md](IM-INTEGRATION.md) | **IM 集成设计**：为什么不自研 IM；Mattermost 主宿主 + 插件面；IM ↔ 组织概念映射；Provider 契约与能力矩阵；飞书/H5；后续 Slack/Teams/WeCom/钉钉 |
+| [UI-UX.md](UI-UX.md) | **界面设计**：Mattermost RHS 工作台 / 卡片 / 数字员工 Bot / 频道项目绑定；Admin Console 导航与线框；飞书/H5；设计系统与分期验收 |
+| [ORG-AND-DIGITAL-EMPLOYEE.md](ORG-AND-DIGITAL-EMPLOYEE.md) | 2.0 Phase-0 已实现的：组织/部门/成员/数字员工的数据模型、API、过渡 WebUI、IM 互通规则（含防循环）与兼容性 |
+| [ROADMAP.md](ROADMAP.md) | 1.0 → 2.0 已做与后续产品化路线（Mattermost 专业界面、worktree/沙箱/审批、Skills/MCP、控制面）和验收标准 |
+| [DIAGRAMS.md](DIAGRAMS.md) | 全部设计图（Mermaid 源 + 渲染 SVG）：组织/软件工厂/架构/时序/状态机/IM 集成/UI 地图 |
 
 ## 1.0 vs 2.0 对照
 

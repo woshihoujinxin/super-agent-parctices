@@ -45,7 +45,7 @@
 
 ## 我们的采用方式
 
-`docs/UI-DESIGN.md` 记录了与 Mattermost 参考的合并结论：**统一 token 与组件配方，不强行统一布局**。
+`../../docs/versions/1.0/UI-DESIGN.md` 记录了与 Mattermost 参考的合并结论：**统一 token 与组件配方，不强行统一布局**。
 
 - 主色统一为 `#3370ff`，中性色、语义色、圆角对齐上表；
 - WebUI 采用 Mattermost 式桌面三栏（侧栏 / 会话 / 工作台）+ 窄屏抽屉；

@@ -23,7 +23,7 @@
 ## 边界与细节
 
 - 不拥有权威共享上下文板（在 orchestrator），不依赖 gateway/orchestrator。
-- 数据模型、SPI、格式转换、注入路径、截断/安全约束、恢复顺序见 [docs/CONTEXT-LAYER.md](../../../docs/CONTEXT-LAYER.md)。
+- 数据模型、SPI、格式转换、注入路径、截断/安全约束、恢复顺序见 [../../../docs/versions/1.0/CONTEXT-LAYER.md](../../../docs/versions/1.0/CONTEXT-LAYER.md)。
 
 ## 测试
 

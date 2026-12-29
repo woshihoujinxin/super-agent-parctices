@@ -1,8 +1,9 @@
 # 2.0 产品化演进路线（ROADMAP）
 
-> 基线：1.0 MVP（tag `v0.1.0-mvp` / commit `79f8f8d`，文档已归档到 `docs/versions/1.0/`）
-> 本文定义 2.0 阶段做了什么、接下来按什么顺序做、怎么验收。
+> 基线：1.0 MVP（tag `v0.1.0-mvp` / commit `79f8f8d`，文档已**移入** `docs/versions/1.0/`，根 docs 不再保留副本）
 > 产品参考与取舍见 [1.0 归档的 PRODUCT-RESEARCH.md](../1.0/PRODUCT-RESEARCH.md)。
+> 2.0 总体设计/架构/IM 集成/UI 设计见 [DESIGN.md](DESIGN.md)、[ARCHITECTURE.md](ARCHITECTURE.md)、[IM-INTEGRATION.md](IM-INTEGRATION.md)、[UI-UX.md](UI-UX.md)。
+> 当前阶段：**设计先行**。本期先完成文档与概念基线，不急于扩自研 WebUI；UI 以 Mattermost 插件 + Admin Console 为目标。
 
 ## 1. 2.0 已交付（本期）
 
@@ -27,7 +28,15 @@
 - 2.0 文档：`docs/versions/2.0/{README,CONCEPTS,ORG-AND-DIGITAL-EMPLOYEE,ROADMAP}.md`。
 - 根 README / `docs/README.md` 指向当前 2.0 文档与 1.0 归档。
 
-### 1.4 验证
+### 1.4 2.0 设计文档（本期重点）
+
+- `DESIGN.md`：总体设计（组织映射 / 软件工厂 / 目标架构 / 流程 / 状态机 / ADR / 待决策）
+- `ARCHITECTURE.md`：技术架构（组件/接口/事件/数据/Worktree/隔离/部署/兼容/可观测）
+- `IM-INTEGRATION.md`：IM 集成设计（Mattermost 主宿主插件化；飞书/H5；Provider 契约；多 IM 演进）
+- `UI-UX.md`：界面设计（Mattermost RHS 工作台/卡片/Bot/项目绑定；Admin Console 线框；设计系统与验收）
+- 明确决策：**不自研 IM 客户端**；现有自研 WebUI 转为过渡 Admin/调试页；后续 UI 优先级放在 Mattermost 插件与 Admin Console。
+
+### 1.5 验证
 
 - `cargo test -p im-service`：包含组织/部门/数字员工生命周期、数字员工互触发、agent-agent 单聊与停用拦截、旧多 Agent 路由更新。
 - `cargo test --workspace`、`python projects/im-bridge/code/test_im_bridge.py` 全部通过。
@@ -37,21 +46,21 @@
 
 按 ROI 排序，沿用之前产品调研结论：**Mattermost 主入口 + 飞书/H5 + 后端 Worker 平台**，不重做桌面 IDE。
 
-### P0 — 组织/成员落地后的下一步（接下来 1–2 周）
+### P0 — 设计确认后的第一步（Mattermost 专业工作界面，先不重做 IM）
 
-1. **频道/线程绑定项目/仓库**
-   - 在 Organiztion/Project 层增加 `Project{id, org_id, owner_department_id, repo_path, default_branch}`；
-   - Mattermost 频道/线程 ↔ Project/Workspace 映射；
-   - 任务自动在项目 worktree 中执行。
-2. **每任务独立 git worktree + branch**
-   - Root 创建时按项目 repo 创建 worktree；产物带 diff / patch / PR 链接；
-   - 保留最近 N 个 worktree，支持归档/清理。
-3. **审批/待我处理（Needs you）**
-   - RHS 汇总：待验收、待回答、待权限确认、失败重试；
-   - 高风险命令/工作区外写入需要人工确认。
-4. **成员权限最小闭环**
-   - 先做成员级/会话级可见性：DM 私有、频道共享；与组织部门关联；
-   - 后续接 RBAC/SSO（OpenHands 控制面参考）。
+1. **Mattermost 插件升级（主界面）**
+   - RHS「Super Agent 工作台」：待我处理 / 任务 / 交付物；
+   - Approval/Needs you 卡片与按钮（验收/回答/权限/重试）；
+   - 数字员工 Bot 身份与目录映射；频道/线程绑定项目；
+   - 产物预览/下载、DAG/trace/checks 展示。
+2. **Admin Console 专业化**
+   - 以现有组织/数字员工管理页为过渡基础，重构为独立管理后台（组织/部门/成员/数字员工/项目/Skills/策略/审计/集成）；
+   - 不再把自研 WebUI 当聊天 IM 继续堆功能。
+3. **项目/仓库绑定 + 每任务独立 git worktree + branch**
+   - 增加 `Project{id, org_id, owner_department_id, repo_path, default_branch}` 与 `ChannelBinding`；
+   - Root 创建时按项目 repo 创建 worktree；产物带 diff / patch / PR 链接；保留/清理策略。
+4. **审批/待我处理（Needs you）与成员权限最小闭环**
+   - 高风险命令/工作区外写入人工确认；DM 私有、频道共享；与部门/角色关联，后续接 RBAC/SSO。
 
 ### P1 — 平台化
 

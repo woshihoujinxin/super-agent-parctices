@@ -16,9 +16,9 @@
 
 ## 对外接口与数据
 
-- 路由：`/api/triggers`、`/api/actions`、`/api/roots[/{id}[/tickets|/history]]`、`/api/agents`、`/api/contexts/{conversation_id}`、`/api/runtime`、`/health`；`/api/roots/{id}/history` 返回该 root 审计事件 + gateway 中 `request_ref==id` 的运行记录，供 Web 运行回放；字段与状态规则见 [docs/SYSTEM-DESIGN.md](../../../docs/SYSTEM-DESIGN.md) §2–§4。
+- 路由：`/api/triggers`、`/api/actions`、`/api/roots[/{id}[/tickets|/history]]`、`/api/agents`、`/api/contexts/{conversation_id}`、`/api/runtime`、`/health`；`/api/roots/{id}/history` 返回该 root 审计事件 + gateway 中 `request_ref==id` 的运行记录，供 Web 运行回放；字段与状态规则见 [../../../docs/versions/1.0/SYSTEM-DESIGN.md](../../../docs/versions/1.0/SYSTEM-DESIGN.md) §2–§4。
 - 执行链：只通过 `AgentRegistry.execute(hint, AgentJob)` 调 Agent；唯一装配后端为 `acp_agent::AcpAgent`（[acp-agent](../../acp-agent/docs/README.md)）；无本地 Planner/Worker 回退。
-- 上下文：权威存储在 orchestrator（`contexts.json` + root `shared_context` + `context_journal.jsonl`）；持久化/恢复顺序见 [docs/CONTEXT-LAYER.md](../../../docs/CONTEXT-LAYER.md) §3。
+- 上下文：权威存储在 orchestrator（`contexts.json` + root `shared_context` + `context_journal.jsonl`）；持久化/恢复顺序见 [../../../docs/versions/1.0/CONTEXT-LAYER.md](../../../docs/versions/1.0/CONTEXT-LAYER.md) §3。
 - 不负责：ACP 协议/工作区/prompt（gateway/bridge）；工单自身存储（workitem-service）；产物存储（artifact-service）。
 
 ## 测试

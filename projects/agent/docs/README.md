@@ -15,7 +15,7 @@
 
 - 只依赖 `contracts`、`serde`、`futures-util`；**不依赖** ACP/HTTP/文件系统/上下文存储。
 - 回退语义：只有 `execute` 返回 `Err`（或 outcome role 不匹配）才切到 fallback 链；`Ok(ExecuteResponse)` 的质量失败由应用层重试/返工处理。
-- 本实现（`projects/acp-agent`）见 [acp-agent docs](../../acp-agent/docs/README.md)；选择/回退规则与 `AgentRegistry` 在产品中的位置见 [docs/ARCHITECTURE.md](../../../docs/ARCHITECTURE.md) §7。
+- 本实现（`projects/acp-agent`）见 [acp-agent docs](../../acp-agent/docs/README.md)；选择/回退规则与 `AgentRegistry` 在产品中的位置见 [../../../docs/versions/1.0/ARCHITECTURE.md](../../../docs/versions/1.0/ARCHITECTURE.md) §7。
 
 ## 测试
 

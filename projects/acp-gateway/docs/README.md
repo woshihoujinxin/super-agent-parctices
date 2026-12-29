@@ -13,8 +13,8 @@ ACP driver 服务端（`:8085`）：执行 Planner/Worker 角色通道、注入�
 
 ## 关键机制（细节集中在 docs）
 
-- 端点、请求头、ACP 会话过程、产物/checks/部署规则、长任务空闲超时/软预算/硬上限/cancel/`RESUME_<key>.md` 续跑：见 [docs/ACP-RUNTIME.md](../../../docs/ACP-RUNTIME.md)。
-- 上下文注入点：gateway 在每次 job 前用 `agent-context` 读可选原生会话，写工作区 `AGENT_CONTEXT.md`（worker 在 snapshot 之前），并注入 prompt；`AGENT_CONTEXT.md` 与 `RESUME_*.md` 永不计入产物。详见 [docs/CONTEXT-LAYER.md](../../../docs/CONTEXT-LAYER.md) §5。
+- 端点、请求头、ACP 会话过程、产物/checks/部署规则、长任务空闲超时/软预算/硬上限/cancel/`RESUME_<key>.md` 续跑：见 [../../../docs/versions/1.0/ACP-RUNTIME.md](../../../docs/versions/1.0/ACP-RUNTIME.md)。
+- 上下文注入点：gateway 在每次 job 前用 `agent-context` 读可选原生会话，写工作区 `AGENT_CONTEXT.md`（worker 在 snapshot 之前），并注入 prompt；`AGENT_CONTEXT.md` 与 `RESUME_*.md` 永不计入产物。详见 [../../../docs/versions/1.0/CONTEXT-LAYER.md](../../../docs/versions/1.0/CONTEXT-LAYER.md) §5。
 - 不是 Agent 抽象的一部分：Agent 选择/回退在 orchestrator `AgentRegistry`；gateway 只按请求中的 `agent/model` 或环境默认值执行。
 - 数据：`GATEWAY_DATA_DIR`（`gateway-runs.jsonl`、`deployments.json`）与 `GATEWAY_WORKSPACE_ROOT/workspaces/<root_id>/`；启动时从 `gateway-runs.jsonl` 恢复最近 60 条历史记录到 `/api/live`（无流式细节，保留 agent/model/session/耗时/工具数）。
 

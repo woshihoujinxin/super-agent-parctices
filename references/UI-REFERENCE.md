@@ -1,6 +1,6 @@
 # UI 参考与统一决策：Mattermost × 飞书 H5
 
-> 2026-12-27。本文只记录**参考来源、可复用的模式、统一决策**；落地说明见 [docs/UI-DESIGN.md](../docs/UI-DESIGN.md)，具体实现见 `projects/web-client/code/web/` 与 `projects/feishu-h5/code/web/`。
+> 2026-12-27。本文只记录**参考来源、可复用的模式、统一决策**；落地说明见 [../docs/versions/1.0/UI-DESIGN.md](../docs/versions/1.0/UI-DESIGN.md)，具体实现见 `projects/web-client/code/web/` 与 `projects/feishu-h5/code/web/`。
 
 ## 参考源码（已下载到本目录）
 

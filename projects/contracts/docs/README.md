@@ -21,7 +21,7 @@
 
 ## 边界
 
-DTO 字段的完整 API 语义见 [docs/SYSTEM-DESIGN.md](../../../docs/SYSTEM-DESIGN.md) §2–§3；上下文模型见 [docs/CONTEXT-LAYER.md](../../../docs/CONTEXT-LAYER.md)。旧 `WORKER_RUNTIME_SPI`/`worker-runtime/v1` 已移除。
+DTO 字段的完整 API 语义见 [../../../docs/versions/1.0/SYSTEM-DESIGN.md](../../../docs/versions/1.0/SYSTEM-DESIGN.md) §2–§3；上下文模型见 [../../../docs/versions/1.0/CONTEXT-LAYER.md](../../../docs/versions/1.0/CONTEXT-LAYER.md)。旧 `WORKER_RUNTIME_SPI`/`worker-runtime/v1` 已移除。
 
 ## 测试
 

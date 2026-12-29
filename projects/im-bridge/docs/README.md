@@ -136,7 +136,7 @@ python projects/im-bridge/code/create_mattermost_bot.py `
 
 - 在 Mattermost 里 `@docs-writer` 或私聊它即可路由到该 persona；
 - 不 `@` 时，消息命中 `keywords` 正则也会自动分给它的交付卡（显式 @ 优先）；
-- **当前后端只有 `worker:opencode` 一个 Worker AgentDefinition**，新 bot 的交付仍由该 runtime 执行，bot 只是 IM 身份/persona；如需不同模型/适配器/人设真正执行，见 `docs/SYSTEM-DESIGN.md` 的 `ACP_AGENTS_CONFIG`（后端 AgentDefinition 层）。
+- **当前后端只有 `worker:opencode` 一个 Worker AgentDefinition**，新 bot 的交付仍由该 runtime 执行，bot 只是 IM 身份/persona；如需不同模型/适配器/人设真正执行，见 `../../../docs/versions/1.0/SYSTEM-DESIGN.md` 的 `ACP_AGENTS_CONFIG`（后端 AgentDefinition 层）。
 - 删除/停用：Mattermost System Console → Integrations → Bot Accounts 停用/删除，并从 config.json 的 `bots` 移除该 key 后重启 Bridge。
 
 ## Integration API（给 Mattermost 插件/其他 UI 用）

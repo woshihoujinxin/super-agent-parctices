@@ -8,17 +8,17 @@ Super Agent IM 的可运行工程实践：人在 IM 里提需求、看交付、�
 
 | 文档 | 回答的问题 | 你会看到什么 |
 |---|---|---|
-| **[docs/ARCHITECTURE.md](../../ARCHITECTURE.md)** | 系统有哪些角色/组件？它们怎么分层、怎么通信？Planner 和 Worker 具体怎么跑？ | 概念词典、静态分层图、进程/组件数据流图、**Planner 与 Worker 各自的组件数据流图和时序图**、失败/回退、验收状态机 |
-| **[docs/CONTEXT-LAYER.md](../../CONTEXT-LAYER.md)** | 上下文到底是什么？Planner/Worker/人怎么共享？原生会话怎么读、怎么转格式、怎么注入？ | `ContextEntry` 上下文板、`ContextAdapter`/`ContextBridge` SPI、原生格式表、注入时序、安全与恢复 |
-| **[docs/ACP-RUNTIME.md](../../ACP-RUNTIME.md)** | ACP 后端怎么接？gateway/bridge 暴露什么端点？worker 长任务、超时取消、断点续跑、产物、checks、部署怎么规则化？ | 端点表、ACP 会话过程、超时/取消/`RESUME`、`deploy.json` 部署监管、适配器启动 |
-| **[docs/SYSTEM-DESIGN.md](../../SYSTEM-DESIGN.md)** | 业务对象、状态机、完整 API、持久化防丢、配置项、启动/测试命令和验证证据是什么？ | 领域模型、状态机、API 参考、WAL/备份/恢复、环境变量表、验证记录 |
-| **[docs/BEST-PRACTICES.md](../../BEST-PRACTICES.md)** | 什么算“最佳”？Planner 如何决定拆不拆/怎么拆？上下文有哪些类型与怎么载入？ | `reply/confirm/act/plan` 四档执行模式与路由规则、过度拆分红线、拆分质量护栏与评估集、11 类上下文与按角色 `ContextPack`、SSH 探测案例复盘、路线图 |
+| **[docs/ARCHITECTURE.md](ARCHITECTURE.md)** | 系统有哪些角色/组件？它们怎么分层、怎么通信？Planner 和 Worker 具体怎么跑？ | 概念词典、静态分层图、进程/组件数据流图、**Planner 与 Worker 各自的组件数据流图和时序图**、失败/回退、验收状态机 |
+| **[docs/CONTEXT-LAYER.md](CONTEXT-LAYER.md)** | 上下文到底是什么？Planner/Worker/人怎么共享？原生会话怎么读、怎么转格式、怎么注入？ | `ContextEntry` 上下文板、`ContextAdapter`/`ContextBridge` SPI、原生格式表、注入时序、安全与恢复 |
+| **[docs/ACP-RUNTIME.md](ACP-RUNTIME.md)** | ACP 后端怎么接？gateway/bridge 暴露什么端点？worker 长任务、超时取消、断点续跑、产物、checks、部署怎么规则化？ | 端点表、ACP 会话过程、超时/取消/`RESUME`、`deploy.json` 部署监管、适配器启动 |
+| **[docs/SYSTEM-DESIGN.md](SYSTEM-DESIGN.md)** | 业务对象、状态机、完整 API、持久化防丢、配置项、启动/测试命令和验证证据是什么？ | 领域模型、状态机、API 参考、WAL/备份/恢复、环境变量表、验证记录 |
+| **[docs/BEST-PRACTICES.md](BEST-PRACTICES.md)** | 什么算“最佳”？Planner 如何决定拆不拆/怎么拆？上下文有哪些类型与怎么载入？ | `reply/confirm/act/plan` 四档执行模式与路由规则、过度拆分红线、拆分质量护栏与评估集、11 类上下文与按角色 `ContextPack`、SSH 探测案例复盘、路线图 |
 
-- IM UI 对比 POC（Mattermost vs Zulip，保留旧 WebUI 并行测试）：[docs/IM-POC.md](../../IM-POC.md)。
-- 产品参考调研（Orca / Slack Code / OpenHands / Copilot / Mattermost Agents 等，以及我们的取舍）：[docs/PRODUCT-RESEARCH.md](../../PRODUCT-RESEARCH.md)。
-- UI 设计统一方案（参考 Mattermost 与飞书 H5）：[docs/UI-DESIGN.md](../../UI-DESIGN.md)；参考源码/观察素材在 [references/](../../../references/README.md)。
+- IM UI 对比 POC（Mattermost vs Zulip，保留旧 WebUI 并行测试）：[docs/IM-POC.md](IM-POC.md)。
+- 产品参考调研（Orca / Slack Code / OpenHands / Copilot / Mattermost Agents 等，以及我们的取舍）：[docs/PRODUCT-RESEARCH.md](PRODUCT-RESEARCH.md)。
+- UI 设计统一方案（参考 Mattermost 与飞书 H5）：[docs/UI-DESIGN.md](UI-DESIGN.md)；参考源码/观察素材在 [references/](../../../references/README.md)。
 - 子项目分工与端口：[projects/README.md](../../../projects/README.md)；每个子项目 `projects/<name>/docs/README.md` 只写自己的边界和入口。
-- 历史/背景资料：[docs/VISION.md](../../VISION.md)、[docs/IM-CLIENT-OPTIONS.md](../../IM-CLIENT-OPTIONS.md)、[docs/SUPERAGENT-COMPARE.md](../../SUPERAGENT-COMPARE.md)、[docs/CONVENTIONS.md](../../CONVENTIONS.md)。
+- 历史/背景资料：[docs/VISION.md](VISION.md)、[docs/IM-CLIENT-OPTIONS.md](IM-CLIENT-OPTIONS.md)、[docs/SUPERAGENT-COMPARE.md](SUPERAGENT-COMPARE.md)、[docs/CONVENTIONS.md](CONVENTIONS.md)。
 
 ## 30 秒理解
 
@@ -32,7 +32,7 @@ orchestrator 记录共享上下文，把任务作为 AgentJob 交给 AgentRegist
 共享上下文回写 → 工单/产物/交付卡片 → 人工验收（auto / rule / human）
 ```
 
-几个容易混淆的概念先定清（完整定义见 [docs/ARCHITECTURE.md](../../ARCHITECTURE.md)）：
+几个容易混淆的概念先定清（完整定义见 [docs/ARCHITECTURE.md](ARCHITECTURE.md)）：
 
 - **Agent 是中心抽象，不是 Worker**；Planner 和 Worker 只是 `AgentJob` 的 role。
 - **ACP 是 Agent 的一种实现**（`projects/acp-agent` 的 Rust 类型 `AcpAgent`），不是抽象层；`acp-gateway`/`acp-bridge` 是 ACP driver；外部工具进程统一称 **ACP 适配器进程**，不再用大小写变体称呼两种东西。
@@ -146,7 +146,7 @@ pwsh scripts/start-all.ps1 -Fresh -ForceReset   # 仅在明确要清空默认数
 
 默认启动会加载多 Agent 配置；只有需要覆盖默认绑定或关闭多 Agent 时，才显式设置上面的环境变量（`-Deterministic` 仍强制使用 mock 适配器）。
 
-完整环境变量见 [docs/SYSTEM-DESIGN.md](../../SYSTEM-DESIGN.md) §5。
+完整环境变量见 [docs/SYSTEM-DESIGN.md](SYSTEM-DESIGN.md) §5。
 
 ## 子项目速查
 
@@ -177,8 +177,8 @@ pwsh scripts/start-all.ps1 -Fresh -ForceReset   # 仅在明确要清空默认数
 | `node scripts/ui-collab-check.mjs`（全新确定性栈） | **49 checks PASS**（添加同事/Agent、CSV 批量导入、**Agent 人设设置并写入 `RootWork.agent_instructions`**、群成员增删、`@` 成员弹层与过滤、`@` 人类不触发、`@` 多 Agent 各自派发与身份归属、自定义 Agent 单聊、390px 手机端人设/成员/@ 回归；截图 `ui-17..23`） |
 | `node scripts/ui-check.mjs` + `node scripts/ui-layout-check.mjs` | **39 + 25 checks PASS**（截图 `docs/assets/ui-01..07`、`ui-11..16`；覆盖运行实况三视图/回放、DAG 缩放拖拽与节点详情、桌面三栏折叠、平板抽屉、手机抽屉与全屏运行实况、无横向溢出/无 console error）；旧 `ui-08..10` 为专项检查/真实 opencode 运行截图 |
 | `node scripts/ws-check.mjs` | **PASS** |
-| `scripts/verify-todolist.ps1 -NoBuild`（真实 opencode，2026-12-27） | **76 checks PASS**（root `wi_99c4a76287a5`：6 节点 / 11 条依赖边 / 638s / 11 产物 / 自动部署 `http://127.0.0.1:18420/` 健康；Delivery 卡片带可点击部署链接；详见 [docs/SYSTEM-DESIGN.md](../../SYSTEM-DESIGN.md) §7.4） |
-| 多 Agent 真实 ACP 端到端（2026-12-27） | **opencode / dsh / codex / pi / zcode PASS**（planner+worker 固定同 Agent，均产出工作区文件）；**workbuddy PASS**（`WORKBUDDY_OK` + 同 session resume）；**claudecode PASS**（`claude-agent-acp@0.120.1`：`CLAUDE_ACP_OK` 单轮 + 同 session `CLAUDE_RESUME_OK`，`resume_mode=resume`，返回 301 字思考文本）；详见 [docs/SYSTEM-DESIGN.md](../../SYSTEM-DESIGN.md) §7.5 |
+| `scripts/verify-todolist.ps1 -NoBuild`（真实 opencode，2026-12-27） | **76 checks PASS**（root `wi_99c4a76287a5`：6 节点 / 11 条依赖边 / 638s / 11 产物 / 自动部署 `http://127.0.0.1:18420/` 健康；Delivery 卡片带可点击部署链接；详见 [docs/SYSTEM-DESIGN.md](SYSTEM-DESIGN.md) §7.4） |
+| 多 Agent 真实 ACP 端到端（2026-12-27） | **opencode / dsh / codex / pi / zcode PASS**（planner+worker 固定同 Agent，均产出工作区文件）；**workbuddy PASS**（`WORKBUDDY_OK` + 同 session resume）；**claudecode PASS**（`claude-agent-acp@0.120.1`：`CLAUDE_ACP_OK` 单轮 + 同 session `CLAUDE_RESUME_OK`，`resume_mode=resume`，返回 301 字思考文本）；详见 [docs/SYSTEM-DESIGN.md](SYSTEM-DESIGN.md) §7.5 |
 
 > 说明：85 个单测/静态检查是当前工作树最新结果（覆盖 WAL/重放、持久化恢复、运行实况三视图/重启历史恢复/运行回放、DAG 缩放/拖拽、Planner 四档决策 `reply/confirm/act/plan` 与 `act` 快速通道、依赖完整性校验/自动修复与 `max_parallel` 并行宽度提升、长任务超时取消续跑、`/api/runtime` 与 `/api/roots/{id}/history` 聚合、ACP 会话恢复、IM 成员/Agent 注册、CSV 批量导入、Agent 人设 PATCH 与 prompt 合并、@ 多 Agent 路由等）；端到端数字来自 2026-12-26 的基线运行，另有新一轮运行实况专项 UI 检查、响应式布局检查、协作能力/Agent 人设检查与真实 opencode 实测；完整日志在 `.run/`（不入库）。
 

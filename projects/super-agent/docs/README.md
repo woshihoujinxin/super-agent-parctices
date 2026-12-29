@@ -11,7 +11,7 @@ Super-Agent 理念的入口实现：人类只提供需求与验收产出物，�
 
 ## 当前状态
 
-本 crate 仅保留愿景常量与最小骨架；完整可运行系统由 `im-service` / `agent-orchestrator` / `acp-gateway` / `acp-bridge` / `workitem-service` / `artifact-service` + `agent` / `agent-context` / `acp-agent` 实现（见 [docs/ARCHITECTURE.md](../../../docs/ARCHITECTURE.md)）。
+本 crate 仅保留愿景常量与最小骨架；完整可运行系统由 `im-service` / `agent-orchestrator` / `acp-gateway` / `acp-bridge` / `workitem-service` / `artifact-service` + `agent` / `agent-context` / `acp-agent` 实现（见 [../../../docs/versions/1.0/ARCHITECTURE.md](../../../docs/versions/1.0/ARCHITECTURE.md)）。
 
 ## 目录
 
