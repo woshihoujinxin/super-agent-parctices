@@ -55,6 +55,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "admin-console"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "http-body-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower",
+ "tower-http",
+]
+
+[[package]]
 name = "agent-client-protocol"
 version = "5.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

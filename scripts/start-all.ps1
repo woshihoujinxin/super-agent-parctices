@@ -6,7 +6,8 @@ Starts the full Super Agent IM stack locally (ACP backend only):
   acp-gateway :8085 (ACP driver: planner + worker role channels, context injection),
   agent-orchestrator :8082 (Agent abstraction + planner/worker definitions + shared context,
                             DAG scheduler, ACP agents via acp-agent),
-  im-service :8081 (web client).
+  im-service :8081 (web client),
+  admin-console :8088 (独立 Admin Console 管理后台, 2.0).
 
 Planner and worker are both Agent jobs executed through the Agent abstraction
 (`projects/agent`); the concrete backend is ACP (`projects/acp-agent` ->
@@ -230,6 +231,8 @@ if (-not $lanIp) {
   } catch { $lanIp = $null }
 }
 $imBind = if ($env:IM_BIND) { $env:IM_BIND } else { "0.0.0.0:8081" }
+$adminBind = if ($env:ADMIN_CONSOLE_BIND) { $env:ADMIN_CONSOLE_BIND } else { "0.0.0.0:8088" }
+$adminPort = ($adminBind -split ":")[-1]
 $artifactBind = if ($env:ARTIFACT_BIND) { $env:ARTIFACT_BIND } else { "0.0.0.0:8084" }
 $artifactPort = ($artifactBind -split ":")[-1]
 $artifactPublicUrl = if ($env:ARTIFACT_PUBLIC_URL) {
@@ -305,6 +308,20 @@ $services = @(
       ORCHESTRATOR_URL = "http://127.0.0.1:8082"
       IM_TRIGGER_TIMEOUT_MS = "180000"
     }
+  },
+  @{
+    Name = "admin-console"
+    Health = "http://127.0.0.1:${adminPort}/health"
+    Env = @{
+      ADMIN_CONSOLE_BIND = $adminBind
+      IM_SERVICE_URL = "http://127.0.0.1:8081"
+      ORCHESTRATOR_URL = "http://127.0.0.1:8082"
+      ARTIFACT_URL = "http://127.0.0.1:8084"
+      GATEWAY_URL = "http://127.0.0.1:8085"
+      BRIDGE_URL = "http://127.0.0.1:8086"
+      WORKITEM_URL = "http://127.0.0.1:8087"
+      ADMIN_CONSOLE_TOKEN = if ($env:ADMIN_CONSOLE_TOKEN) { $env:ADMIN_CONSOLE_TOKEN } else { "" }
+    }
   }
 )
 
@@ -358,4 +375,6 @@ if ($agentIds) { Write-Host "[start-all] registered ACP agents: $agentIds" }
 if ($definitionIds) { Write-Host "[start-all] Agent definitions: $definitionIds" }
 Write-Host "[start-all] web client (local): http://127.0.0.1:8081"
 if ($lanIp) { Write-Host "[start-all] web client (LAN):   $webUrl" }
+Write-Host "[start-all] admin console (local): http://127.0.0.1:${adminPort}"
+if ($lanIp) { Write-Host "[start-all] admin console (LAN):   http://${lanIp}:${adminPort}" }
 Write-Host "[start-all] artifact public URL: $artifactPublicUrl"

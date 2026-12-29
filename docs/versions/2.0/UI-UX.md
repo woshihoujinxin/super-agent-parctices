@@ -200,6 +200,31 @@ Super Agent Admin
 - 组织树支持部门增删改、上级部门、查看人数；删除有成员/子部门的提示阻止。
 - 数字员工详情含能力矩阵（可用/vision/session/resume/登录状态），ACP 适配器来自 runtime `/api/agents` 与 bridge 能力探测；含 **IM 账号映射**（每个数字员工每个平台一个独立账号，如 Mattermost Bot Account / 飞书 Bot 身份，可查看/开通/停用）。
 - “单聊”动作：在 Mattermost 中打开/定位与数字员工的 DM（Admin Console 可生成链接或通过插件 API 创建 DM），方便“像找同事一样找数字员工”。
+
+### 5.3 已实现：独立 Admin Console（2026-12-29）
+
+代码：`projects/admin-console/`（Rust `axum` 服务 :8088 + 内嵌 SPA `web/{index.html,app.js,styles.css}`），`scripts/start-all.ps1` 已集成启动。设计基线已按「独立 Web 管理后台」落地，不依赖 Mattermost 的 System Console，也没有继续扩自研聊天 WebUI。
+
+**已上线页面**
+
+| 页面 | 路由 | 能力 |
+|---|---|---|
+| 概览 | `#/overview` | 组织横幅、成员/部门/团队/IM 账号/任务/ACP Agent 统计、6 个服务健康探针、ACP Agent 池在线状态、最近任务 |
+| 组织架构 | `#/organization` | 编辑组织信息；部门树新增/编辑/删除（含上级部门）；部门成员统计（人类/数字员工） |
+| 协作团队 | `#/teams` | Team 卡片（类型 `project/squad/temporary`、状态、Mattermost Team ID、成员头像）新建/编辑/归档/恢复/删除；跨部门成员勾选（人类 + 数字员工） |
+| 成员与数字员工 | `#/members` | 搜索/部门/类型/状态筛选；成员表（岗位、工号、上级、IM 账号 chips、状态）；新增/编辑/停用人类成员与数字员工；**账号映射弹窗**（添加/停用/启用/解除，一成员一平台一账号） |
+| ACP Agents | `#/agents` | Agent 池卡片（在线/不可用、默认 Agent、绑定的数字员工）、AgentDefinition 角色表 |
+| 任务与运行 | `#/tasks` | orchestrator `/api/runtime` 任务列表（状态、工单、计划来源、节点进度、会话、创建时间）+ 筛选/刷新 |
+| 系统状态 | `#/system` | 服务健康明细、Mattermost / IM WebUI / H5 / Artifact 入口链接、部署说明 |
+
+**实现要点**
+
+- 独立服务、独立端口与独立页面：`http://127.0.0.1:8088`（`ADMIN_CONSOLE_BIND` 默认 `0.0.0.0:8088`）；可选 `ADMIN_CONSOLE_TOKEN` 启用 API 令牌门（401 时前端提示输入，存 localStorage，`X-Admin-Token`）；静态资源始终可打开。
+- 后端只做代理/聚合：`/api/organization`、`/api/departments*`、`/api/teams*`、`/api/members/*`、`/api/identities*` → `im-service`；`/api/runtime/agents`、`/api/tasks` → `agent-orchestrator` / `/api/runtime`；`/api/overview` 并行探测 6 服务健康。数据权威仍在 im-service / orchestrator，Admin Console 不另存一份。
+- 设计语言：中性专业后台色板（深色侧栏 + 浅灰画布 + 白色卡片）、Inter/系统字体、`13.5px` 密度；暗/亮双主题（localStorage）；`1100px` 平板两列、`820px` 窄屏单列抽屉式侧栏；loading/empty/error 状态 + toast + 确认防误删 + Esc 关闭弹窗；`/favicon.ico` 204。
+- 截图：概览 `assets/admin-console-overview.png`；成员与 IM 账号映射 `assets/admin-console-members.png`；账号映射弹窗 `assets/admin-console-identity-modal.png`。
+
+**仍未做的（下一迭代）**：项目/仓库与 Channel 绑定页、Skills/策略/审批/审计/用量页、单聊入口跳转 Mattermost、Mattermost Bot 自动开通（当前为管理员录入 `MemberIdentity`）、SSO/RBAC 登录体系。
 - 审批/项目/审计等页面沿用同一布局规范（列表 + 筛选 + 详情抽屉 + 操作反馈）。
 
 ---
@@ -255,7 +280,7 @@ Super Agent Admin
 
 1. Mattermost 插件：RHS 升级三视图（待我处理/任务/交付物）+ 数字员工/项目信息 + 审批卡片；
 2. Mattermost 插件：频道项目绑定菜单/命令；数字员工 bot 映射（Admin Console 配置/自动创建，视 Mattermost API 权限）；
-3. Admin Console：组织/部门/成员/数字员工页专业化重构（基于现有 WebUI 页面迁移，不再继续做聊天 UI）；
+3. Admin Console：组织/部门/成员/数字员工页专业化重构（基于现有 WebUI 页面迁移，不再继续做聊天 UI）；**2026-12-29 已落地独立 Admin Console 骨架（`:8088`）**，见 §5.3；
 4. 飞书/H5： Approval/待我处理补齐。
 
 ### UI Phase 2

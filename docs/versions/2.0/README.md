@@ -35,8 +35,9 @@
 | 维度 | 1.0（MVP） | 2.0（本阶段） |
 |---|---|---|
 | 成员模型 | `User{id,name,kind:human\|agent,title,acp_agent,instructions}` | `Member` 统一成员：新增 `org_id/department_id/manager_id/employee_no/status`；数字员工=组织一等成员 |
-| 组织 | 无 | `Organization` + `Department`（支持 `parent_id` 树形） |
-| 组织管理 | 无 | 组织信息、部门增删改、成员/数字员工新增/编辑/停用/启用 |
+| 组织 | 无 | `Organization` + `Department`（支持 `parent_id` 树形）+ `Team`（协作团队，Organization 1:N，Mattermost Team 映射） |
+| 数字员工身份 | 共享 IM bot/卡片署名 | **一个数字员工一个账号**：`MemberIdentity(member_id, provider, external_account_id, account_type)`，每平台唯一 |
+| 组织管理 | 无 | 独立 Admin Console（`:8088`）：组织信息、部门增删改、协作团队、成员/数字员工、IM 账号映射 |
 | IM 互通 | 人类 ↔ 数字员工；数字员工消息不触发其他 Agent | 人类 ↔ 人类、人类 ↔ 数字员工、**数字员工 ↔ 数字员工**（明确 @ 或单聊触发）；停用成员不触发 |
 | 管理器 | 手改配置/API | WebUI「组织与数字员工」管理面板 + 对应 REST API |
 | 防循环 | 数字员工不能作为触发源 | 数字员工消息只触发被 @ 的其他数字员工/单聊对方；不触发自己；Agent 任务反馈（卡片/结果）不自动再触发；后续可加链深/速率限制 |
@@ -56,8 +57,10 @@
 - 代码位置：
   - 数据契约：`projects/contracts/code/src/lib.rs`
   - IM 服务/组织 API/数据持久化/IM 触发规则：`projects/im-service/code/src/lib.rs`
-  - WebUI「组织与数字员工」：`projects/web-client/code/web/{index.html,app.js,styles.css}`
+  - 过渡 WebUI「组织与数字员工」：`projects/web-client/code/web/{index.html,app.js,styles.css}`
+  - **独立 Admin Console**（`:8088`）：`projects/admin-console/code/src/lib.rs` + `web/{index.html,app.js,styles.css}`（概览/组织架构/协作团队/成员与数字员工/IM 账号映射/ACP Agents/任务与运行/系统状态）
 - 测试：
-  - `im-service` 新增 `organization_departments_and_digital_employee_lifecycle`、`digital_employees_can_trigger_each_other_via_im_mentions_and_dm`、`im_api_allows_agent_agent_dm_and_message_but_blocks_disabled_sender`
+  - `im-service` 新增 `organization_departments_and_digital_employee_lifecycle`、`teams_belong_to_organization_and_support_members_archive_delete`、`member_identities_enforce_one_account_per_platform_and_persist`、`digital_employees_can_trigger_each_other_via_im_mentions_and_dm`、`im_api_allows_agent_agent_dm_and_message_but_blocks_disabled_sender`
+  - `admin-console`：`serves_health_and_embedded_spa`、`token_gate_protects_api_when_configured`；Playwright 覆盖团队创建/归档/删除、成员筛选、IM 账号映射添加/停用/启用/解除，零 console/page error
   - 既有 `multi_agent_mentions_and_direct_agent_routing` 已更新为 2.0 语义（数字员工可 @ 其他数字员工、不能 @ 自己）
   - 详见 [ROADMAP.md](ROADMAP.md) 的验证记录。

@@ -114,6 +114,105 @@ impl Default for Organization {
     }
 }
 
+/// Platform account mapping (2.0): one member (human or digital employee) maps
+/// to one independent account per IM provider. One digital employee = one bot
+/// account on Mattermost (never a shared bot masquerading as multiple members).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemberIdentity {
+    pub id: String,
+    pub member_id: String,
+    /// IM provider key: `mattermost` | `feishu` | `slack` | `teams` | `wecom` | `dingtalk` | ...
+    pub provider: String,
+    /// External account id on that platform (e.g. Mattermost bot user id / username).
+    pub external_account_id: String,
+    /// `bot` for digital employees; `user` for humans.
+    #[serde(default = "default_identity_account_type")]
+    pub account_type: String,
+    /// Display handle / username shown in the admin console.
+    #[serde(default)]
+    pub display_name: String,
+    /// `active` | `disabled`
+    #[serde(default = "default_identity_status")]
+    pub status: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+fn default_identity_account_type() -> String {
+    "bot".into()
+}
+
+fn default_identity_status() -> String {
+    "active".into()
+}
+
+impl Default for MemberIdentity {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            member_id: String::new(),
+            provider: String::new(),
+            external_account_id: String::new(),
+            account_type: default_identity_account_type(),
+            display_name: String::new(),
+            status: default_identity_status(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+}
+
+/// Collaboration team (2.0): a temporary or standing squad/project team inside
+/// an organization. Mattermost Teams map to this entity — NOT to Organization.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Team {
+    pub id: String,
+    pub org_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub purpose: String,
+    /// `project` | `squad` | `temporary`
+    #[serde(default = "default_team_kind")]
+    pub kind: String,
+    /// `active` | `archived`
+    #[serde(default = "default_team_status")]
+    pub status: String,
+    /// External IM team id (e.g. Mattermost team id) when bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_team_id: Option<String>,
+    /// Member ids (humans + digital employees) in this collaboration team.
+    #[serde(default)]
+    pub member_ids: Vec<String>,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+fn default_team_kind() -> String {
+    "squad".into()
+}
+
+fn default_team_status() -> String {
+    "active".into()
+}
+
+impl Default for Team {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            org_id: String::new(),
+            name: String::new(),
+            purpose: String::new(),
+            kind: default_team_kind(),
+            status: default_team_status(),
+            external_team_id: None,
+            member_ids: Vec::new(),
+            created_at: String::new(),
+        }
+    }
+}
+
 /// Department / team node inside an organization. `parent_id` allows a tree.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct Department {

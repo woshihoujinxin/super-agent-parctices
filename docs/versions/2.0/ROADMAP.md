@@ -3,7 +3,7 @@
 > 基线：1.0 MVP（tag `v0.1.0-mvp` / commit `79f8f8d`，文档已**移入** `docs/versions/1.0/`，根 docs 不再保留副本）
 > 产品参考与取舍见 [1.0 归档的 PRODUCT-RESEARCH.md](../1.0/PRODUCT-RESEARCH.md)。
 > 2.0 总体设计/架构/IM 集成/UI 设计见 [DESIGN.md](DESIGN.md)、[ARCHITECTURE.md](ARCHITECTURE.md)、[IM-INTEGRATION.md](IM-INTEGRATION.md)、[UI-UX.md](UI-UX.md)。
-> 当前阶段：**设计先行**。本期先完成文档与概念基线，不急于扩自研 WebUI；UI 以 Mattermost 插件 + Admin Console 为目标。
+> 当前阶段：**设计与独立控制面起步**。2.0 设计基线与确认决策已落文档；独立 Admin Console（`projects/admin-console`，`:8088`）已作为独立 Web 管理后台落地并接入运行栈；下一步按 P0 推进 Mattermost 插件 RHS 与项目/worktree 绑定。
 
 ## 1. 2.0 已交付（本期）
 
@@ -13,7 +13,10 @@
 - 默认组织与部门初始化、旧数据自动迁移补齐。
 - REST API：组织信息、部门 CRUD、人类成员/数字员工创建、通用成员编辑（岗位/部门/上级/工号/状态/ACP/人设）、停用/启用。
 - 持久化：组织/部门事件写入 journal + snapshot，重载可恢复。
-- WebUI「组织与数字员工」弹窗：组织信息、部门管理、成员目录、按部门/类型/关键词筛选、添加/编辑/停用成员、与任意成员发起单聊。
+- WebUI「组织与数字员工」弹窗（过渡）：组织信息、部门管理、成员目录、按部门/类型/关键词筛选、添加/编辑/停用成员、与任意成员发起单聊。
+- **协作团队（Team）**：`contracts::Team` + im-service `/api/teams` CRUD（`project|squad|temporary`、`active|archived`、`external_team_id`、`member_ids`），强制 Organization 1:N Team（非 Mattermost Team 1:1），持久化 journal/snapshot。
+- **IM 账号映射（MemberIdentity）**：`contracts::MemberIdentity` + im-service `/api/identities` CRUD；一个成员在每个 IM 平台仅一个账号（数字员工默认 Bot 账号）；扩展账号、重复外部账号均被拒绝；停用不删除历史。
+- **独立 Admin Console（`projects/admin-console`，`:8088`）**：不再依赖自研 WebUI 作为管理入口。
 
 ### 1.2 IM 互通（组织成员像同事一样沟通）
 
@@ -36,10 +39,27 @@
 - `UI-UX.md`：界面设计（Mattermost RHS 工作台/卡片/Bot/项目绑定；Admin Console 线框；设计系统与验收）
 - 明确决策：**不自研 IM 客户端**；现有自研 WebUI 转为过渡 Admin/调试页；后续 UI 优先级放在 Mattermost 插件与 Admin Console。
 
-### 1.5 验证
+### 1.5 独立 Admin Console（2026-12-29 已落地）
 
-- `cargo test -p im-service`：包含组织/部门/数字员工生命周期、数字员工互触发、agent-agent 单聊与停用拦截、旧多 Agent 路由更新。
-- `cargo test --workspace`、`python projects/im-bridge/code/test_im_bridge.py` 全部通过。
+- 新建独立 Rust 服务 `projects/admin-console`（axum，`:8088`，`ADMIN_CONSOLE_BIND` / 可选 `ADMIN_CONSOLE_TOKEN`），内嵌 SPA（`index.html/app.js/styles.css`），不修改/不 fork Mattermost；通过 HTTP 代理复用 `im-service` 与 `agent-orchestrator` API，探测各服务 `/health`。
+- 页面与功能：
+  - **概览**：组织信息、成员/部门/团队/IM 账号/任务/ACP Agent 统计、服务健康、最近任务；
+  - **组织架构**：编辑组织名称/说明，部门树新增/编辑/删除、部门成员统计；
+  - **协作团队**：Team 卡片（类型/状态/Mattermost Team 绑定/成员头像），新建/编辑/归档/删除，支持跨部门人类成员 + 数字员工；
+  - **成员与数字员工**：搜索/部门/类型/状态筛选，新增/编辑/停用人类成员与数字员工（岗位、部门、上级、工号、ACP 后端、人设），**IM 账号**列与账号映射弹窗（添加/停用/启用/解除，一成员一平台一账号）；
+  - **ACP Agents**：Agent 池在线状态、默认 Agent、绑定的数字员工、AgentDefinition 角色表；
+  - **任务与运行**：来自 orchestrator `/api/runtime` 的任务列表（状态/工单/计划来源/节点进度/会话/创建时间）；
+  - **系统状态**：6 个后端服务健康探针（im / orchestrator / artifact / gateway / bridge / workitem）与 Mattermost / H5 / IM WebUI 入口链接。
+- 体验：中性专业后台色板、暗/亮主题切换（localStorage）、响应式窄屏侧边栏、loading/empty/error 状态、toast、Esc 关闭弹窗、确认防误删、`ADMIN_CONSOLE_TOKEN` 令牌门（401 时浏览器提示输入），`/favicon.ico` 204。
+- 启动集成：`scripts/start-all.ps1` 新增 `admin-console` 服务（默认 `0.0.0.0:8088`，可通过 `ADMIN_CONSOLE_BIND`/`ADMIN_CONSOLE_TOKEN` 覆盖），`stop-all.ps1` 通过 `pids.json` 管理。
+- 实现截图：`docs/versions/2.0/assets/admin-console-overview.png`、`admin-console-members.png`、`admin-console-identity-modal.png`。
+- 说明：本轮为独立 Admin Console 的**可运行起步版**（组织/团队/成员/数字员工/账号映射 + 观测）；项目/仓库、Skills/策略、审计/用量、SSO/RBAC、Mattermost Bot 自动开通为后续迭代。
+
+### 1.6 验证
+
+- `cargo test -p im-service`：14 个测试通过（含组织/部门/数字员工生命周期、协作团队 CRUD 与持久化、MemberIdentity 一账号约束与持久化、数字员工互触发、agent-agent 单聊与停用拦截、旧多 Agent 路由更新）。
+- `cargo test -p admin-console`：2 个测试通过（内嵌 SPA/健康检查；`ADMIN_CONSOLE_TOKEN` 令牌门）。
+- `cargo test --workspace`、`python projects/im-bridge/code/test_im_bridge.py`（17 tests）全部通过。
 - 真实运行栈验证（见下方“运行验证记录”）。
 
 ## 2. 后续产品化路线（2.x）
@@ -53,8 +73,9 @@
    - Approval/Needs you 卡片与按钮（验收/回答/权限/重试）；
    - 数字员工 Bot 身份与目录映射；频道/线程绑定项目；
    - 产物预览/下载、DAG/trace/checks 展示。
-2. **Admin Console 专业化**
-   - 以现有组织/数字员工管理页为过渡基础，重构为独立管理后台（组织/部门/成员/数字员工/项目/Skills/策略/审计/集成）；
+2. **Admin Console 专业化（独立骨架已落地，继续补齐）**
+   - 已落地：独立 `projects/admin-console`（`:8088`）——概览/组织架构/协作团队/成员与数字员工/IM 账号映射/ACP Agents/任务与运行/系统状态；
+   - 待补齐：项目/仓库与 Channel 绑定、Skills/策略、审批收件箱、审计/用量、SSO/RBAC、Mattermost Bot 自动开通、单聊入口跳转；
    - 不再把自研 WebUI 当聊天 IM 继续堆功能。
 3. **项目/仓库绑定 + 每任务独立 git worktree + branch**
    - 增加 `Project{id, org_id, owner_department_id, repo_path, default_branch}` 与 `ChannelBinding`；
@@ -86,9 +107,13 @@
 - [x] 1.0 数据与 API 兼容；重启后组织/成员数据恢复。
 - [x] 1.0 文档归档、2.0 概念/设计/路线图文档齐全。
 - [x] 相关自动化测试与 workspace 测试通过。
+- [x] 独立 Admin Console 可完成组织/部门/协作团队/成员/数字员工/IM 账号映射的增删改查与停启用，并查看 Agent 池、任务与系统健康（Playwright 实测，无 console/page error）。
+- [x] 协作团队支持临时/项目/常设小组、跨部门成员、Mattermost Team ID 绑定与归档；Organization 与 Mattermost Team 非 1:1。
+- [x] 数字员工的 IM 账号映射服从“一个数字员工，一个账号”（每平台唯一）。
 
 ### 2.x 下一阶段验收
 
+- [ ] Mattermost 插件 RHS 三视图（待我处理/任务/交付物）与频道项目绑定上线；数字员工以独立 Bot 账号出现在频道/DM。
 - [ ] 在 Mattermost 频道绑定项目后，任务自动创建 worktree，完成后 RHS/卡片可看 diff 并下载补丁/PR 链接。
 - [ ] 数字员工停用/跨部门/会话权限符合组织规则；未授权成员不能触发或查看。
 - [ ] 审批中心能处理至少 4 类人工动作（验收、回答、权限、重试）并写审计。

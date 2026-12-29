@@ -1,6 +1,6 @@
 # 2.0 组织、人与数字员工管理（设计 + 实现说明）
 
-> 对应代码：`projects/contracts/code/src/lib.rs`、`projects/im-service/code/src/lib.rs`、`projects/web-client/code/web/`。
+> 对应代码：`projects/contracts/code/src/lib.rs`、`projects/im-service/code/src/lib.rs`、`projects/web-client/code/web/`（过渡 WebUI）、`projects/admin-console/`（独立 Admin Console）。
 
 ## 1. 数据模型与持久化
 
@@ -27,6 +27,28 @@ pub struct User {
 
 pub struct Organization { pub id, pub name, pub description, pub created_at }
 pub struct Department { pub id, pub org_id, pub name, pub parent_id: Option<String>, pub description, pub created_at }
+
+// 协作团队（Organization 1:N Team；Mattermost Team 映射到这里，不是 Organization）
+pub struct Team {
+    pub id: String, pub org_id: String, pub name: String,
+    pub purpose: String,
+    pub kind: String,              // "project" | "squad" | "temporary"
+    pub status: String,            // "active" | "archived"
+    pub external_team_id: Option<String>, // 绑定的 Mattermost Team ID
+    pub member_ids: Vec<String>,   // 可跨部门：人类成员 + 数字员工
+    pub created_at: String,
+}
+
+// 平台账号映射（一个数字员工在每个 IM 平台一个独立账号，不共享 bot）
+pub struct MemberIdentity {
+    pub id: String, pub member_id: String,
+    pub provider: String,              // mattermost | feishu | slack | teams | wecom | dingtalk
+    pub external_account_id: String,   // Bot user id / username / open_id
+    pub account_type: String,          // "bot" | "user"（数字员工默认 bot）
+    pub display_name: String,
+    pub status: String,                // "active" | "disabled"
+    pub created_at: String, pub updated_at: String,
+}
 ```
 
 新增字段全部带 `#[serde(default)]`，1.0 的 `state.json` / API 调用方可以无缝加载。
@@ -38,9 +60,11 @@ pub struct Department { pub id, pub org_id, pub name, pub parent_id: Option<Stri
 ```rust
 organization: Organization,     // #[serde(default)] 默认 org_default
 departments: Vec<Department>,   // #[serde(default)] 空时自动补默认 4 个部门
+teams: Vec<Team>,               // #[serde(default)] 协作团队
+identities: Vec<MemberIdentity>,// #[serde(default)] IM 账号映射
 ```
 
-- 所有变更写入 `journal.jsonl`（新增 `organization` / `department` / `department_removed` 事件），再原子写 `state.json` + `.bak`；
+- 所有变更写入 `journal.jsonl`（新增 `organization` / `department` / `department_removed` / `team` / `team_removed` / `identity` / `identity_removed` 事件），再原子写 `state.json` + `.bak`；
 - 重启/回放时：旧数据没有组织字段 → `ensure_org_defaults()` 自动补齐默认组织、部门与成员归属；
 - 1.0 已有成员自动迁移：
   - 所有 `kind=agent`（含 `u_agent`、自定义 Agent）→ `dept_digital`（数字员工部），`org_default`；
@@ -75,6 +99,28 @@ departments: Vec<Department>,   // #[serde(default)] 空时自动补默认 4 个
 
 广播事件：`user.created`、`user.updated`。
 校验错误：未知部门（`unknown department: id`）、未知上级、自己是自己上级、重复名字、非法状态、停用成员发消息等均返回 400 + `{error}`。
+
+### 2.3 协作团队（Team）
+
+| 方法/路径 | 请求 | 说明 |
+|---|---|---|
+| `GET /api/teams` | — | `{teams:[...]}`；`GET /api/bootstrap` 也返回 `teams` |
+| `POST /api/teams` | `{name, purpose?, kind?, status?, external_team_id?, member_ids?}` | 创建协作团队；`name` 必填且唯一（≤80 字）；`kind` 默认 `squad`，允许 `project|squad|temporary`；`member_ids` 必须是已存在成员 |
+| `PATCH /api/teams/{id}` | 同上字段均可选 | 改名/改说明/改类型/归档(`status=archived`)/更新成员与 Mattermost Team 绑定 |
+| `DELETE /api/teams/{id}` | — | 删除协作团队（不影响成员的人事归属） |
+
+广播事件：`team.created`、`team.updated`、`team.deleted`。语义：Organization 1:N Team；成员在组织/部门只有一个归属，Team 只是 `member_ids` 协作关系。
+
+### 2.4 IM 账号映射（MemberIdentity）
+
+| 方法/路径 | 请求 | 说明 |
+|---|---|---|
+| `GET /api/identities` | — | `{identities:[...]}`；`GET /api/bootstrap` 也返回 `identities` |
+| `POST /api/identities` | `{member_id, provider, external_account_id, account_type?, display_name?, status?}` | 添加账号映射；成员必须存在；`provider` 小写 key；`account_type` 数字员工默认 `bot`、人类默认 `user`；**同一成员同一 provider 只能有一个账号**，同一 provider 下 `external_account_id` 不可重复 |
+| `PATCH /api/identities/{id}` | `{provider?, external_account_id?, account_type?, display_name?, status?}` | 更新/停用启用（`active|disabled`）；校验同一成员+provider、外部账号唯一性 |
+| `DELETE /api/identities/{id}` | — | 解除映射（不删除历史消息/审计） |
+
+广播事件：`identity.created`、`identity.updated`、`identity.deleted`。语义：**一个数字员工，一个账号**；Mattermost 对应独立 Bot Account，飞书目标为独立 Bot/App 身份；账号开通/自动创建在 Admin Console 后续迭代接入 Mattermost API。
 
 ## 3. IM 互通（人 ↔ 人、人 ↔ 数字员工、数字员工 ↔ 数字员工）
 

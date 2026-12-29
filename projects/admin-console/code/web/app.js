@@ -1,0 +1,1234 @@
+/* Super Agent Admin Console 2.0 — independent professional admin SPA (vanilla JS). */
+(function () {
+  "use strict";
+
+  const state = {
+    overview: null,
+    tasks: null,
+    tasksError: "",
+    page: "overview",
+    membersFilter: { q: "", dept: "", kind: "", status: "" },
+    teamsFilter: { q: "", kind: "", status: "" },
+    tasksFilter: { q: "", state: "" },
+    modal: null,
+    modalBusy: false,
+    lastError: "",
+  };
+
+  const PAGES = {
+    overview: { title: "概览", crumb: "工作台 / 概览" },
+    tasks: { title: "任务与运行", crumb: "工作台 / 任务与运行" },
+    organization: { title: "组织架构", crumb: "组织 / 组织架构" },
+    teams: { title: "协作团队", crumb: "组织 / 协作团队" },
+    members: { title: "成员与数字员工", crumb: "组织 / 成员与数字员工" },
+    agents: { title: "ACP Agents", crumb: "平台 / ACP Agents" },
+    system: { title: "系统状态", crumb: "平台 / 系统状态" },
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const esc = (v) =>
+    String(v == null ? "" : v)
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;")
+      .replaceAll("'", "&#39;");
+
+  function toast(msg, kind) {
+    const el = $("toast");
+    if (!el) return;
+    el.textContent = msg;
+    el.className = "toast" + (kind ? " " + kind : "");
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => el.classList.add("hidden"), 3200);
+  }
+
+  async function api(path, options = {}, retried) {
+    const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
+    const token = localStorage.getItem("sa_admin_token");
+    if (token) headers["X-Admin-Token"] = token;
+    let res;
+    try {
+      res = await fetch(path, { ...options, headers });
+    } catch (err) {
+      throw new Error(`无法连接 Admin Console 后端：${err.message}`);
+    }
+    let body = null;
+    try {
+      body = await res.json();
+    } catch (_) {
+      body = null;
+    }
+    if (res.status === 401 && !retried) {
+      const entered = window.prompt("该 Admin Console 已启用管理员令牌 (ADMIN_CONSOLE_TOKEN)，请输入：");
+      if (entered && entered.trim()) {
+        localStorage.setItem("sa_admin_token", entered.trim());
+        return api(path, options, true);
+      }
+      throw new Error("未授权：需要管理员令牌");
+    }
+    if (!res.ok) {
+      const msg = (body && (body.error || body.message)) || `请求失败（HTTP ${res.status}）`;
+      throw new Error(msg);
+    }
+    return body;
+  }
+
+  function overview() {
+    return state.overview || {};
+  }
+  function organization() {
+    return overview().organization || {};
+  }
+  function departments() {
+    return overview().departments || [];
+  }
+  function teams() {
+    return overview().teams || [];
+  }
+  function members() {
+    return overview().members || [];
+  }
+  function agents() {
+    return overview().agents || [];
+  }
+  function identities() {
+    return overview().identities || [];
+  }
+  function identitiesFor(memberId) {
+    return identities().filter((i) => i.member_id === memberId);
+  }
+  function providerLabel(p) {
+    const map = { mattermost: "Mattermost", feishu: "飞书", slack: "Slack", teams: "Teams", wecom: "企业微信", dingtalk: "钉钉" };
+    return map[p] || p || "IM";
+  }
+  function identityChips(m) {
+    const list = identitiesFor(m.id);
+    if (!list.length) {
+      return isDigital(m) ? '<span class="pill amber">未映射 IM 账号</span>' : '<span class="cell-sub">—</span>';
+    }
+    return `<div class="identity-chips">${list
+      .map(
+        (i) =>
+          `<span class="identity-chip ${i.status === "disabled" ? "disabled" : ""}" title="${esc(providerLabel(i.provider))} · ${esc(i.account_type)} · ${esc(i.external_account_id)}">${esc(providerLabel(i.provider))} ${esc(i.display_name || i.external_account_id)}</span>`
+      )
+      .join("")}</div>`;
+  }
+  function teamStatusPill(status) {
+    return String(status) === "archived"
+      ? '<span class="pill gray">已归档</span>'
+      : '<span class="pill green">启用中</span>';
+  }
+  function services() {
+    return overview().services || [];
+  }
+  function deptName(id) {
+    const d = departments().find((x) => x.id === id);
+    return d ? d.name : "未分配部门";
+  }
+  function memberById(id) {
+    return members().find((m) => m.id === id) || null;
+  }
+  function isDigital(m) {
+    return Boolean(m && m.kind === "agent");
+  }
+  function initials(name) {
+    const s = String(name || "?").trim();
+    return s ? s.slice(0, 1).toUpperCase() : "?";
+  }
+  function avatar(m, cls) {
+    return `<span class="avatar ${cls || ""}" style="background:${esc(m.color || "#64748b")}">${esc(initials(m.name))}</span>`;
+  }
+  function fmtTime(iso) {
+    if (!iso) return "—";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    if (d.toDateString() === now.toDateString()) return `今天 ${hm}`;
+    return `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+  }
+  function memberBadge(m) {
+    return isDigital(m)
+      ? '<span class="badge digital">数字员工</span>'
+      : '<span class="badge human">人类成员</span>';
+  }
+  function statusPill(status) {
+    const s = String(status || "").toLowerCase();
+    const map = {
+      active: ["green", "启用 / 在职"],
+      disabled: ["red", "已停用"],
+      archived: ["gray", "已归档"],
+      running: ["blue", "运行中"],
+      verifying: ["amber", "校验中"],
+      closed: ["green", "已完成"],
+      failed: ["red", "失败"],
+      cancelled: ["gray", "已取消"],
+      cancelled_archived: ["gray", "已取消"],
+      pending: ["amber", "待处理"],
+    };
+    const item = map[s] || ["gray", status || "未知"];
+    return `<span class="pill ${item[0]}">${esc(item[1])}</span>`;
+  }
+  function taskStateLabel(s) {
+    const map = { running: "运行中", verifying: "校验中", closed: "已完成", failed: "失败", cancelled: "已取消" };
+    return map[s] || s || "未知";
+  }
+  function teamKindLabel(kind) {
+    const map = { project: "项目团队", squad: "常设小组", temporary: "临时项目组" };
+    return map[kind] || kind || "协作团队";
+  }
+  function teamKindPill(kind) {
+    const cls = kind === "temporary" ? "amber" : kind === "project" ? "blue" : "violet";
+    return `<span class="pill ${cls}">${esc(teamKindLabel(kind))}</span>`;
+  }
+  function hostBase() {
+    return `${location.protocol}//${location.hostname}`;
+  }
+
+  function updateChrome() {
+    const page = PAGES[state.page] || PAGES.overview;
+    $("page-title").textContent = page.title;
+    $("breadcrumb").textContent = page.crumb;
+    document.querySelectorAll(".nav-item").forEach((el) => {
+      el.classList.toggle("active", el.getAttribute("data-page") === state.page);
+    });
+    const org = organization();
+    $("org-pill").textContent = org.name || "组织加载中…";
+    $("sidebar-org").textContent = org.name || "Super Agent 组织";
+    const svc = services();
+    const healthy = svc.filter((s) => s.health && s.health.ok).length;
+    const box = $("sidebar-health");
+    if (box) {
+      if (!svc.length) box.innerHTML = '<span class="dot dot-muted"></span><span>检测服务中…</span>';
+      else if (healthy === svc.length) box.innerHTML = `<span class="dot dot-ok"></span><span>全部服务正常（${healthy}/${svc.length}）</span>`;
+      else box.innerHTML = `<span class="dot ${healthy ? "dot-ok" : "dot-bad"}"></span><span>${healthy}/${svc.length} 服务正常</span>`;
+    }
+    const webui = $("link-webui");
+    if (webui) webui.href = `${hostBase()}:8081/`;
+  }
+
+  async function loadOverview(silent) {
+    if (!silent) {
+      const view = $("view");
+      if (view && !state.overview) view.innerHTML = '<div class="loading-state"><span class="spinner"></span><span>正在加载组织与平台数据…</span></div>';
+    }
+    try {
+      const data = await api("/api/overview");
+      state.overview = data;
+      state.lastError = "";
+      updateChrome();
+      if (!silent || ["overview", "organization", "teams", "members", "agents", "system"].includes(state.page)) {
+        renderCurrent();
+      }
+    } catch (err) {
+      state.lastError = err.message;
+      if (!silent || !state.overview) renderCurrent();
+      if (silent) console.warn("auto refresh failed", err);
+    }
+  }
+
+  async function loadTasks(force) {
+    if (state.tasks && !force) return;
+    state.tasks = state.tasks || null;
+    try {
+      const data = await api("/api/tasks");
+      state.tasks = data.tasks || [];
+      state.tasksError = data.error || "";
+    } catch (err) {
+      state.tasks = [];
+      state.tasksError = err.message;
+    }
+  }
+
+  function renderCurrent() {
+    const view = $("view");
+    if (!view) return;
+    const page = state.page;
+    if (!state.overview && !state.lastError) return;
+    if (state.lastError && !state.overview) {
+      view.innerHTML = `<div class="error-banner">无法加载 Admin Console 数据：${esc(state.lastError)}</div>
+        <button class="btn primary" data-action="reload">重试</button>`;
+      return;
+    }
+    let html = "";
+    if (state.lastError) html += `<div class="error-banner">部分数据刷新失败：${esc(state.lastError)}</div>`;
+    if (page === "overview") html += renderOverview();
+    else if (page === "organization") html += renderOrganization();
+    else if (page === "teams") html += renderTeams();
+    else if (page === "members") html += renderMembers();
+    else if (page === "agents") html += renderAgents();
+    else if (page === "tasks") html += renderTasks();
+    else if (page === "system") html += renderSystem();
+    view.innerHTML = html;
+    bindPageInputs();
+    if (page === "tasks" && !state.tasks) {
+      loadTasks(false).then(() => { if (state.page === "tasks") renderCurrent(); });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Overview
+  // ---------------------------------------------------------------------------
+  function renderOverview() {
+    const org = organization();
+    const all = members();
+    const humans = all.filter((m) => !isDigital(m));
+    const digital = all.filter(isDigital);
+    const disabled = all.filter((m) => m.status === "disabled");
+    const ts = (state.overview && state.overview.tasks) || {};
+    const recent = ts.recent || [];
+    const agentList = agents();
+    const online = agentList.filter((a) => !a.health || a.health.ok !== false);
+    const running = recent.filter((r) => r.state === "running" || r.state === "verifying").length;
+    const servicesHtml = services()
+      .map((s) => {
+        const ok = s.health && s.health.ok;
+        return `<div class="service-item">
+          <span class="dot ${ok ? "dot-ok" : "dot-bad"}"></span>
+          <div style="min-width:0;flex:1">
+            <div class="service-name">${esc(s.name)}</div>
+            <div class="service-role">${esc(s.role || s.url || "")}</div>
+          </div>
+          <span class="pill ${ok ? "green" : "red"}">${ok ? "正常" : "异常"}</span>
+        </div>`;
+      })
+      .join("");
+    const agentsHtml = agentList.length
+      ? agentList
+          .map((a) => {
+            const ok = a.health && a.health.ok !== false;
+            return `<div class="agent-row">
+              <span class="dot ${ok ? "dot-ok" : "dot-bad"}"></span>
+              <div class="agent-main"><div class="agent-name">${esc(a.name || a.agent || a.id)}</div><div class="agent-desc">${esc(a.id || "")} · ${esc(a.description || "")}</div></div>
+              <span class="pill ${ok ? "green" : "red"}">${ok ? "在线" : "不可用"}</span>
+            </div>`;
+          })
+          .join("")
+      : '<div class="empty">暂无已注册 ACP Agent</div>';
+    const tasksHtml = recent.length
+      ? `<div class="table-wrap"><table class="data"><thead><tr><th>任务</th><th>状态</th><th>工单</th><th>计划来源</th><th>节点</th><th>创建时间</th></tr></thead><tbody>${recent
+          .slice(0, 8)
+          .map(
+            (r) => `<tr>
+              <td><div class="cell-main">${esc(r.title || r.id)}</div><div class="cell-sub mono">${esc(r.id || "")}</div></td>
+              <td>${statusPill(r.state)}</td>
+              <td>${esc(r.ticket_code || "—")}</td>
+              <td>${esc(r.plan_source || "—")}</td>
+              <td>${Number(r.node_count || 0) - Number(r.in_progress_nodes || 0)}/${Number(r.node_count || 0)} 完成</td>
+              <td>${esc(fmtTime(r.created_at))}</td>
+            </tr>`
+          )
+          .join("")}</tbody></table></div>`
+      : '<div class="empty">还没有任务记录</div>';
+    return `
+      <section class="card section-gap" style="margin-top:0">
+        <div class="org-banner">
+          <div class="org-logo">${esc(initials(org.name || "SA"))}</div>
+          <div style="flex:1;min-width:0">
+            <div class="card-title" style="font-size:16px">${esc(org.name || "Super Agent 组织")}</div>
+            <div class="card-sub">${esc(org.description || "事实组织边界：成员目录、部门、岗位、汇报线、权限与审计")}</div>
+          </div>
+          <div class="card-actions">
+            <a class="btn sm" href="#/organization">组织架构</a>
+            <a class="btn sm" href="#/members">成员目录</a>
+            <a class="btn sm primary" href="#/members" data-action="add-member">＋ 添加成员 / 数字员工</a>
+          </div>
+        </div>
+      </section>
+      <div class="stat-grid">
+        <div class="stat-card accent"><div class="stat-label">组织成员</div><div class="stat-value">${all.length}</div><div class="stat-sub">人类 ${humans.length} · 数字员工 ${digital.length}${disabled.length ? ` · 停用 ${disabled.length}` : ""} · IM 账号 ${identities().length}</div></div>
+        <div class="stat-card"><div class="stat-label">组织与协作</div><div class="stat-value">${departments().length}<span style="font-size:14px;font-weight:600;color:var(--ink-faint)"> 部门</span></div><div class="stat-sub">协作团队 ${teams().length} 个（Org 1:N Team，非 Mattermost Team 1:1）</div></div>
+        <div class="stat-card"><div class="stat-label">任务与运行</div><div class="stat-value">${Number(ts.total || 0)}</div><div class="stat-sub">近期运行中 ${running} · 状态：${esc(Object.entries(ts.states || {}).map(([k, v]) => `${taskStateLabel(k)} ${v}`).join(" / ") || "—")}</div></div>
+        <div class="stat-card"><div class="stat-label">ACP Agents</div><div class="stat-value">${online.length}<span style="font-size:14px;font-weight:600;color:var(--ink-faint)"> / ${agentList.length} 在线</span></div><div class="stat-sub">默认：${esc(overview().default_agent || "—")}</div></div>
+      </div>
+      <div class="grid-2">
+        <section class="card">
+          <div class="card-head"><div><div class="card-title">系统服务</div><div class="card-sub">Admin Console 作为独立后台，代理 im-service / orchestrator / artifact / gateway / bridge / workitem</div></div><button class="btn sm ghost" data-action="refresh">刷新</button></div>
+          <div class="service-grid">${servicesHtml}</div>
+        </section>
+        <section class="card">
+          <div class="card-head"><div><div class="card-title">ACP Agents 能力池</div><div class="card-sub">数字员工通过 acp_agent 绑定到这些适配器</div></div><a class="btn sm" href="#/agents">管理</a></div>
+          ${agentsHtml}
+        </section>
+      </div>
+      <section class="card section-gap">
+        <div class="card-head"><div><div class="card-title">最近任务</div><div class="card-sub">来自 orchestrator /api/runtime（最新 / 运行中优先）</div></div><a class="btn sm" href="#/tasks">查看全部任务</a></div>
+        ${tasksHtml}
+      </section>`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Organization
+  // ---------------------------------------------------------------------------
+  function deptTree(parentId) {
+    const items = departments().filter((d) => (d.parent_id || "") === (parentId || ""));
+    if (!items.length) return "";
+    return items
+      .map((d) => {
+        const count = members().filter((m) => m.department_id === d.id).length;
+        const children = deptTree(d.id);
+        return `<div class="tree-node">
+          <div class="dept-row">
+            <div class="dept-icon">${esc(initials(d.name))}</div>
+            <div class="dept-main"><div class="dept-name">${esc(d.name)}</div><div class="dept-meta">${count} 名成员${d.description ? ` · ${esc(d.description)}` : ""}</div></div>
+            <div class="row-actions">
+              <button class="btn sm" data-action="edit-dept" data-id="${esc(d.id)}">编辑</button>
+              <button class="btn sm danger" data-action="delete-dept" data-id="${esc(d.id)}">删除</button>
+            </div>
+          </div>
+          ${children ? `<div class="tree-children">${children}</div>` : ""}
+        </div>`;
+      })
+      .join("");
+  }
+
+  function renderOrganization() {
+    const org = organization();
+    const tree = deptTree("") || '<div class="empty"><strong>还没有部门</strong>点击右上角「新增部门」创建组织职能结构</div>';
+    return `
+      <div class="note-box"><strong>Organization 是事实组织：</strong>成员归属、部门、岗位、汇报线、权限与审计边界都在这里；Mattermost Team 只是临时/项目协作队伍，在「协作团队」中单独管理（Organization 1 : N Team）。</div>
+      <div class="grid-2">
+        <section class="card">
+          <div class="card-head"><div><div class="card-title">组织信息</div><div class="card-sub">长期存在的组织边界，不随 IM Team 增减而变化</div></div></div>
+          <form id="org-form">
+            <div class="field"><label for="org-name">组织名称</label><input id="org-name" name="name" class="input" maxlength="80" value="${esc(org.name || "")}" required /></div>
+            <div class="field"><label for="org-desc">组织说明</label><textarea id="org-desc" name="description" class="input" maxlength="500" rows="3">${esc(org.description || "")}</textarea></div>
+            <div class="field"><label>组织 ID</label><div class="code-line">${esc(org.id || "org_default")} · 创建于 ${esc(fmtTime(org.created_at))}</div></div>
+            <button class="btn primary" type="submit">保存组织信息</button>
+          </form>
+        </section>
+        <section class="card">
+          <div class="card-head"><div><div class="card-title">部门结构</div><div class="card-sub">${departments().length} 个部门 · 支持树形上下级；有成员或子部门时不可删除</div></div><button class="btn sm primary" data-action="add-dept">＋ 新增部门</button></div>
+          <div class="dept-list">${tree}</div>
+        </section>
+      </div>
+      <section class="card section-gap">
+        <div class="card-head"><div><div class="card-title">部门统计</div><div class="card-sub">按部门查看人类成员与数字员工分布</div></div><a class="btn sm" href="#/members">查看成员目录</a></div>
+        <div class="table-wrap"><table class="data"><thead><tr><th>部门</th><th>上级部门</th><th>人类成员</th><th>数字员工</th><th>说明</th></tr></thead><tbody>
+          ${departments()
+            .map((d) => {
+              const ds = members().filter((m) => m.department_id === d.id);
+              return `<tr><td><span class="cell-main">${esc(d.name)}</span></td><td>${esc(d.parent_id ? deptName(d.parent_id) : "—")}</td><td>${ds.filter((m) => !isDigital(m)).length}</td><td>${ds.filter(isDigital).length}</td><td class="cell-sub">${esc(d.description || "—")}</td></tr>`;
+            })
+            .join("") || '<tr><td colspan="5" class="empty">暂无部门</td></tr>'}
+        </tbody></table></div>
+      </section>`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Teams
+  // ---------------------------------------------------------------------------
+  function teamFiltered() {
+    const f = state.teamsFilter;
+    const q = f.q.trim().toLowerCase();
+    return teams().filter((t) => {
+      if (f.kind && t.kind !== f.kind) return false;
+      if (f.status && t.status !== f.status) return false;
+      if (q) {
+        const hay = [t.name, t.purpose, t.external_team_id, ...(t.member_ids || []).map((id) => (memberById(id) || {}).name || "")].join(" ").toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function teamCardsHtml() {
+    const list = teamFiltered();
+    if (!list.length) return '<div class="empty"><strong>暂无协作团队</strong>点击「新建协作团队」临时拉起一个跨部门队伍；可绑定 Mattermost Team。</div>';
+    return `<div class="team-grid">${list
+      .map((t) => {
+        const ms = (t.member_ids || []).map(memberById).filter(Boolean);
+        const stack = ms
+          .slice(0, 5)
+          .map((m) => avatar(m, "sm"))
+          .join("");
+        const extra = ms.length > 5 ? ` +${ms.length - 5}` : "";
+        const names = ms.slice(0, 3).map((m) => m.name).join("、") + (ms.length > 3 ? "…" : "");
+        return `<article class="card team-card">
+          <div class="team-card-head">
+            <div><div class="team-name">${esc(t.name)}</div><div class="team-purpose">${esc(t.purpose || "（暂无说明）")}</div></div>
+            <div class="row-actions">
+              <button class="btn sm" data-action="edit-team" data-id="${esc(t.id)}">编辑</button>
+              <button class="btn sm" data-action="toggle-team" data-id="${esc(t.id)}">${t.status === "archived" ? "恢复" : "归档"}</button>
+              <button class="btn sm danger" data-action="delete-team" data-id="${esc(t.id)}">删除</button>
+            </div>
+          </div>
+          <div class="team-meta">${teamKindPill(t.kind)} ${teamStatusPill(t.status)} ${t.external_team_id ? `<span class="badge muted">Mattermost Team ${esc(t.external_team_id)}</span>` : ""}</div>
+          <div class="team-members">${ms.length ? `<div class="avatar-stack">${stack}</div><span>${esc(names)}${extra}</span>` : "暂无成员"}</div>
+        </article>`;
+      })
+      .join("")}</div>`;
+  }
+
+  function renderTeams() {
+    const f = state.teamsFilter;
+    return `
+      <div class="note-box"><strong>协作团队（Team）≠ Organization：</strong>为项目/任务临时拉起的队伍，可跨部门、可归档；Mattermost 的 Team 映射到这里（外部 Team ID 仅作绑定），成员的人事归属仍在 Organization / Department。</div>
+      <div class="card" style="padding:14px 16px">
+        <div class="toolbar">
+          <input id="teams-search" class="input search" placeholder="搜索团队名称 / 说明 / 成员 / Mattermost Team ID" value="${esc(f.q)}" />
+          <select id="teams-kind" class="input">
+            <option value="">全部类型</option>
+            <option value="project"${f.kind === "project" ? " selected" : ""}>项目团队</option>
+            <option value="squad"${f.kind === "squad" ? " selected" : ""}>常设小组</option>
+            <option value="temporary"${f.kind === "temporary" ? " selected" : ""}>临时项目组</option>
+          </select>
+          <select id="teams-status" class="input">
+            <option value="">全部状态</option>
+            <option value="active"${f.status === "active" ? " selected" : ""}>启用</option>
+            <option value="archived"${f.status === "archived" ? " selected" : ""}>已归档</option>
+          </select>
+          <div class="spacer"></div>
+          <button class="btn primary" data-action="add-team">＋ 新建协作团队</button>
+        </div>
+      </div>
+      <div id="teams-cards" class="section-gap">${teamCardsHtml()}</div>`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Members & digital employees
+  // ---------------------------------------------------------------------------
+  function membersFiltered() {
+    const f = state.membersFilter;
+    const q = f.q.trim().toLowerCase();
+    return members()
+      .filter((m) => !f.dept || m.department_id === f.dept)
+      .filter((m) => !f.kind || (f.kind === "agent" ? isDigital(m) : !isDigital(m)))
+      .filter((m) => !f.status || (m.status || "active") === f.status)
+      .filter((m) => {
+        if (!q) return true;
+        const hay = [m.name, m.title, m.employee_no, m.id, m.acp_agent || "", deptName(m.department_id)].join(" ").toLowerCase();
+        return hay.includes(q);
+      })
+      .sort((a, b) => {
+        if (isDigital(a) !== isDigital(b)) return isDigital(a) ? 1 : -1;
+        return String(a.name || "").localeCompare(String(b.name || ""), "zh-CN");
+      });
+  }
+
+  function memberRowsHtml() {
+    const list = membersFiltered();
+    if (!list.length) return '<tr><td colspan="9"><div class="empty"><strong>没有符合条件的成员</strong>调整筛选或添加新成员 / 数字员工。</div></td></tr>';
+    return list
+      .map((m) => {
+        const manager = m.manager_id ? memberById(m.manager_id) : null;
+        const disabled = m.status === "disabled";
+        return `<tr>
+          <td><div class="member-cell">${avatar(m)}<div style="min-width:0"><div class="cell-main">${esc(m.name)}${disabled ? ' <span class="badge muted">已停用</span>' : ""}</div><div class="cell-sub mono">${esc(m.id)}</div></div></div></td>
+          <td>${memberBadge(m)}</td>
+          <td>${esc(deptName(m.department_id))}</td>
+          <td><div>${esc(m.title || "—")}</div>${isDigital(m) ? `<div class="cell-sub">ACP ${esc(m.acp_agent ? "acp:" + m.acp_agent : "默认后端")}${m.instructions ? " · 人设已设" : ""}</div>` : ""}</td>
+          <td>${esc(m.employee_no || "—")}</td>
+          <td>${esc(manager ? manager.name : "—")}</td>
+          <td>${identityChips(m)}</td>
+          <td>${statusPill(m.status || "active")}</td>
+          <td><div class="row-actions"><button class="btn sm" data-action="edit-member" data-id="${esc(m.id)}">编辑</button><button class="btn sm" data-action="identities" data-id="${esc(m.id)}">账号</button><button class="btn sm ${disabled ? "" : "danger"}" data-action="toggle-member" data-id="${esc(m.id)}">${disabled ? "启用" : "停用"}</button></div></td>
+        </tr>`;
+      })
+      .join("");
+  }
+
+  function renderMembers() {
+    const f = state.membersFilter;
+    const all = members();
+    const humans = all.filter((m) => !isDigital(m)).length;
+    const digital = all.length - humans;
+    const disabled = all.filter((m) => m.status === "disabled").length;
+    return `
+      <div class="card" style="padding:14px 16px">
+        <div class="toolbar">
+          <input id="members-search" class="input search" placeholder="搜索姓名 / 岗位 / 工号 / ACP 后端" value="${esc(f.q)}" />
+          <select id="members-dept" class="input"><option value="">全部部门</option>${departments().map((d) => `<option value="${esc(d.id)}"${f.dept === d.id ? " selected" : ""}>${esc(d.name)}</option>`).join("")}</select>
+          <select id="members-kind" class="input"><option value="">全部成员类型</option><option value="human"${f.kind === "human" ? " selected" : ""}>人类成员</option><option value="agent"${f.kind === "agent" ? " selected" : ""}>数字员工</option></select>
+          <select id="members-status" class="input"><option value="">全部状态</option><option value="active"${f.status === "active" ? " selected" : ""}>启用 / 在职</option><option value="disabled"${f.status === "disabled" ? " selected" : ""}>已停用</option></select>
+          <div class="spacer"></div>
+          <button class="btn primary" data-action="add-member">＋ 添加成员 / 数字员工</button>
+        </div>
+        <div class="card-sub" style="margin-bottom:10px">共 ${all.length} 位成员：人类成员 ${humans} · 数字员工 ${digital} · 停用 ${disabled} · IM 账号映射 ${identities().length}。数字员工 = 组织里的虚拟同事，每人在 IM 平台一个独立账号（Mattermost Bot Account / 飞书 Bot 身份），不共享账号；与人类一样可被 @、私聊、拉群与分配任务。</div>
+      </div>
+      <section class="card section-gap" style="padding-top:6px">
+        <div class="table-wrap"><table class="data">
+          <thead><tr><th>成员</th><th>类型</th><th>部门</th><th>岗位 / 职责</th><th>工号</th><th>直属上级</th><th>IM 账号（一数字员工一账号）</th><th>状态</th><th style="text-align:right">操作</th></tr></thead>
+          <tbody id="members-tbody">${memberRowsHtml()}</tbody>
+        </table></div>
+      </section>`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // ACP Agents
+  // ---------------------------------------------------------------------------
+  function renderAgents() {
+    const list = agents();
+    const digitalMembers = members().filter(isDigital);
+    const cards = list.length
+      ? list
+          .map((a) => {
+            const ok = a.health && a.health.ok !== false;
+            const aid = a.agent || "";
+            const bound = digitalMembers.filter((m) => (m.acp_agent || "") === aid);
+            const isDefault = (overview().default_agent || "").replace(/^acp:/, "") === aid;
+            return `<article class="card agent-card">
+              <div class="agent-card-head">
+                <div class="agent-icon">${esc(initials(a.name || aid || "A"))}</div>
+                <div style="flex:1;min-width:0"><div class="agent-name">${esc(a.name || a.id || aid)}</div><div class="mono">${esc(a.id || "")}</div></div>
+                <span class="pill ${ok ? "green" : "red"}">${ok ? "在线" : "不可用"}</span>
+              </div>
+              <div class="team-purpose">${esc(a.description || "—")}</div>
+              <div class="team-meta">
+                ${isDefault ? '<span class="pill blue">默认 Agent</span>' : ""}
+                <span class="badge muted">绑定数字员工 ${bound.length}</span>
+                ${a.health && a.health.detail ? `<span class="cell-sub">${esc(a.health.detail)}</span>` : ""}
+              </div>
+              <div class="team-members">${bound.length ? `<div class="avatar-stack">${bound.slice(0, 6).map((m) => avatar(m, "sm")).join("")}</div><span>${esc(bound.slice(0, 3).map((m) => m.name).join("、"))}${bound.length > 3 ? "…" : ""}</span>` : "暂无数字员工绑定此后端"}</div>
+            </article>`;
+          })
+          .join("")
+      : '<div class="empty"><strong>暂无 ACP Agent</strong>请检查 orchestrator /api/agents 连接。</div>';
+    const defs = (overview().definitions || [])
+      .map((d) => `<tr><td><span class="cell-main">${esc(d.id || "—")}</span></td><td>${esc(d.role || "—")}</td><td>${esc(d.runtime || "—")}</td><td>${esc(d.agent || "—")}</td><td>${esc(d.model || "—")}</td><td>${d.shared_context ? "共享上下文" : "—"}</td></tr>`)
+      .join("");
+    return `
+      <div class="note-box"><strong>ACP Agents = 数字员工的执行后端。</strong>一个数字员工拥有自己的组织身份与 IM 账号，并绑定一个 ACP 后端（acp_agent）；可在「成员与数字员工」中编辑绑定与 persona。能力矩阵（vision / session resume）将在后续版本接入 ACP initialize 探测。</div>
+      <div class="card" style="padding:12px 16px;margin-bottom:14px"><div class="toolbar" style="margin:0"><div><div class="card-title">Agent 池（${list.length}）</div><div class="card-sub">默认 Agent：${esc(overview().default_agent || "—")} · 后端健康来自 orchestrator /api/agents</div></div><div class="spacer"></div><button class="btn sm" data-action="refresh">刷新</button></div></div>
+      <div class="grid-3">${cards}</div>
+      <section class="card section-gap">
+        <div class="card-head"><div class="card-title">角色绑定（AgentDefinition）</div><div class="card-sub">Planner / Worker 角色配置，与数字员工组织身份分离</div></div>
+        <div class="table-wrap"><table class="data"><thead><tr><th>Definition ID</th><th>角色</th><th>运行时</th><th>Agent</th><th>模型</th><th>上下文</th></tr></thead><tbody>${defs || '<tr><td colspan="6" class="empty">暂无 AgentDefinition</td></tr>'}</tbody></table></div>
+      </section>`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Tasks
+  // ---------------------------------------------------------------------------
+  function taskRowsHtml() {
+    const f = state.tasksFilter;
+    const q = f.q.trim().toLowerCase();
+    const list = (state.tasks || []).filter((t) => {
+      if (f.state && t.state !== f.state) return false;
+      if (q) {
+        const hay = [t.title, t.id, t.ticket_code, t.conversation_id, t.plan_source].join(" ").toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    if (!list.length) return '<tr><td colspan="7"><div class="empty"><strong>没有符合条件的任务</strong>可调整筛选条件或等待新任务。</div></td></tr>';
+    return list
+      .map(
+        (t) => `<tr>
+        <td><div class="cell-main">${esc(t.title || t.id)}</div><div class="cell-sub mono">${esc(t.id || "")}</div></td>
+        <td>${statusPill(t.state)}</td>
+        <td>${esc(t.ticket_code || "—")}</td>
+        <td>${esc(t.plan_source || "—")}</td>
+        <td>${Number(t.node_count || 0) - Number(t.in_progress_nodes || 0)}/${Number(t.node_count || 0)} 完成${t.in_progress_nodes ? ` · <span class="pill blue">进行中 ${t.in_progress_nodes}</span>` : ""}</td>
+        <td class="mono">${esc(t.conversation_id || "—")}</td>
+        <td>${esc(fmtTime(t.created_at))}</td>
+      </tr>`
+      )
+      .join("");
+  }
+
+  function renderTasks() {
+    if (!state.tasks) {
+      return '<div class="loading-state"><span class="spinner"></span><span>正在加载任务列表…</span></div>';
+    }
+    const f = state.tasksFilter;
+    return `
+      <div class="card" style="padding:14px 16px">
+        <div class="toolbar">
+          <input id="tasks-search" class="input search" placeholder="搜索任务标题 / 工单 / 会话 / plan_source" value="${esc(f.q)}" />
+          <select id="tasks-state" class="input">
+            <option value="">全部状态</option>
+            ${["running", "verifying", "closed", "failed", "cancelled"]
+              .map((s) => `<option value="${s}"${f.state === s ? " selected" : ""}>${esc(taskStateLabel(s))}</option>`)
+              .join("")}
+          </select>
+          <div class="spacer"></div>
+          <button class="btn sm" data-action="refresh-tasks">↻ 刷新</button>
+        </div>
+        <div class="card-sub">共 ${(state.tasks || []).length} 条任务记录${state.tasksError ? ` · <span style="color:var(--red)">${esc(state.tasksError)}</span>` : ""}</div>
+      </div>
+      <section class="card section-gap" style="padding-top:6px">
+        <div class="table-wrap"><table class="data">
+          <thead><tr><th>任务</th><th>状态</th><th>工单</th><th>计划来源</th><th>节点进度</th><th>会话</th><th>创建时间</th></tr></thead>
+          <tbody id="tasks-tbody">${taskRowsHtml()}</tbody>
+        </table></div>
+      </section>`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // System
+  // ---------------------------------------------------------------------------
+  function renderSystem() {
+    const svc = services();
+    const svcHtml = svc
+      .map((s) => {
+        const ok = s.health && s.health.ok;
+        return `<div class="service-item">
+          <span class="dot ${ok ? "dot-ok" : "dot-bad"}"></span>
+          <div style="flex:1;min-width:0"><div class="service-name">${esc(s.name)}</div><div class="service-role">${esc(s.role || "")}</div><div class="mono" style="margin-top:3px">${esc(s.url || "")}${s.health && s.health.status ? ` · HTTP ${s.health.status}` : ""}${s.health && s.health.error ? ` · ${esc(s.health.error)}` : ""}</div></div>
+          <span class="pill ${ok ? "green" : "red"}">${ok ? "正常" : "异常"}</span>
+        </div>`;
+      })
+      .join("");
+    const base = `${location.protocol}//${location.hostname}`;
+    return `
+      <div class="grid-2">
+        <section class="card">
+          <div class="card-head"><div><div class="card-title">Super Agent 服务健康</div><div class="card-sub">Admin Console 通过 HTTP 探测各服务 /health</div></div><button class="btn sm" data-action="refresh">刷新</button></div>
+          <div class="service-grid">${svcHtml || '<div class="empty">暂无服务</div>'}</div>
+        </section>
+        <section class="card">
+          <div class="card-head"><div><div class="card-title">入口与工具</div><div class="card-sub">Admin Console 独立部署；日常聊天在 Mattermost；飞书/H5 为外部/移动入口</div></div></div>
+          <div class="system-links">
+            <a class="system-link" href="${base}:8081/" target="_blank" rel="noopener"><div><div class="cell-main">IM WebUI</div><div class="cell-sub">${base}:8081</div></div><span>↗</span></a>
+            <a class="system-link" href="${base}:8065/" target="_blank" rel="noopener"><div><div class="cell-main">Mattermost</div><div class="cell-sub">${base}:8065</div></div><span>↗</span></a>
+            <a class="system-link" href="${base}:8090/h5" target="_blank" rel="noopener"><div><div class="cell-main">H5 任务中心</div><div class="cell-sub">${base}:8090/h5</div></div><span>↗</span></a>
+            <a class="system-link" href="${base}:8084/health" target="_blank" rel="noopener"><div><div class="cell-main">Artifact Service</div><div class="cell-sub">${base}:8084</div></div><span>↗</span></a>
+          </div>
+          <div class="note-box" style="margin-top:14px;margin-bottom:0"><strong>部署说明：</strong>Admin Console 是独立 Web 管理后台（默认 :8088），负责组织/团队/成员/数字员工/配置/审计；Mattermost System Console 只保留插件必要配置；Mattermost 插件 RHS 只承载任务/审批/交付。可在服务端通过 <code>ADMIN_CONSOLE_TOKEN</code> 启用管理员令牌保护（浏览器会提示输入）。</div>
+        </section>
+      </div>
+      <section class="card section-gap">
+        <div class="card-head"><div><div class="card-title">运行环境</div><div class="card-sub">2.0 设计：Organization 事实组织；Mattermost Team 映射为协作 Team；一个数字员工一个账号</div></div><span class="pill blue">Admin Console v${esc(overview().version || "2.0")}</span></div>
+        <div class="table-wrap"><table class="data"><tbody>
+          <tr><td style="width:180px" class="cell-sub">Admin Console 后端</td><td><span class="mono">${esc(location.origin)}</span></td></tr>
+          <tr><td class="cell-sub">组织</td><td>${esc(organization().name || "—")} <span class="mono">(${esc(organization().id || "—")})</span></td></tr>
+          <tr><td class="cell-sub">成员 / 团队 / 部门</td><td>${members().length} 成员 · ${teams().length} 协作团队 · ${departments().length} 部门</td></tr>
+          <tr><td class="cell-sub">数据源</td><td>im-service（组织/成员/团队）+ agent-orchestrator（Agents/任务）+ 各服务健康探针</td></tr>
+        </tbody></table></div>
+      </section>`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Page input binding
+  // ---------------------------------------------------------------------------
+  function bindPageInputs() {
+    const membersSearch = $("members-search");
+    if (membersSearch) {
+      const update = () => {
+        state.membersFilter.q = membersSearch.value;
+        state.membersFilter.dept = $("members-dept").value;
+        state.membersFilter.kind = $("members-kind").value;
+        state.membersFilter.status = $("members-status").value;
+        const tbody = $("members-tbody");
+        if (tbody) tbody.innerHTML = memberRowsHtml();
+      };
+      membersSearch.oninput = update;
+      ["members-dept", "members-kind", "members-status"].forEach((id) => {
+        const el = $(id);
+        if (el) el.onchange = update;
+      });
+    }
+    const teamsSearch = $("teams-search");
+    if (teamsSearch) {
+      const update = () => {
+        state.teamsFilter.q = teamsSearch.value;
+        state.teamsFilter.kind = $("teams-kind").value;
+        state.teamsFilter.status = $("teams-status").value;
+        const cards = $("teams-cards");
+        if (cards) cards.innerHTML = teamCardsHtml();
+      };
+      teamsSearch.oninput = update;
+      ["teams-kind", "teams-status"].forEach((id) => {
+        const el = $(id);
+        if (el) el.onchange = update;
+      });
+    }
+    const tasksSearch = $("tasks-search");
+    if (tasksSearch) {
+      const update = () => {
+        state.tasksFilter.q = tasksSearch.value;
+        state.tasksFilter.state = $("tasks-state").value;
+        const tbody = $("tasks-tbody");
+        if (tbody) tbody.innerHTML = taskRowsHtml();
+      };
+      tasksSearch.oninput = update;
+      const sel = $("tasks-state");
+      if (sel) sel.onchange = update;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Modal helpers
+  // ---------------------------------------------------------------------------
+  function closeModal() {
+    state.modal = null;
+    state.modalBusy = false;
+    $("modal-root").innerHTML = "";
+  }
+
+  function openModal(opts) {
+    state.modal = opts;
+    state.modalBusy = false;
+    $("modal-root").innerHTML = `<div class="modal-backdrop" id="modal-backdrop">
+      <div class="modal ${opts.size === "lg" ? "lg" : ""}" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+        <div class="modal-head">
+          <div><div class="modal-title" id="modal-title">${esc(opts.title)}</div>${opts.sub ? `<div class="modal-sub">${esc(opts.sub)}</div>` : ""}</div>
+          <button class="icon-btn" type="button" id="modal-close" aria-label="关闭">✕</button>
+        </div>
+        <form id="modal-form" autocomplete="off">
+          <div class="modal-body">${opts.body || ""}</div>
+          <div class="modal-foot">
+            <button class="btn" type="button" id="modal-cancel">${opts.hideSubmit ? "关闭" : "取消"}</button>
+            <button class="btn primary" type="submit" id="modal-submit"${opts.hideSubmit ? " hidden" : ""}>${esc(opts.submitLabel || "保存")}</button>
+          </div>
+        </form>
+      </div>
+    </div>`;
+    $("modal-close").onclick = closeModal;
+    $("modal-cancel").onclick = closeModal;
+    $("modal-backdrop").onclick = (e) => {
+      if (e.target === $("modal-backdrop")) closeModal();
+    };
+    const form = $("modal-form");
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      if (state.modalBusy) return;
+      state.modalBusy = true;
+      const btn = $("modal-submit");
+      if (btn) btn.disabled = true;
+      try {
+        const keepOpen = await opts.onSubmit(form);
+        if (!keepOpen) closeModal();
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        state.modalBusy = false;
+        if (btn) btn.disabled = false;
+      }
+    };
+    if (opts.afterOpen) opts.afterOpen(form);
+    requestAnimationFrame(() => {
+      const first = form.querySelector("input:not([type=hidden]),select,textarea");
+      if (first) first.focus();
+    });
+  }
+
+  function formObject(form) {
+    const fd = new FormData(form);
+    const out = {};
+    for (const [k, v] of fd.entries()) {
+      if (k.endsWith("[]")) {
+        const key = k.slice(0, -2);
+        (out[key] = out[key] || []).push(v);
+      } else out[k] = typeof v === "string" ? v : v;
+    }
+    return out;
+  }
+  function formVal(form, name) {
+    const el = form.querySelector(`[name="${name}"]`);
+    return el ? el.value : "";
+  }
+  function checkedMemberIds(form) {
+    return Array.from(form.querySelectorAll('input[name="member_ids"]:checked')).map((el) => el.value);
+  }
+  function deptOptions(selected, includeEmpty) {
+    return `${includeEmpty ? '<option value="">不指定部门（按岗位推导）</option>' : ""}${departments()
+      .map((d) => `<option value="${esc(d.id)}"${selected === d.id ? " selected" : ""}>${esc(d.name)}</option>`)
+      .join("")}`;
+  }
+  function managerOptions(selected, excludeId) {
+    return `<option value="">无直属上级</option>${members()
+      .filter((m) => m.id !== excludeId)
+      .map((m) => `<option value="${esc(m.id)}"${selected === m.id ? " selected" : ""}>${esc(m.name)}（${isDigital(m) ? "数字员工" : "人类成员"}${m.title ? " · " + m.title : ""}）</option>`)
+      .join("")}`;
+  }
+  function bindingOptions(selected) {
+    const seen = new Set();
+    let opts = `<option value="">跟随默认执行后端${overview().default_agent ? `（${esc(String(overview().default_agent).replace(/^acp:/, ""))}）` : ""}</option>`;
+    for (const a of agents()) {
+      const id = String(a.agent || a.id || "").replace(/^acp:/, "");
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      opts += `<option value="${esc(id)}"${selected === id ? " selected" : ""}>${esc(a.name || id)}${a.health && a.health.ok === false ? "（离线）" : ""}</option>`;
+    }
+    return opts;
+  }
+  function memberCheckList(selectedIds) {
+    const sel = new Set(selectedIds || []);
+    if (!members().length) return '<div class="empty">暂无成员</div>';
+    return members()
+      .map(
+        (m) => `<label class="check-item"><input type="checkbox" name="member_ids" value="${esc(m.id)}"${sel.has(m.id) ? " checked" : ""} />${avatar(m, "sm")}<span>${esc(m.name)}</span>${memberBadge(m)}</label>`
+      )
+      .join("");
+  }
+
+  // ---------------------------------------------------------------------------
+  // Actions
+  // ---------------------------------------------------------------------------
+  function openDeptModal(dept) {
+    const isEdit = Boolean(dept);
+    const others = departments().filter((d) => !dept || d.id !== dept.id);
+    openModal({
+      title: isEdit ? `编辑部门 · ${dept.name}` : "新增部门",
+      sub: "部门是事实组织内的常设职能结构；有成员或子部门时不可删除",
+      submitLabel: isEdit ? "保存修改" : "创建部门",
+      body: `<div class="field"><label>部门名称</label><input class="input" name="name" maxlength="60" required value="${esc(isEdit ? dept.name : "")}" placeholder="如：体验设计部" /></div>
+        <div class="field"><label>上级部门</label><select class="input" name="parent_id"><option value="">无上级部门</option>${others.map((d) => `<option value="${esc(d.id)}"${isEdit && dept.parent_id === d.id ? " selected" : ""}>${esc(d.name)}</option>`).join("")}</select></div>
+        <div class="field"><label>部门说明</label><input class="input" name="description" maxlength="300" value="${esc(isEdit ? dept.description || "" : "")}" placeholder="部门职责（可选）" /></div>`,
+      onSubmit: async (form) => {
+        const payload = formObject(form);
+        await api(isEdit ? `/api/departments/${encodeURIComponent(dept.id)}` : "/api/departments", {
+          method: isEdit ? "PATCH" : "POST",
+          body: JSON.stringify(payload),
+        });
+        await loadOverview(true);
+        toast(isEdit ? "已保存部门" : "已创建部门", "success");
+      },
+    });
+  }
+
+  function openTeamModal(team) {
+    const isEdit = Boolean(team);
+    const t = team || { kind: "temporary", status: "active", member_ids: [] };
+    openModal({
+      title: isEdit ? `编辑协作团队 · ${t.name}` : "新建协作团队",
+      sub: "Team 是项目/临时协作队伍，可跨部门、可归档；可绑定 Mattermost Team（外部 Team ID）",
+      size: "lg",
+      submitLabel: isEdit ? "保存修改" : "创建团队",
+      body: `<div class="form-grid">
+          <div class="field"><label>团队名称</label><input class="input" name="name" maxlength="80" required value="${esc(t.name || "")}" placeholder="如：双十一大促临时项目组" /></div>
+          <div class="field"><label>Mattermost Team ID（可选）</label><input class="input" name="external_team_id" maxlength="120" value="${esc(t.external_team_id || "")}" placeholder="绑定 Mattermost Team 的 external id" /></div>
+          <div class="field"><label>团队类型</label><select class="input" name="kind">${["temporary", "project", "squad"].map((k) => `<option value="${k}"${t.kind === k ? " selected" : ""}>${esc(teamKindLabel(k))}</option>`).join("")}</select></div>
+          <div class="field"><label>状态</label><select class="input" name="status"><option value="active"${t.status !== "archived" ? " selected" : ""}>启用</option><option value="archived"${t.status === "archived" ? " selected" : ""}>已归档</option></select></div>
+          <div class="field full"><label>团队目标 / 说明</label><textarea class="input" name="purpose" maxlength="500" rows="2" placeholder="这个协作团队为什么成立、要完成什么">${esc(t.purpose || "")}</textarea></div>
+        </div>
+        <div class="field"><label>团队成员（可跨部门；人类成员 + 数字员工）</label><div class="check-list">${memberCheckList(t.member_ids || [])}</div></div>`,
+      onSubmit: async (form) => {
+        const payload = formObject(form);
+        payload.member_ids = checkedMemberIds(form);
+        await api(isEdit ? `/api/teams/${encodeURIComponent(t.id)}` : "/api/teams", {
+          method: isEdit ? "PATCH" : "POST",
+          body: JSON.stringify(payload),
+        });
+        await loadOverview(true);
+        toast(isEdit ? "已保存协作团队" : "已创建协作团队", "success");
+      },
+    });
+  }
+
+  function openIdentityModal(member) {
+    if (!member) return;
+    const list = identitiesFor(member.id);
+    const digital = isDigital(member);
+    const providers = [
+      ["mattermost", "Mattermost（独立 Bot 账号）"],
+      ["feishu", "飞书（独立 Bot/App 身份）"],
+      ["slack", "Slack"],
+      ["teams", "Microsoft Teams"],
+      ["wecom", "企业微信"],
+      ["dingtalk", "钉钉"],
+    ];
+    const used = new Set(list.map((i) => i.provider));
+    const available = providers.filter(([value]) => !used.has(value));
+    const rows = list.length
+      ? `<div class="table-wrap"><table class="data">
+          <thead><tr><th>平台</th><th>账号 ID</th><th>显示名</th><th>类型</th><th>状态</th><th style="text-align:right">操作</th></tr></thead>
+          <tbody>${list
+            .map(
+              (i) => `<tr>
+              <td><span class="cell-main">${esc(providerLabel(i.provider))}</span></td>
+              <td><span class="mono">${esc(i.external_account_id)}</span></td>
+              <td>${esc(i.display_name || "—")}</td>
+              <td><span class="badge ${i.account_type === "bot" ? "digital" : "human"}">${i.account_type === "bot" ? "Bot 账号" : "用户账号"}</span></td>
+              <td>${i.status === "disabled" ? '<span class="pill gray">已停用</span>' : '<span class="pill green">启用</span>'}</td>
+              <td><div class="row-actions">
+                <button class="btn sm" type="button" data-action="toggle-identity" data-id="${esc(i.id)}">${i.status === "disabled" ? "启用" : "停用"}</button>
+                <button class="btn sm danger" type="button" data-action="delete-identity" data-id="${esc(i.id)}">解除</button>
+              </div></td>
+            </tr>`
+            )
+            .join("")}</tbody></table></div>`
+      : '<div class="empty"><strong>还没有 IM 账号映射</strong>数字员工必须拥有自己的独立 Bot 账号，禁止多个数字员工共用一个 bot 再靠卡片文字伪装身份。</div>';
+    const addBox = available.length
+      ? `<div class="identity-add-box">
+          <div class="identity-add-title">添加账号映射</div>
+          <div class="form-grid">
+            <div class="field"><label>IM 平台</label><select class="input" name="provider">${available.map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join("")}</select></div>
+            <div class="field"><label>账号类型</label><select class="input" name="account_type"><option value="bot"${digital ? " selected" : ""}>Bot 账号（数字员工）</option><option value="user"${!digital ? " selected" : ""}>用户账号（人类成员）</option></select></div>
+            <div class="field"><label>平台账号 ID（Bot user id / username / open_id）</label><input class="input" name="external_account_id" maxlength="120" required placeholder="如：mmbot_xxx / ou_xxx" /></div>
+            <div class="field"><label>显示名 / 频道内称呼（可选）</label><input class="input" name="display_name" maxlength="120" placeholder="如：@视觉设计员" /></div>
+          </div>
+          <div class="field" style="margin-bottom:0"><div class="hint">每个成员在每个 IM 平台只能有一个账号映射；数字员工默认使用独立 Bot 账号。</div></div>
+        </div>`
+      : '<div class="note-box" style="margin-top:12px;margin-bottom:0">该成员已映射全部支持的 IM 平台；如需切换平台账号，先解除旧映射或编辑原账号。</div>';
+    openModal({
+      kind: "identities",
+      memberId: member.id,
+      title: `IM 账号 · ${member.name}`,
+      sub: "一个数字员工，一个账号：每人在每个 IM 平台拥有独立 Bot/用户账号，与组织身份 Member.id 一对一映射",
+      size: "lg",
+      submitLabel: available.length ? "添加账号映射" : "",
+      hideSubmit: !available.length,
+      body: `<div class="note-box"><strong>组织身份：</strong>${esc(member.name)} <span class="mono">(${esc(member.id)})</span> · ${digital ? "数字员工（Digital Employee）" : "人类成员"} · ${esc(member.title || "未设岗位")}。停用账号不会删除历史消息与审计记录。</div>
+        ${rows}
+        ${addBox}`,
+      onSubmit: async (form) => {
+        const payload = formObject(form);
+        payload.member_id = member.id;
+        payload.account_type = payload.account_type || (digital ? "bot" : "user");
+        await api("/api/identities", { method: "POST", body: JSON.stringify(payload) });
+        await loadOverview(true);
+        toast(`已为 ${member.name} 添加 ${providerLabel(payload.provider)} 账号映射`, "success");
+        openIdentityModal(memberById(member.id) || member);
+        return true;
+      },
+    });
+  }
+
+  async function toggleIdentity(identityId) {
+    const ident = identities().find((i) => i.id === identityId);
+    if (!ident) return;
+    const next = ident.status === "disabled" ? "active" : "disabled";
+    try {
+      await api(`/api/identities/${encodeURIComponent(identityId)}`, { method: "PATCH", body: JSON.stringify({ status: next }) });
+      await loadOverview(true);
+      toast(`${providerLabel(ident.provider)} 账号已${next === "disabled" ? "停用" : "启用"}`, "success");
+      refreshIdentityModal(ident.member_id);
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  async function deleteIdentity(identityId) {
+    const ident = identities().find((i) => i.id === identityId);
+    if (!ident) return;
+    if (!window.confirm(`确定解除 ${providerLabel(ident.provider)} 账号「${ident.display_name || ident.external_account_id}」的映射吗？`)) return;
+    try {
+      await api(`/api/identities/${encodeURIComponent(identityId)}`, { method: "DELETE" });
+      await loadOverview(true);
+      toast("已解除账号映射", "success");
+      refreshIdentityModal(ident.member_id);
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  function refreshIdentityModal(memberId) {
+    if (state.modal && state.modal.kind === "identities" && state.modal.memberId === memberId) {
+      const member = memberById(memberId);
+      if (member) openIdentityModal(member);
+      else closeModal();
+    }
+  }
+
+  function openMemberModal(member) {
+    const isEdit = Boolean(member);
+    const m = member || { kind: "human", status: "active", title: "", department_id: "", manager_id: "", employee_no: "", acp_agent: "", instructions: "" };
+    const digital = isDigital(m);
+    openModal({
+      title: isEdit ? `编辑成员 · ${m.name}` : "添加成员 / 数字员工",
+      sub: "人类成员与数字员工都是组织成员；数字员工额外绑定 ACP 执行后端与 persona（一个数字员工一个 IM 账号）",
+      size: "lg",
+      submitLabel: isEdit ? "保存修改" : "添加",
+      body: `<input type="hidden" name="kind" value="${esc(m.kind)}" />
+        <div class="form-grid">
+          <div class="field"><label>成员类型</label><select class="input" id="member-kind-select" name="kind_select"${isEdit ? " disabled" : ""}>
+            <option value="human"${!digital ? " selected" : ""}>人类成员</option>
+            <option value="agent"${digital ? " selected" : ""}>数字员工（Digital Employee）</option>
+          </select></div>
+          <div class="field"><label>姓名 / 数字员工名字（IM @ 使用）</label><input class="input" name="name" maxlength="24" required value="${esc(m.name || "")}" placeholder="如：林晓 / 视觉设计员" /></div>
+          <div class="field"><label>岗位 / 职责</label><input class="input" name="title" maxlength="80" value="${esc(m.title || "")}" placeholder="如：产品经理 / 视觉设计数字员工" /></div>
+          <div class="field"><label>所属部门</label><select class="input" name="department_id">${deptOptions(m.department_id || "", true)}</select></div>
+          <div class="field"><label>直属上级</label><select class="input" name="manager_id">${managerOptions(m.manager_id || "", isEdit ? m.id : null)}</select></div>
+          <div class="field"><label>工号</label><input class="input" name="employee_no" maxlength="40" value="${esc(m.employee_no || "")}" placeholder="如：H004 / D002" /></div>
+          <div class="field"><label>状态</label><select class="input" name="status"><option value="active"${m.status !== "disabled" ? " selected" : ""}>在职 / 启用</option><option value="disabled"${m.status === "disabled" ? " selected" : ""}>停用</option></select></div>
+          <div class="field" id="field-binding"><label>ACP 执行后端（仅数字员工）</label><select class="input" name="acp_agent">${bindingOptions(m.acp_agent || "")}</select></div>
+          <div class="field full" id="field-instructions"><label>人设 / 职责说明（仅数字员工，注入 Planner/Worker prompt）</label><textarea class="input" name="instructions" rows="3" maxlength="8000" placeholder="例如：你是一名严谨的视觉设计数字员工，先给方案再给依据…">${esc(m.instructions || "")}</textarea></div>
+        </div>`,
+      afterOpen: (form) => {
+        const kindSel = form.querySelector("#member-kind-select");
+        const syncKind = () => {
+          const isDet = kindSel && kindSel.value === "agent";
+          const fb = form.querySelector("#field-binding");
+          const fi = form.querySelector("#field-instructions");
+          if (fb) fb.style.display = isDet ? "" : "none";
+          if (fi) fi.style.display = isDet ? "" : "none";
+          if (!isEdit) {
+            const hidden = form.querySelector('input[name="kind"]');
+            if (hidden) hidden.value = kindSel.value;
+            const deptSel = form.querySelector('select[name="department_id"]');
+            if (deptSel && !deptSel.value) {
+              deptSel.value = isDet ? "dept_digital" : "dept_engineering";
+              if (!deptSel.value && deptSel.options.length) deptSel.selectedIndex = 0;
+            }
+          }
+        };
+        if (kindSel && !isEdit) kindSel.onchange = syncKind;
+        syncKind();
+      },
+      onSubmit: async (form) => {
+        const payload = formObject(form);
+        const kind = isEdit ? m.kind : formVal(form, "kind_select") || "human";
+        delete payload.kind_select;
+        payload.kind = kind;
+        payload.department_id = payload.department_id || "";
+        payload.manager_id = payload.manager_id || "";
+        payload.employee_no = (payload.employee_no || "").trim();
+        if (kind === "agent") {
+          payload.acp_agent = payload.acp_agent || "";
+          payload.instructions = payload.instructions || "";
+        } else {
+          delete payload.acp_agent;
+          delete payload.instructions;
+        }
+        if (!isEdit) delete payload.status;
+        let path;
+        let method = isEdit ? "PATCH" : "POST";
+        if (isEdit) path = `/api/members/${encodeURIComponent(m.id)}`;
+        else path = kind === "agent" ? "/api/members/digital" : "/api/members/human";
+        await api(path, { method, body: JSON.stringify(payload) });
+        await loadOverview(true);
+        toast(isEdit ? `已保存 ${payload.name}` : `已添加${kind === "agent" ? "数字员工" : "成员"} ${payload.name}`, "success");
+      },
+    });
+  }
+
+  async function toggleMember(member) {
+    if (!member) return;
+    const next = member.status === "disabled" ? "active" : "disabled";
+    if (next === "disabled" && !window.confirm(`确定停用 ${member.name} 吗？停用后该成员无法发送消息，也不会被 @ 触发。`)) return;
+    try {
+      await api(`/api/members/${encodeURIComponent(member.id)}`, { method: "PATCH", body: JSON.stringify({ status: next }) });
+      await loadOverview(true);
+      toast(`${member.name} 已${next === "disabled" ? "停用" : "启用"}`, "success");
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  async function deleteDept(id) {
+    const d = departments().find((x) => x.id === id);
+    if (!d || !window.confirm(`确定删除部门「${d.name}」吗？有成员或子部门时无法删除。`)) return;
+    try {
+      await api(`/api/departments/${encodeURIComponent(id)}`, { method: "DELETE" });
+      await loadOverview(true);
+      toast(`已删除部门 ${d.name}`, "success");
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  async function toggleTeam(id) {
+    const t = teams().find((x) => x.id === id);
+    if (!t) return;
+    const next = t.status === "archived" ? "active" : "archived";
+    try {
+      await api(`/api/teams/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ status: next }) });
+      await loadOverview(true);
+      toast(`协作团队 ${t.name} 已${next === "archived" ? "归档" : "恢复"}`, "success");
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  async function deleteTeam(id) {
+    const t = teams().find((x) => x.id === id);
+    if (!t || !window.confirm(`确定删除协作团队「${t.name}」吗？`)) return;
+    try {
+      await api(`/api/teams/${encodeURIComponent(id)}`, { method: "DELETE" });
+      await loadOverview(true);
+      toast(`已删除协作团队 ${t.name}`, "success");
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Global events / routing
+  // ---------------------------------------------------------------------------
+  document.addEventListener("click", async (event) => {
+    const target = event.target.closest && event.target.closest("[data-action]");
+    if (!target) return;
+    const action = target.getAttribute("data-action");
+    const id = target.getAttribute("data-id");
+    if (action === "add-member") { event.preventDefault(); openMemberModal(null); }
+    else if (action === "edit-member") openMemberModal(memberById(id));
+    else if (action === "toggle-member") toggleMember(memberById(id));
+    else if (action === "identities") openIdentityModal(memberById(id));
+    else if (action === "toggle-identity") toggleIdentity(id);
+    else if (action === "delete-identity") deleteIdentity(id);
+    else if (action === "add-dept") openDeptModal(null);
+    else if (action === "edit-dept") openDeptModal(departments().find((d) => d.id === id));
+    else if (action === "delete-dept") deleteDept(id);
+    else if (action === "add-team") openTeamModal(null);
+    else if (action === "edit-team") openTeamModal(teams().find((t) => t.id === id));
+    else if (action === "toggle-team") toggleTeam(id);
+    else if (action === "delete-team") deleteTeam(id);
+    else if (action === "refresh") loadOverview(false);
+    else if (action === "reload") loadOverview(false);
+    else if (action === "refresh-tasks") {
+      try { await loadTasks(true); if (state.page === "tasks") renderCurrent(); toast("任务列表已刷新", "success"); } catch (err) { toast(err.message, "error"); }
+    }
+  });
+
+  document.addEventListener("submit", async (event) => {
+    if (event.target.id !== "org-form") return;
+    event.preventDefault();
+    const form = event.target;
+    const name = formVal(form, "name").trim();
+    const description = formVal(form, "description").trim();
+    if (!name) { toast("请填写组织名称", "error"); return; }
+    try {
+      await api("/api/organization", { method: "PATCH", body: JSON.stringify({ name, description }) });
+      await loadOverview(true);
+      toast("已保存组织信息", "success");
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      if (state.modal) closeModal();
+      document.body.classList.remove("sidebar-open");
+    }
+  });
+
+  function currentRoute() {
+    const raw = (location.hash || "#/overview").replace(/^#\/?/, "").split("?")[0];
+    return PAGES[raw] ? raw : "overview";
+  }
+
+  function handleRoute() {
+    state.page = currentRoute();
+    document.body.classList.remove("sidebar-open");
+    if (!state.overview) return;
+    updateChrome();
+    renderCurrent();
+    if (state.page === "tasks" && state.tasks) renderCurrent();
+  }
+
+  function bindChrome() {
+    $("btn-refresh").onclick = async () => {
+      await loadOverview(true);
+      if (state.page === "tasks") await loadTasks(true);
+      renderCurrent();
+      toast("已刷新", "success");
+    };
+    $("btn-theme").onclick = () => {
+      const cur = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      document.documentElement.setAttribute("data-theme", cur);
+      localStorage.setItem("sa_admin_theme", cur);
+    };
+    $("btn-sidebar").onclick = () => document.body.classList.toggle("sidebar-open");
+    window.addEventListener("hashchange", handleRoute);
+    const savedTheme = localStorage.getItem("sa_admin_theme");
+    if (savedTheme === "dark" || savedTheme === "light") document.documentElement.setAttribute("data-theme", savedTheme);
+  }
+
+  function boot() {
+    bindChrome();
+    state.page = currentRoute();
+    loadOverview(false);
+    setInterval(() => {
+      if (document.hidden || state.modal) return;
+      if (["overview", "tasks", "agents", "system"].includes(state.page)) loadOverview(true);
+    }, 15000);
+  }
+
+  boot();
+})();

@@ -5,6 +5,7 @@ members = [
     "projects/acp-bridge/code",
     "projects/acp-gateway/code",
     "projects/agent/code",
+    "projects/admin-console/code",
     "projects/agent-context/code",
     "projects/agent-orchestrator/code",
     "projects/artifact-service/code",

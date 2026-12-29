@@ -11,7 +11,8 @@
 | 应用 | [agent-orchestrator](agent-orchestrator/docs/README.md) | 服务 `:8082` | AgentCatalog/Registry、SharedContext、DAG、工单同步、验收/返工/重试、运行实况聚合 |
 | ACP | [acp-gateway](acp-gateway/docs/README.md) | 服务 `:8085` | Planner/Worker 角色端点、上下文注入、工作区/产物/checks/deploy、live/cancel、RESUME 检查点 |
 | ACP | [acp-bridge](acp-bridge/docs/README.md) | 服务 `:8086` | ACP v1 客户端桥、适配器注册、会话/权限/tool_call、live/cancel |
-| 产品 | [im-service](im-service/docs/README.md) | 服务 `:8081` | IM API/WS/卡片/会话、Web 静态资源、WAL 持久化、`/api/runtime` 代理 |
+| 产品 | [im-service](im-service/docs/README.md) | 服务 `:8081` | IM API/WS/卡片/会话、Web 静态资源、WAL 持久化、`/api/runtime` 代理；2.0 组织/部门/协作团队/成员/IM 账号映射 API |
+| 管理 | [admin-console](admin-console/docs/README.md) | 服务 `:8088` | 独立 Admin Console：内嵌 SPA + 代理 im-service/orchestrator；概览、组织架构、协作团队、成员与数字员工、IM 账号映射、ACP Agents、任务与运行、系统状态 |
 | 领域 | [workitem-service](workitem-service/docs/README.md) | 服务 `:8087` | 工单（root/task）、parent/blocks 关系、DAG/ready、审计 |
 | 基础 | [artifact-service](artifact-service/docs/README.md) | 服务 `:8084` | 产物 SHA-256 存储/下载、公开 URL |
 | 前端 | [web-client](web-client/docs/README.md) | 库（嵌入 im-service） | 对话 UI、工作台、交互式 DAG、运行实况 |
@@ -20,8 +21,8 @@
 | 集成 | [mattermost-plugin](mattermost-plugin/docs/README.md) | Mattermost 官方插件 | 聊天内嵌 RHS 任务面板、DAG/工具明细/交付物中心、沙箱动态渲染器 |
 | 前端 | [feishu-h5](feishu-h5/docs/README.md) | H5（Bridge 提供 `/h5/`） | 飞书任务中心：任务/DAG/工具明细/交付物/ZIP/动态 renderer 预览 |
 
-## 启动的 6 个进程
+## 启动的 7 个进程
 
-`im-service :8081` → `agent-orchestrator :8082` → `acp-gateway :8085` → `acp-bridge :8086`，加 `artifact-service :8084`、`workitem-service :8087`。`agent`、`agent-context`、`acp-agent`、`contracts`、`web-client` 是库，不单独起进程。
+`im-service :8081` → `agent-orchestrator :8082` → `acp-gateway :8085` → `acp-bridge :8086`，加 `artifact-service :8084`、`workitem-service :8087`、`admin-console :8088`。`agent`、`agent-context`、`acp-agent`、`contracts`、`web-client` 是库，不单独起进程。
 
 各服务数据目录、端口环境变量、启动与恢复命令见 [../docs/versions/1.0/SYSTEM-DESIGN.md](../docs/versions/1.0/SYSTEM-DESIGN.md) §4–§6。
