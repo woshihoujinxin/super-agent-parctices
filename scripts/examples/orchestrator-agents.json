@@ -35,6 +35,12 @@
       "name": "Claude Code (ACP)",
       "description": "Claude Code via claude-agent-acp adapter (local Claude Code / CCR configuration)",
       "instructions": ""
+    },
+    {
+      "agent": "doubao",
+      "name": "Doubao CLI (ACP)",
+      "description": "ByteDance Doubao CLI native ACP v1 (`doubao acp serve`; requires doubao login)",
+      "instructions": ""
     }
   ]
 }

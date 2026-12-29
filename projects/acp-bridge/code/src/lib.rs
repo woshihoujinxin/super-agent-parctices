@@ -21,13 +21,22 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::{
     ConnectionTo,
     schema::{
-        ContentBlock, ImageContent, InitializeRequest, ListSessionsRequest, LoadSessionRequest,
-        NewSessionRequest, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
-        RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest,
-        SelectedPermissionOutcome, SessionId, SessionNotification, SessionUpdate,
-        SetSessionConfigOptionRequest, TextContent, ToolCallStatus, ToolKind,
+        ContentBlock, ImageContent, Implementation, InitializeRequest, ListSessionsRequest,
+        LoadSessionRequest, NewSessionRequest, PermissionOptionKind, PromptRequest,
+        RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+        ResumeSessionRequest, SelectedPermissionOutcome, SessionId, SessionNotification,
+        SessionUpdate, SetSessionConfigOptionRequest, TextContent, ToolCallStatus, ToolKind,
     },
 };
+
+/// ACP initialize request carrying a non-empty client identity. Some agents
+/// (e.g. Doubao CLI) reject initialize without `clientInfo.name`.
+fn initialize_request() -> InitializeRequest {
+    InitializeRequest::new(ProtocolVersion::V1).client_info(Implementation::new(
+        "super-agent",
+        env!("CARGO_PKG_VERSION"),
+    ))
+}
 use agent_client_protocol::{
     AcpAgent, AcpAgentConfig, Agent, Client, on_receive_notification, on_receive_request,
 };
@@ -991,7 +1000,7 @@ pub async fn run_acp_with_live(
             let cwd_for_session = cwd.clone();
             let result: agent_client_protocol::Result<()> = async {
                 let init = connection
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .send_request(initialize_request())
                     .block_task()
                     .await?;
                 if let Some(info) = init.agent_info {
@@ -1338,7 +1347,7 @@ pub async fn list_agent_sessions(
         .connect_with(agent, move |connection: ConnectionTo<Agent>| async move {
             let result: agent_client_protocol::Result<()> = async {
                 let init = connection
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .send_request(initialize_request())
                     .block_task()
                     .await?;
                 if init.agent_capabilities.session_capabilities.list.is_none() {

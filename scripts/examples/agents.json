@@ -60,6 +60,16 @@
       "command": "claude-agent-acp",
       "args": [],
       "description": "Claude Code via @agentclientprotocol/claude-agent-acp (ACP stdio), reusing the local Claude Code / Claude Code Router configuration."
+    },
+    {
+      "id": "doubao",
+      "name": "Doubao CLI (ACP)",
+      "command": "doubao",
+      "args": [
+        "acp",
+        "serve"
+      ],
+      "description": "ByteDance Doubao CLI native ACP v1 over stdio (`doubao acp serve`; requires `doubao login`)."
     }
   ]
 }
