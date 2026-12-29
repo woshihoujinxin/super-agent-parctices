@@ -123,21 +123,21 @@ pwsh scripts/import-people.ps1 -Csv scripts/examples/people.csv
 
 | 截图 | 说明 |
 |---|---|
-| `docs/assets/ui-01-home.png` | 桌面首页（默认单聊 + 空工作台引导） |
-| `docs/assets/ui-02-delivery.png` | 桌面：Work/Delivery 卡片 + 工作台 DAG/节点详情 |
-| `docs/assets/ui-11-desktop-workbench.png` | 桌面三栏 + 交付物/自检 + 交互式 DAG |
-| `docs/assets/ui-12-tablet-workbench.png` | 1100px 平板：右侧工作台抽屉 + 遮罩 |
-| `docs/assets/ui-13-mobile-chat.png` | 390px 手机：单列会话 + 顶部菜单/成员/运行实况/工作台入口 |
-| `docs/assets/ui-14-mobile-workbench.png` | 手机工作台抽屉（DAG、交付摘要、交付物卡片） |
-| `docs/assets/ui-15-mobile-runtime.png` | 手机全屏运行实况 sheet |
-| `docs/assets/ui-16-runtime-replay.png` | 桌面运行实况：分段 Tab（运行回放） |
-| `docs/assets/ui-17-members-modal.png` | 群成员弹窗：当前成员 / 添加已有成员 / 创建同事与 Agent |
-| `docs/assets/ui-18-mention-popup.png` | 输入 `@` 弹出成员列表（Agent 优先，含人类与自定义 Agent） |
-| `docs/assets/ui-19-multi-agent.png` | 一条消息 `@` 两个 Agent 后各自生成任务，卡片按 Agent 身份归属 |
-| `docs/assets/ui-20-agent-settings.png` | Agent 设置弹窗：名字 / 职责 / ACP 执行后端 / 人设 Persona |
-| `docs/assets/ui-21-mobile-members.png` | 390px 手机：群成员弹窗（成员、设置人设、移除/添加） |
-| `docs/assets/ui-22-mobile-mention.png` | 390px 手机：`@` 成员弹层与输入区 |
-| `docs/assets/ui-23-mobile-agent-settings.png` | 390px 手机：Agent 设置 / 人设弹窗 |
+| `assets/ui-01-home.png` | 桌面首页（默认单聊 + 空工作台引导） |
+| `assets/ui-02-delivery.png` | 桌面：Work/Delivery 卡片 + 工作台 DAG/节点详情 |
+| `assets/ui-11-desktop-workbench.png` | 桌面三栏 + 交付物/自检 + 交互式 DAG |
+| `assets/ui-12-tablet-workbench.png` | 1100px 平板：右侧工作台抽屉 + 遮罩 |
+| `assets/ui-13-mobile-chat.png` | 390px 手机：单列会话 + 顶部菜单/成员/运行实况/工作台入口 |
+| `assets/ui-14-mobile-workbench.png` | 手机工作台抽屉（DAG、交付摘要、交付物卡片） |
+| `assets/ui-15-mobile-runtime.png` | 手机全屏运行实况 sheet |
+| `assets/ui-16-runtime-replay.png` | 桌面运行实况：分段 Tab（运行回放） |
+| `assets/ui-17-members-modal.png` | 群成员弹窗：当前成员 / 添加已有成员 / 创建同事与 Agent |
+| `assets/ui-18-mention-popup.png` | 输入 `@` 弹出成员列表（Agent 优先，含人类与自定义 Agent） |
+| `assets/ui-19-multi-agent.png` | 一条消息 `@` 两个 Agent 后各自生成任务，卡片按 Agent 身份归属 |
+| `assets/ui-20-agent-settings.png` | Agent 设置弹窗：名字 / 职责 / ACP 执行后端 / 人设 Persona |
+| `assets/ui-21-mobile-members.png` | 390px 手机：群成员弹窗（成员、设置人设、移除/添加） |
+| `assets/ui-22-mobile-mention.png` | 390px 手机：`@` 成员弹层与输入区 |
+| `assets/ui-23-mobile-agent-settings.png` | 390px 手机：Agent 设置 / 人设弹窗 |
 
 ## 7. 协作能力：成员、Agent 与 @
 

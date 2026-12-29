@@ -142,7 +142,7 @@ WebSocket 新增事件接入：`organization.updated` / `department.created/upda
 
 ## 6. 验证用例（自动化测试）
 
-> 运行栈与 WebUI 实测记录见 [ROADMAP.md §4](ROADMAP.md#4-运行验证记录2026-12-28)；界面截图 `docs/assets/ui-24-org-management-2.0.png`。
+> 运行栈与 WebUI 实测记录见 [ROADMAP.md §4](ROADMAP.md#4-运行验证记录2026-12-28)；界面截图 `assets/ui-24-org-management-2.0.png`。
 
 `projects/im-service/code/src/lib.rs` 的测试覆盖：
 

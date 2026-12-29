@@ -18,6 +18,11 @@
 - [ROADMAP.md](versions/2.0/ROADMAP.md) — 2.0 已交付内容、后续产品化路线与验收标准
 - [DIAGRAMS.md](versions/2.0/DIAGRAMS.md) — 全部设计图（渲染 SVG + Mermaid 源索引）
 
+## 截图与图档版本化规则
+
+- 每个版本的截图/渲染图放在对应版本目录的 `assets/` 下，例如 `docs/versions/1.0/assets/`、`docs/versions/2.0/assets/`；根目录不再放未版本化的 `docs/assets/`。
+- 文档内使用相对链接 `assets/<file>`，归档版本完全自包含；新版本截图放到新版本目录。
+
 ## 1.0 归档
 
 MVP 时期的技术文档（架构、ACP 运行时、系统设计、上下文层、最佳实践、UI 设计、IM POC、产品调研等）完整保存在 [versions/1.0/](versions/1.0/README.md)，作为 2.0 的历史依据与基线。

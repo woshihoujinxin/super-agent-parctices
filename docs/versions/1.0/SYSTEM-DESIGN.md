@@ -254,7 +254,7 @@ pwsh scripts/start-all.ps1 -RestoreBackup latest
 | `scripts/e2e-smoke.ps1` | `/api/agents`、reply/confirm/plan、4 节点 DAG/产物/工单关系/trace、人工驳回→返工→接受、群聊、共享上下文板、`AGENT_CONTEXT.md`、事件/审计 | **76 checks PASS** |
 | `scripts/verify-interactions.ps1 -NoBuild` | 单聊/群聊/@触发、自动/规则/人工验收、pending→rejected→pending→accepted、cancel、上下文 board 全 kind、root 快照、`AGENT_CONTEXT.md`、审计 | **56 checks PASS** |
 | `node scripts/ui-collab-check.mjs`（全新确定性栈） | 添加同事/Agent、CSV 批量导入、Agent 人设弹窗（`PATCH /api/agents/{id}` 并写入 `RootWork.agent_instructions`）、群成员增删、`@` 成员弹层过滤与键盘选择、`@` 人类不触发、`@` 多 Agent 各自派发与身份归属、自定义 Agent 单聊、390px 手机端回归；截图 `ui-17..23`（见 [UI-DESIGN.md](UI-DESIGN.md) §7） | **PASS**（49 checks，7 张截图） |
-| `node scripts/ui-check.mjs` | Web 首页/工作台/交互式 DAG/卡片/**运行实况** overlays；截图写入 `docs/assets/` | **PASS**（39 checks，7 张截图 `ui-01..07`） |
+| `node scripts/ui-check.mjs` | Web 首页/工作台/交互式 DAG/卡片/**运行实况** overlays；截图写入 `assets/` | **PASS**（39 checks，7 张截图 `ui-01..07`） |
 | `node scripts/ui-layout-check.mjs` | 响应式外壳：桌面三栏折叠、1100px 平板工作台抽屉、390px 手机会话/工作台抽屉与全屏运行实况、三视图分段 Tab；截图 `ui-11..16`（见 [UI-DESIGN.md](UI-DESIGN.md)） | **PASS**（25 checks，6 张截图） |
 | `node scripts/ws-check.mjs` | WebSocket hello + 用户 `message.created` + Agent 回复广播 | **PASS** |
 
@@ -293,27 +293,27 @@ pwsh scripts/start-all.ps1 -RestoreBackup latest
 
 | 首页 | 交付工作台 | 待验收 |
 |---|---|---|
-| ![首页](../../assets/ui-01-home.png) | ![交付](../../assets/ui-02-delivery.png) | ![待验收](../../assets/ui-03-pending-verify.png) |
+| ![首页](assets/ui-01-home.png) | ![交付](assets/ui-02-delivery.png) | ![待验收](assets/ui-03-pending-verify.png) |
 
 | 驳回返工 | 接受交付 | 群聊 @ 触发 |
 |---|---|---|
-| ![驳回返工](../../assets/ui-04-reworked.png) | ![接受交付](../../assets/ui-05-accepted.png) | ![群聊](../../assets/ui-06-group.png) |
+| ![驳回返工](assets/ui-04-reworked.png) | ![接受交付](assets/ui-05-accepted.png) | ![群聊](assets/ui-06-group.png) |
 
 运行实况（Agent 池/Persona、实时运行、可点击 DAG、耗时）：
 
-![运行实况](../../assets/ui-07-runtime.png)
+![运行实况](assets/ui-07-runtime.png)
 
 运行实况三视图：任务视图 / Agent 视角（按 `acp:<agent>` 聚合运行、节点与统计）/ 运行回放（按审计事件逐帧回放 DAG + gateway 运行历史）；DAG 支持缩放（工具栏/Ctrl+滚轮/适应/100%）与拖拽平移，节点详情随帧变化：
 
-![运行回放](../../assets/ui-08-replay.png)
+![运行回放](assets/ui-08-replay.png)
 
 交付卡片直接展示已部署应用链接（`DeliveryCard.deployment`，LAN 打开时自动替换主机名）：
 
-![已部署应用链接](../../assets/ui-09-deployed.png)
+![已部署应用链接](assets/ui-09-deployed.png)
 
 运行回放跟随当前选中的新任务并自动刷新历史（下拉框手动选择只在本次打开期间固定；重新打开回到当前任务）：
 
-![运行回放跟随当前任务](../../assets/ui-10-replay-live.png)
+![运行回放跟随当前任务](assets/ui-10-replay-live.png)
 
 ## 8. 边界与后续工作
 

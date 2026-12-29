@@ -53,9 +53,9 @@ projects/web-client/code/
 ```powershell
 cargo test -p web-client                 # 1 项：三个内嵌资源存在且含关键标记
 node scripts/ui-collab-check.mjs         # 协作专项（需全新确定性栈）：添加同事/Agent、群成员增删、@ 选择/过滤、多 Agent 路由，生成 ui-17..19
-node scripts/ui-check.mjs                # 真实浏览器 UI 流程（含运行实况/DAG/卡片），生成 docs/assets/ui-01..07（需全局 Playwright + 本机 Chrome）
+node scripts/ui-check.mjs                # 真实浏览器 UI 流程（含运行实况/DAG/卡片），生成 docs/versions/1.0/assets/ui-01..07（需全局 Playwright + 本机 Chrome）
 node scripts/ui-layout-check.mjs         # 响应式布局：桌面三栏折叠 / 平板抽屉 / 手机抽屉与全屏实况 / 回放，生成 ui-11..16
-# 运行实况专项（三视图/缩放/回放）另有浏览器自动化检查，生成 docs/assets/ui-08-replay.png
+# 运行实况专项（三视图/缩放/回放）另有浏览器自动化检查，生成 docs/versions/1.0/assets/ui-08-replay.png
 ```
 
-> 修改 `code/web/*` 后 `im-service` 需要重新 `cargo build -p im-service` 才会嵌入新资源。截图见 `docs/assets/ui-11..16` 与 [../../../docs/versions/1.0/UI-DESIGN.md](../../../docs/versions/1.0/UI-DESIGN.md)。
+> 修改 `code/web/*` 后 `im-service` 需要重新 `cargo build -p im-service` 才会嵌入新资源。截图见 `docs/versions/1.0/assets/ui-11..16` 与 [../../../docs/versions/1.0/UI-DESIGN.md](../../../docs/versions/1.0/UI-DESIGN.md)。

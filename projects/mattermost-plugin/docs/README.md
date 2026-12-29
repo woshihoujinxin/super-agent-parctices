@@ -2,9 +2,9 @@
 
 基于 **Mattermost 官方插件机制** 实现的任务面板：在 Mattermost 内直接查看任务 DAG 执行过程、节点状态、产物下载、工具调用明细、交付 checks 与验收操作。**不再跳转旧 WebUI 地址**；任务数据仍以 Super Agent 为唯一事实源，Mattermost 只存消息与插件 UI。
 
-![Mattermost 插件任务面板](../../../docs/assets/mattermost-plugin.png)
+![Mattermost 插件任务面板](../../../docs/versions/1.0/assets/mattermost-plugin.png)
 
-![Mattermost 插件 DAG 视图](../../../docs/assets/mattermost-plugin-dag.png)
+![Mattermost 插件 DAG 视图](../../../docs/versions/1.0/assets/mattermost-plugin-dag.png)
 
 ## 架构（非侵入）
 

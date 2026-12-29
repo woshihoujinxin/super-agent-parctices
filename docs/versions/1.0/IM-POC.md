@@ -53,11 +53,11 @@ cd ..\zulip; docker compose --env-file .env -f compose.yaml -f compose.override.
 
 Mattermost（Super Agent team，研发协作，左侧 DM 可见三个 Agent）：
 
-![Mattermost POC](../../assets/im-mattermost.png)
+![Mattermost POC](assets/im-mattermost.png)
 
 Zulip（#研发协作 → WO-0008 主题，右侧成员含人类与 Agent；topics 在左侧频道下展开）：
 
-![Zulip POC](../../assets/im-zulip.png)
+![Zulip POC](assets/im-zulip.png)
 
 ## 角色映射与 N Worker 设计（Mattermost 主接入）
 
@@ -136,9 +136,9 @@ Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^python' -and $_.
 
 为满足「基于插件机制实现一套 UI 嵌入 Mattermost」这一要求，已新增独立 Mattermost 插件 `com.superagent.mattermost`（详见 `projects/mattermost-plugin/docs/README.md`，含截图与部署步骤）。**插件内直接渲染任务面板，不再依赖旧 WebUI 地址；也不改 Mattermost 镜像/源码/数据库 schema。**
 
-![Mattermost 插件任务面板](../../assets/mattermost-plugin.png)
+![Mattermost 插件任务面板](assets/mattermost-plugin.png)
 
-![Mattermost 插件 DAG 视图](../../assets/mattermost-plugin-dag.png)
+![Mattermost 插件 DAG 视图](assets/mattermost-plugin-dag.png)
 
 **组成**
 

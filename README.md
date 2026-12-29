@@ -178,7 +178,7 @@ pwsh scripts/start-all.ps1 -Fresh -ForceReset   # 仅在明确要清空默认数
 | `scripts/e2e-smoke.ps1`（确定性 mock ACP） | **76 checks PASS** |
 | `scripts/verify-interactions.ps1 -NoBuild` | **56 checks PASS** |
 | `node scripts/ui-collab-check.mjs`（全新确定性栈） | **49 checks PASS**（添加同事/Agent、CSV 批量导入、**Agent 人设设置并写入 `RootWork.agent_instructions`**、群成员增删、`@` 成员弹层与过滤、`@` 人类不触发、`@` 多 Agent 各自派发与身份归属、自定义 Agent 单聊、390px 手机端人设/成员/@ 回归；截图 `ui-17..23`） |
-| `node scripts/ui-check.mjs` + `node scripts/ui-layout-check.mjs` | **39 + 25 checks PASS**（截图 `docs/assets/ui-01..07`、`ui-11..16`；覆盖运行实况三视图/回放、DAG 缩放拖拽与节点详情、桌面三栏折叠、平板抽屉、手机抽屉与全屏运行实况、无横向溢出/无 console error）；旧 `ui-08..10` 为专项检查/真实 opencode 运行截图 |
+| `node scripts/ui-check.mjs` + `node scripts/ui-layout-check.mjs` | **39 + 25 checks PASS**（截图 `docs/versions/1.0/assets/ui-01..07`、`ui-11..16`；覆盖运行实况三视图/回放、DAG 缩放拖拽与节点详情、桌面三栏折叠、平板抽屉、手机抽屉与全屏运行实况、无横向溢出/无 console error）；旧 `ui-08..10` 为专项检查/真实 opencode 运行截图 |
 | `node scripts/ws-check.mjs` | **PASS** |
 | `scripts/verify-todolist.ps1 -NoBuild`（真实 opencode，2026-12-27） | **76 checks PASS**（root `wi_99c4a76287a5`：6 节点 / 11 条依赖边 / 638s / 11 产物 / 自动部署 `http://127.0.0.1:18420/` 健康；Delivery 卡片带可点击部署链接；详见 [docs/versions/1.0/SYSTEM-DESIGN.md](docs/versions/1.0/SYSTEM-DESIGN.md) §7.4） |
 | 多 Agent 真实 ACP 端到端（2026-12-27） | **opencode / dsh / codex / pi / zcode PASS**（planner+worker 固定同 Agent，均产出工作区文件）；**workbuddy PASS**（`WORKBUDDY_OK` + 同 session resume）；**claudecode PASS**（`claude-agent-acp@0.120.1`：`CLAUDE_ACP_OK` 单轮 + 同 session `CLAUDE_RESUME_OK`，`resume_mode=resume`，返回 301 字思考文本）；详见 [docs/versions/1.0/SYSTEM-DESIGN.md](docs/versions/1.0/SYSTEM-DESIGN.md) §7.5 |

@@ -18,9 +18,9 @@
 
 ## 截图
 
-![H5 任务中心](../../../docs/assets/feishu-h5-tasks.png)
+![H5 任务中心](../../../docs/versions/1.0/assets/feishu-h5-tasks.png)
 
-![H5 交付物](../../../docs/assets/feishu-h5-deliverables.png)
+![H5 交付物](../../../docs/versions/1.0/assets/feishu-h5-deliverables.png)
 
 ## 本地验证
 
