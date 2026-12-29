@@ -61,7 +61,7 @@ flowchart TB
 
 - 不要求用户切到自研 WebUI；日常沟通、@、线程、通知、搜索在 Mattermost 完成。
 - Super Agent 提供：
-  - **每个数字员工一个 Mattermost Bot 账号**（名称/头像/在线状态/职位映射为 bot 属性）；人类成员映射为 Mattermost 用户。
+  - **一个数字员工，一个账号**：每个数字员工一个独立的 Mattermost Bot 账号（名称/头像/在线状态/职位映射为 bot 属性），不共享 bot、不用卡片文字伪装其他身份；人类成员映射为 Mattermost 用户；映射存 `MemberIdentity`。
   - **Super Agent Tasks 插件**（已有基础）：
     - 右侧 RHS 工作台：待我处理 / 任务 / 交付物 / 组织视图入口；
     - 频道 App Bar / 菜单入口；
@@ -70,7 +70,8 @@ flowchart TB
   - **Mattermost 内置 MCP server / 外部 Agent MCP**（后续）：
     - 允许数字员工（Worker）搜索频道、读 thread、发消息/回帖；
     - 允许外部 Claude Code/Codex/Cursor 等通过 MCP 调用 Super Agent 任务/产物/worktree。
-- **Admin Console**（独立专业 Web 后台）负责重的配置：组织/部门/成员/数字员工/项目/仓库/Skills/策略/审批审计/IM 集成配置；Mattermost 插件只承载与聊天强相关的任务/审批/交付交互。
+- **Admin Console**（独立专业 Web 后台）负责重的配置：组织/部门/Team/成员/数字员工/项目/仓库/Skills/策略/审批审计/IM 集成配置/Bot 账号映射；Mattermost 插件只承载与聊天强相关的任务/审批/交付交互；Mattermost System Console 只保留插件必要配置（Bridge URL/Token/开关）。
+- **账号开通模型**：`MemberIdentity { member_id, provider, external_account_id, account_type: bot|user, credentials_ref?, status }`；Admin Console 创建数字员工时，通过 Mattermost System Admin API 创建独立 Bot Account 并写入映射；停用数字员工时停用/移除对应 Bot 账号（保留审计）；飞书等其他 IM 按各自 Provider 适配。
 
 ---
 
@@ -78,12 +79,13 @@ flowchart TB
 
 | IM 概念（Mattermost 为例） | Super Agent 2.0 概念 | 说明 |
 |---|---|---|
-| Team | Organization | 推荐 1 Team = 1 Organization（多 Team 支持后续） |
-| Channel | Project / Team 频道 | 通过 `ChannelBinding` 绑定 Project；也可是普通讨论频道 |
+| Mattermost 实例/tenant | Organization（事实组织/租户） | Organization 是权威组织边界；通常一个组织对应一个 Mattermost 实例，但 **Mattermost Team 不是 Organization** |
+| Mattermost Team | Team（协作团队/临时队伍） | 一个 Organization 有 N 个 Team；可临时创建、跨部门、可归档；`TeamBinding` 存 `external_team_id ↔ team_id`；Team 可绑定 Project |
+| Channel | Project / Team 频道 | 通过 `ChannelBinding` 绑定 Project 或 Team；也可只是普通讨论频道 |
 | Thread（root message） | Conversation / RootTask context | 一个线程可承接一次任务/讨论；Bridge 用 channel_id + thread_root_id 定位 |
 | DM（bot 或 human） | Direct Conversation | 人类↔数字员工、人类↔人类、数字员工↔数字员工 DM |
 | User | Human Member | Mattermost user id ↔ Member.id 映射 |
-| Bot account | Digital Employee | bot user id ↔ `Member(kind=agent)`；@bot = @数字员工 |
+| Bot account | Digital Employee（一对一账号） | 每个数字员工一个独立 Bot 账号；bot user id ↔ `MemberIdentity(provider=mattermost, account_type=bot)`；@bot = @数字员工 |
 | Mention（@bot/@user） | Mention / Trigger / 数字员工委派 | 群聊只 @ 数字员工才触发；@ 人类不触发；数字员工之间 @ 触发对方 |
 | Reaction（可选） | 轻量动作回调 | 例如 ✅ 验收、🔄 重试（后续） |
 | Message Attachment / File | Attachment / Artifact | 入站附件 → `uploads/`；交付产物 → Artifact 下载/预览 |
@@ -133,7 +135,7 @@ ActionEvent {
 | 文件/图片入站 | ✓ file_ids（待桥接） | ✓ image/file/post（已实现） | ✓ files | ✓ | 部分 |
 | 文件/图片出站 | ✓ files API（待扩展） | 需上传/卡片链接（H5 已实现） | ✓ | ✓ | 部分 |
 | 嵌入式工作台 | ✓ Webapp Plugin RHS | H5 任务中心（已实现） | ✓ Home/Canvas | ✓ Tabs | 外链/H5 |
-| Bot 身份 | 每数字员工一个 bot | 目前单 App Bot（多 bot 需多 App/自建能力） | 每数字员工 bot（可选） | Bot/Teams app | 受平台限制 |
+| Bot 身份 | **一个数字员工一个 bot（必须）** | **目标一数字员工一独立 Bot/App 身份（需验证多 App/Bot 开通）；当前单 App Bot 仅过渡** | 每数字员工一个 bot | 每数字员工一个 bot/账号（验证） | 受平台限制（验证） |
 | 官方 MCP/工具生态 | Mattermost MCP server | 飞书开放平台/机器人 | MCP/Apps | Graph/Teams SDK | 各自开放平台 |
 
 ### 3.2 目标接入顺序
@@ -261,7 +263,8 @@ flowchart LR
 - **身份**：Mattermost 用户由插件请求头 `Mattermost-User-ID` 传递；Bridge/Plugin 校验成员/频道权限；飞书 open_id 映射成员（待接入组织 Member.external_ids）。
 - **数字员工 Bot**：Mattermost bot token 存管理端配置（不入库代码）；每个 bot 仅加入授权频道；只能通过 Bridge/Orchestrator 执行任务。
 - **DM/频道边界**：DM 只允许双方与对应数字员工读取；群聊/频道上下文按成员；敏感附件/产物下载需校验来源。
-- **管理员权限**：Admin Console 后续加登录/角色；Mattermost 插件敏感动作校验 Mattermost 角色/系统管理员。
+- **管理员权限**：Admin Console 是独立 Web 管理后台（后续加登录/SSO/RBAC），负责重的组织/人员/项目/策略/审计/集成配置；Mattermost System Console 只保留插件必要配置（Bridge URL/Token/功能开关）；Mattermost 插件敏感动作校验 Mattermost 角色/系统管理员。
+- **数字员工账号**：一个数字员工一个账号（Mattermost Bot Account；飞书等平台按 Provider 能力开通独立身份）；通过 `MemberIdentity` 映射；禁止共享 bot 账号。
 - **外发/外部操作**：Worker 的写操作/网络/部署走 Policy/Approval。
 
 ---

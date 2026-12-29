@@ -109,9 +109,31 @@ classDiagram
       skills[]
       workspace_policy
     }
+    class Team {
+      id
+      org_id
+      name
+      purpose
+      kind: project|squad|temporary
+      status: active|archived
+      im_team_id
+    }
+    class TeamMembership {
+      team_id
+      member_id
+      role
+    }
+    class MemberIdentity {
+      member_id
+      provider
+      external_account_id
+      account_type: bot|user
+      status
+    }
     class Project {
       id
       org_id
+      team_id
       name
       repo_path
       default_branch
@@ -195,7 +217,11 @@ classDiagram
     Department "1" --> "*" Member : belongs
     Member --> Member : manager
     Member <|-- DigitalEmployee : kind=agent
-    Organization "1" --> "*" Project : owns
+    Organization "1" --> "*" Team : has
+    Team "1" --> "*" TeamMembership : includes
+    Member "1" --> "*" TeamMembership : joins
+    Member "1" --> "*" MemberIdentity : maps
+    Team "1" --> "*" Project : owns
     Department "1" --> "*" Project : owns
     Project "1" --> "*" ChannelBinding : bound
     ChannelBinding "1" --> "*" Conversation : maps
@@ -215,7 +241,8 @@ classDiagram
 
 | 现实组织 / 工厂 | Super Agent 2.0 | 说明 |
 |---|---|---|
-| 公司/组织 | `Organization` | 一个组织对应一个 Super Agent 域；Mattermost 里通常是一个 Team |
+| 公司/组织 | `Organization` | 事实存在的组织/租户，是成员目录、部门、权限、审计的边界；**不是**一个 Mattermost Team |
+| 协作团队/临时队伍 | `Team` + `TeamMembership` | 为项目/任务临时拉起或常设的协作队伍，可跨部门、可归档；Mattermost Team 映射到这里 |
 | 部门/职能中心 | `Department`（树形） | 产品、研发、运维、数字员工部…；在 Mattermost 可映射为频道分组/目录属性 |
 | 岗位 / 职责 | `Member.title` + `DigitalEmployee.instructions` + `Skill` | 人类与数字员工都有岗位；数字员工还有执行后端（ACP）与人设 |
 | 员工 | `Member`（Human Member） | Mattermost 人类账号 ↔ 成员 |
@@ -264,9 +291,55 @@ flowchart LR
 
 ---
 
-## 5. 组织与成员模型（2.0 已实现的底座）
+## 5. 组织与成员模型
 
-2.0 已先在 `im-service` + `web-client` 落地了“组织/部门/成员/数字员工管理”最小闭环，详见 [ORG-AND-DIGITAL-EMPLOYEE.md](ORG-AND-DIGITAL-EMPLOYEE.md)。设计上保留如下扩展点：
+### 5.1 已确认决策：Organization ≠ Mattermost Team（2026-12-29）
+
+**组织是事实存在的，Mattermost Team 可以是临时拉起来的队伍，不是 1:1。**
+
+- **Organization（组织）**：公司/团队的事实组织边界，持有成员目录、部门、岗位、汇报线、在职状态、权限、审计；一个组织可以长期存在，不随 IM Team 增减。
+- **Department（部门）**：组织内的常设职能结构（产品部/研发部/运维部/数字员工部等），是“事实组织”的一部分。
+- **Team（协作团队 / Collaboration Team）**：为某个项目、任务或目标临时拉起来的队伍（也可以长期存在）；成员可来自不同部门；可以绑定 Mattermost Team / 频道；任务结束可归档；**不是组织本身**。
+- **映射关系**：一个 Organization 可以拥有 **N 个 Team**；一个 Team 只属于一个 Organization（跨组织协作后续作为 guest/外部成员场景单独设计）。Mattermost 的 Team 概念映射为 `Team`（协作团队），不是 `Organization`。
+- **成员归属**：人类/数字员工在 Organization + Department 中只有一个“人事归属”；加入多个 Team 只是 `TeamMembership`，不改变部门/汇报线。
+
+```mermaid
+flowchart TB
+    subgraph ORG["Organization（事实组织，1 个）"]
+      direction TB
+      D1["Department 产品部"]
+      D2["Department 研发部"]
+      D3["Department 运维部"]
+      D4["Department 数字员工部"]
+      H["人类成员"]
+      A["数字员工"]
+      D1 --- H
+      D2 --- H
+      D4 --- A
+    end
+    subgraph TEAMS["协作团队（N 个，可临时/跨部门）"]
+      T1["Team: 双十一大促临时项目组<br/>Mattermost Team A"]
+      T2["Team: 核心平台长期团队<br/>Mattermost Team B"]
+      T3["Team: 客户交付临时群组<br/>Mattermost Team C（结束后归档）"]
+    end
+    ORG -->|"1 : N（成员可加入多个 Team）"| TEAMS
+    H -.->|TeamMembership| T1
+    A -.->|TeamMembership| T1
+    H -.->|TeamMembership| T2
+    A -.->|TeamMembership| T2
+    T3 -. 归档 .-> T3
+```
+
+**规则**
+
+1. Mattermost Team/Channel 可以重建、改名、归档；**Organization/Department/成员人事关系不随 IM Team 变化**。
+2. Team 可绑定 Project（仓库/频道）作为协作上下文；也可只是临时沟通队伍（无项目绑定）。
+3. 数字员工属于 Organization/Department（一个归属），可被加入多个 Team/Channel/DM。
+4. Admin Console 管 Organization/Department/Team/Project；Mattermost 管 Team 的聊天与频道；通过 `TeamBinding` + `ChannelBinding` 关联。
+
+### 5.2 2.0 Phase-0 已实现的组织与成员
+
+2.0 已先在 `im-service` + `web-client` 落地了“组织/部门/成员/数字员工管理”最小闭环，详见 [ORG-AND-DIGITAL-EMPLOYEE.md](ORG-AND-DIGITAL-EMPLOYEE.md)。设计上保留如下扩展点（`Team/TeamMembership` 为 2.0 目标模型，当前实现尚未落地）：
 
 ```mermaid
 flowchart TB
@@ -612,19 +685,27 @@ stateDiagram-v2
 | D4 | 后端 Worker 统一走 ACP（多适配器） | 复用现有 CLI Agent 生态，不重造 Agent | 不同适配器能力不一（vision/list/resume）需能力矩阵 |
 | D5 | 先设计、后实现 UI；先 Mattermost 插件 + Admin Console | 避免把精力投入到不成熟的 demo UI | 现有自研 WebUI 仅作过渡/管理页 |
 | D6 | 2.0 先做组织/成员底座，再向 worktree/PR/审批/控制面演进 | 组织映射是软件工厂的前提；风险可控 | 需要清晰的阶段验收与兼容策略 |
+| D7 | Organization 是事实组织；Mattermost Team 映射为 Team（协作团队），1:N，可临时/跨部门/归档 | 组织边界稳定，Team 是协作方式；避免把临时队伍当组织 | 新增 Team/TeamBinding/TeamMembership 模型；Mattermost 插件按 Team/Channel 绑定项目 |
+| D8 | 一个数字员工 = 一个 IM 账号（每平台）；独立 Bot/身份，不共享账号 | 身份真实、可审计、可停用/移交；@/DM/消息/产物归属清晰 | Admin Console 自动/手动开通映射 MemberIdentity；飞书多 Bot 能力需适配验证 |
+| D9 | Admin Console 为独立 Web 管理后台；Mattermost System Console 仅插件设置 | 管理界面复杂且跨 IM；不绑定单一 IM 门户 | 先以现有 WebUI/静态资源过渡，后续独立部署；插件提供跳转 |
 
 ---
 
-## 13. 待决策问题（需要产品确认）
+## 13. 已确认决策与待决策问题
 
-1. **组织与 Mattermost Team 的映射粒度**：一个 Mattermost Team 对应一个 Organization，还是 Organization 可跨多个 Team？建议先 1:1。
-2. **部门与 Mattermost Channel 的关系**：部门是否自动创建/绑定一个部门频道？群聊/项目频道如何映射？
-3. **数字员工 Bot 的开通方式**：每个数字员工一个 Mattermost Bot account（推荐），还是共享一个 bot + 卡片显示数字员工名字？前者身份真实、后者开通简单。
-4. **Admin Console 的部署形态**：独立 Web 应用（推荐，服务 `Organization/Project/Skill/Policy/Audit`）还是 Mattermost 插件 system console section？
-5. **审批/权限的强制范围**：所有 worker 写操作是否都需要 pre-approval，还是仅高风险（写工作区外/网络/部署/删除）需要？
-6. **项目 repo 来源**：本地路径绑定、Git URL clone、还是两者都支持？PR  provider 先做 GitHub 还是本地 branch/diff？
-7. **飞书的数字员工身份**：一个飞书 App/Bot 统一发卡片（当前）是否可接受，还是需要多 Bot 让每个数字员工有独立身份？
-8. **多 IM 优先级**：Mattermost → 飞书 → Slack/Teams/WeCom/DingTalk 的顺序是否符合目标客户？
+### 13.1 已确认（2026-12-29）
+
+1. **Organization ≠ Mattermost Team，不是 1:1**：Organization 是事实存在的组织（成员目录/部门/岗位/汇报线/权限/审计边界）；Mattermost Team 是项目/临时协作队伍，映射为 `Team`（Collaboration Team），一个 Organization 可以有 N 个 Team，可临时创建、跨部门、归档；成员在组织/部门中只有一个归属，Team 通过 `TeamMembership` 加入。详见 §5.1。
+2. **一个数字员工，一个账号**：每个数字员工在每个接入的 IM 平台拥有**独立账号**（Mattermost 为一个独立 Bot Account；飞书为一个独立 Bot/App 身份，平台能力需适配验证）；禁止多个数字员工共用同一个 bot 账号再靠卡片文字伪装身份。组织身份是 `Member.id`，平台账号通过 `MemberIdentity(member_id, provider, external_account_id, account_type)` 映射；头像/姓名/岗位/部门/状态/在线/停用均以该账号呈现。详见 [IM-INTEGRATION.md](IM-INTEGRATION.md)。
+3. **Admin Console 形态：独立专业 Web 管理后台（推荐/已定）**：Admin Console 是独立 Web 应用（可作为 `im-service` 的独立管理前端起步，后续独立服务/域名），面向管理员，负责组织/部门/Team/成员/数字员工/项目/Skills/策略/审批/审计/用量/IM 集成配置；Mattermost System Console **只保留插件必要配置**（Bridge URL/Token/开关）；Mattermost 插件 RHS 专注任务/审批/交付，并提供“打开 Admin Console”跳转。原因：组织管理与审计表格重、跨 IM 通用、不能依赖某一个 IM 的门户与登录；Mattermost System Console 的插件设置页不适合承载复杂管理界面。详见 [UI-UX.md](UI-UX.md) §5。
+
+### 13.2 仍需确认
+
+1. **部门与 Mattermost Channel 的关系**：部门是否自动创建/绑定一个部门频道（建议：部门≠频道，频道按项目/Team 建，部门频道可选）？
+2. **项目 repo 来源**：本地路径绑定、Git URL clone、还是两者都支持？PR provider 先做 GitHub 还是本地 branch/diff？
+3. **审批/权限的强制范围**：所有 worker 写操作都需要 pre-approval，还是仅高风险（写工作区外/网络/部署/删除）需要？
+4. **Team 是否允许跨组织外部成员（guest）**：第一阶段先不允许，还是预留外部协作者模型？
+5. **多 IM 优先级**：Mattermost → 飞书 → Slack/Teams/WeCom/DingTalk 的顺序是否符合目标客户？
 
 ---
 

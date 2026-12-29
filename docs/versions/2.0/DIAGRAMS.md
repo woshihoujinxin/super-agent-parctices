@@ -16,47 +16,53 @@
 
 文件：`docs/versions/2.0/assets/design-fig2.svg`
 
-### 图 3：5. 组织与成员模型（2.0 已实现的底座）
+### 图 3：5.1 已确认决策：Organization ≠ Mattermost Team（2026-12-29）
 
-![5. 组织与成员模型（2.0 已实现的底座）](assets/design-fig3.svg)
+![5.1 已确认决策：Organization ≠ Mattermost Team（2026-12-29）](assets/design-fig3.svg)
 
 文件：`docs/versions/2.0/assets/design-fig3.svg`
 
-### 图 4：6.1 分层架构（逻辑视图）
+### 图 4：5.2 2.0 Phase-0 已实现的组织与成员
 
-![6.1 分层架构（逻辑视图）](assets/design-fig4.svg)
+![5.2 2.0 Phase-0 已实现的组织与成员](assets/design-fig4.svg)
 
 文件：`docs/versions/2.0/assets/design-fig4.svg`
 
-### 图 5：6.2 进程/部署视图（本地/私有化优先）
+### 图 5：6.1 分层架构（逻辑视图）
 
-![6.2 进程/部署视图（本地/私有化优先）](assets/design-fig5.svg)
+![6.1 分层架构（逻辑视图）](assets/design-fig5.svg)
 
 文件：`docs/versions/2.0/assets/design-fig5.svg`
 
-### 图 6：7.1 人类与数字员工在 IM 中对话并交付
+### 图 6：6.2 进程/部署视图（本地/私有化优先）
 
-![7.1 人类与数字员工在 IM 中对话并交付](assets/design-fig6.svg)
+![6.2 进程/部署视图（本地/私有化优先）](assets/design-fig6.svg)
 
 文件：`docs/versions/2.0/assets/design-fig6.svg`
 
-### 图 7：7.2 数字员工 ↔ 数字员工协作（IM 互通）
+### 图 7：7.1 人类与数字员工在 IM 中对话并交付
 
-![7.2 数字员工 ↔ 数字员工协作（IM 互通）](assets/design-fig7.svg)
+![7.1 人类与数字员工在 IM 中对话并交付](assets/design-fig7.svg)
 
 文件：`docs/versions/2.0/assets/design-fig7.svg`
 
-### 图 8：7.3 组织 / 数字员工管理流程
+### 图 8：7.2 数字员工 ↔ 数字员工协作（IM 互通）
 
-![7.3 组织 / 数字员工管理流程](assets/design-fig8.svg)
+![7.2 数字员工 ↔ 数字员工协作（IM 互通）](assets/design-fig8.svg)
 
 文件：`docs/versions/2.0/assets/design-fig8.svg`
 
-### 图 9：8. 任务与审批状态机（设计基线）
+### 图 9：7.3 组织 / 数字员工管理流程
 
-![8. 任务与审批状态机（设计基线）](assets/design-fig9.svg)
+![7.3 组织 / 数字员工管理流程](assets/design-fig9.svg)
 
 文件：`docs/versions/2.0/assets/design-fig9.svg`
+
+### 图 10：8. 任务与审批状态机（设计基线）
+
+![8. 任务与审批状态机（设计基线）](assets/design-fig10.svg)
+
+文件：`docs/versions/2.0/assets/design-fig10.svg`
 
 ## ARCHITECTURE.md
 

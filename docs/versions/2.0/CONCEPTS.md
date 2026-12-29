@@ -24,6 +24,14 @@
   | `dept_digital` | 数字员工部 | 数字员工（ACP Agent）归属部门 |
 - 约束：部门名在组织内唯一；不能形成父子环；有成员或有子部门时不能删除。
 
+### 1.2.1 Team（协作团队 / Collaboration Team）
+
+- **Team 是协作单位，不是组织本身**：为某个项目/目标临时拉起来的队伍（也可长期存在），可跨部门、可加入/退出、可归档。
+- 一个 `Organization` 有 N 个 `Team`；Team 通过 `TeamMembership { team_id, member_id, role }` 关联成员；成员的人事归属（Organization/Department/manager）不随 Team 变化。
+- Mattermost 的 **Team** 映射为 `Team`（`TeamBinding` 记录 `im=mattermost, external_team_id <-> team_id`），**不是** `Organization`。
+- Team 可绑定 `Project`（仓库/项目上下文）；也可只是临时沟通队伍（无项目绑定）。
+- 组织仍然可以有很多 Channel/DM/Thread；Channel 通常绑定 Project 或 Team。
+
 ### 1.3 Member（成员）与 Person（人）
 
 - **Member** 是组织内一切“可被 @、可被加入会话、可承担任务”的实体。
@@ -50,6 +58,13 @@
 
 - `active`（在职/启用）：可被加入会话、可发消息、可被 @ 触发。
 - `disabled`（停用）：不能被触发、不能发送消息；保留历史消息、任务、审计关系；可重新启用。
+
+### 1.4.1 MemberIdentity（平台账号映射）
+
+- 组织身份是 `Member.id`；成员在某个 IM 平台上的账号通过 `MemberIdentity { member_id, provider, external_account_id, account_type: bot|user, status }` 映射。
+- **一个数字员工，一个账号**：每个数字员工在每个接入的 IM 平台上拥有独立账号（Mattermost：独立 Bot Account；飞书：独立 Bot/App 身份，具体开通能力由 Provider 适配验证）；不允许多个数字员工共用一个账号靠卡片文字伪装身份。
+- 数字员工账号承载：头像、姓名、岗位/部门（profile 展示）、在线/忙碌、DM、@ 提及、消息/卡片/产物归属、停用/离职停用、审计。
+- 人类成员对应平台的 user 账号；`MemberIdentity` 同样用于人类成员（如 Mattermost user id ↔ Member.id）。
 
 ### 1.5 组织结构三要素
 
@@ -123,6 +138,9 @@ flowchart LR
 - [x] 数字员工与人类一样可被加入单聊/群聊、被 @、被显示在成员目录。
 - [x] 人类↔人类、人类↔数字员工、数字员工↔数字员工三种会话都支持。
 - [x] 1.0 的 API/事件/消息格式保持向后兼容：新增字段全部 `#[serde(default, skip_serializing_if = ...)]`。
+- [x] Organization 是事实组织；Mattermost Team 映射为 Team（协作团队），Organization 与 Mattermost Team 不是 1:1；Organization 1:N Team；成员在组织/部门只有一个归属，Team 通过 TeamMembership 加入。
+- [x] 一个数字员工在每个 IM 平台一个独立账号（Mattermost 独立 Bot Account；飞书独立 Bot/App 身份），通过 MemberIdentity 与 Member.id 映射，不共享账号。
+- [x] 管理后台采用独立 Web 的 Admin Console；Mattermost System Console 只放插件必要配置，Mattermost 插件 RHS 只承载任务/审批/交付，并提供 Admin Console 跳转。
 
 ## 5. 术语映射（1.0 → 2.0）
 

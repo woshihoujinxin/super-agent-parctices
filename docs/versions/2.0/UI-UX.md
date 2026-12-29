@@ -125,7 +125,19 @@ flowchart TB
 
 ## 5. Super Agent Admin Console（管理后台）设计
 
-> 独立专业后台，不承担日常聊天；现有自研 WebUI 的组织/数字员工页可作为过渡基础重构。推荐左侧导航（LHS）+ 主内容区 + 右侧抽屉（编辑/详情），暗色/亮色切换。
+> **已确认：Admin Console 是独立 Web 管理后台**，不承担日常聊天；现有自研 WebUI 的组织/数字员工页可作为过渡基础重构。推荐左侧导航（LHS）+ 主内容区 + 右侧抽屉（编辑/详情），暗色/亮色切换。
+>
+> **为什么不用 Mattermost System Console 做主管理后台？**
+>
+> | 维度 | 独立 Admin Console（选定） | Mattermost System Console / 插件页 |
+> |---|---|---|
+> | 管理对象 | 组织/部门/Team/成员/数字员工/项目/Skills/策略/审批/审计/用量/多 IM 集成 | 只适合当前 Mattermost 实例的插件配置 |
+> | 界面复杂度 | 重表格、组织树、筛选、审计日志、批量操作、跨页跳转 | 插件设置页能力有限，难以承载复杂后台 |
+> | 跨 IM | 同一后台管理 Mattermost/飞书/Slack/Teams… | 绑定 Mattermost |
+> | 登录/权限 | 可独立接 SSO/RBAC/管理员角色 | 只能借 Mattermost 登录/系统管理员 |
+> | 部署 | 独立 Web 应用/域名（可先与 im-service 同机） | 依赖 Mattermost 运行 |
+>
+> 因此：**Mattermost System Console 只保留插件必要配置**（Bridge URL / Integration Token / 功能开关）；**Admin Console 是组织与数字员工管理的唯一主后台**；Mattermost 插件 RHS 只负责与聊天强相关的任务/审批/交付，并提供“打开 Admin Console”跳转。
 
 ### 5.1 导航结构
 
@@ -133,7 +145,8 @@ flowchart TB
 Super Agent Admin
 ├─ 概览 Dashboard（任务/数字员工/审批/错误/用量）
 ├─ 组织
-│   ├─ 组织架构（Org Tree / Departments）
+│   ├─ 组织架构（Org Tree / Departments；Organization 是事实组织）
+│   ├─ 协作团队（Teams；可临时/跨部门/归档，绑定 Mattermost Team）
 │   └─ 成员目录（人类成员 + 数字员工，按部门/类型/状态筛选）
 ├─ 数字员工
 │   ├─ 数字员工列表（状态/岗位/部门/负责人/ACP 后端/负载）
@@ -185,7 +198,7 @@ Super Agent Admin
 ```
 
 - 组织树支持部门增删改、上级部门、查看人数；删除有成员/子部门的提示阻止。
-- 数字员工详情含能力矩阵（可用/vision/session/resume/登录状态），ACP 适配器来自 runtime `/api/agents` 与 bridge 能力探测。
+- 数字员工详情含能力矩阵（可用/vision/session/resume/登录状态），ACP 适配器来自 runtime `/api/agents` 与 bridge 能力探测；含 **IM 账号映射**（每个数字员工每个平台一个独立账号，如 Mattermost Bot Account / 飞书 Bot 身份，可查看/开通/停用）。
 - “单聊”动作：在 Mattermost 中打开/定位与数字员工的 DM（Admin Console 可生成链接或通过插件 API 创建 DM），方便“像找同事一样找数字员工”。
 - 审批/项目/审计等页面沿用同一布局规范（列表 + 筛选 + 详情抽屉 + 操作反馈）。
 

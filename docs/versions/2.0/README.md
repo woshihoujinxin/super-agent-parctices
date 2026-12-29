@@ -3,7 +3,7 @@
 > 版本：**2.0**（基于 1.0 / `v0.1.0-mvp`）
 > 日期：2026-12-28
 > 1.0 文档归档（物理迁移，docs 根目录不再保留 1.0 副本）：[../1.0/README.md](../1.0/README.md)
-> 设计决策：**不自研 IM 客户端**；Mattermost 作为主 IM 宿主并通过官方插件嵌入 Super Agent，飞书/H5 作为外部/移动入口；独立 Admin Console 做组织与平台管理。
+> 已确认设计决策（2026-12-29）：**不自研 IM 客户端**；Mattermost 作为主 IM 宿主并通过官方插件嵌入 Super Agent，飞书/H5 作为外部/移动入口；**Organization 是事实组织，Mattermost Team 映射为 Team（协作团队/临时队伍），不是 1:1**；**一个数字员工一个账号**（每平台独立 Bot/身份，通过 MemberIdentity 映射）；**Admin Console 为独立 Web 管理后台**（Mattermost System Console 仅插件必要配置，插件 RHS 专注任务/审批/交付并跳转 Admin Console）。
 > 本版本主题：**组织 + 人 + 数字员工统一管理，以及它们在 IM 中的互通**
 
 ## 为什么有 2.0

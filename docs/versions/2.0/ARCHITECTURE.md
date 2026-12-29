@@ -79,7 +79,7 @@ flowchart LR
 | **Workspace/Git Service**（目标） | 项目 repo 注册、每任务 worktree、branch/diff/patch/PR、清理 | Prompt/模型 |
 | **Approval/Policy**（目标/部分 in orchestrator） | Needs you 收件箱、权限审批、澄清回答、验收动作；策略校验 | 模型调用 |
 | **Audit/Usage**（目标） | 审计事件查询、用量/成本归因、成员操作日志 | 业务规则 |
-| **Admin Console**（独立 Web） | 组织/部门/成员/数字员工、项目、Skills、策略、审计/用量、IM 集成配置 | 日常聊天 |
+| **Admin Console**（独立 Web） | 组织/部门/Team/成员/数字员工、项目、Skills、策略、审计/用量、IM 集成配置、数字员工账号映射与开通；已确认作为唯一主管理后台 | 日常聊天；Mattermost System Console 仅放插件必要配置 |
 
 ---
 
@@ -152,8 +152,12 @@ sequenceDiagram
 
 ### 4.2 关键实体字段（目标补充）
 
-- `Project { id, org_id, name, description, repo_path, default_branch, owner_department_id, created_at }`
-- `ChannelBinding { im, tenant_id, external_channel_id, external_thread_id, project_id, created_at }`
+- `Team { id, org_id, name, purpose, kind: project|squad|temporary, status: active|archived, created_at }`（Organization 1:N Team；组织事实存在，Team 为协作团队）
+- `TeamBinding { team_id, provider, external_team_id, created_at }`（Mattermost Team ↔ Team；不是 Organization）
+- `TeamMembership { team_id, member_id, role, joined_at }`
+- `MemberIdentity { member_id, provider, external_account_id, account_type: bot|user, credentials_ref?, status }`（**一个数字员工每个平台一个独立账号**；如 Mattermost Bot Account）
+- `Project { id, org_id, team_id?, name, description, repo_path, default_branch, owner_department_id, created_at }`
+- `ChannelBinding { im, tenant_id, external_channel_id, external_thread_id, project_id?, team_id?, created_at }`
 - `Workspace { id, root_id, project_id, kind, path, branch, base_commit, status }`
 - `Approval { id, root_id, node_key, kind, state, assignee_id, requested_by, payload, resolved_by, resolved_at, comment }`
 - `Skill { id, scope, org_id, department_id, channel_binding_id, member_id, name, instructions, enabled }`
@@ -199,7 +203,7 @@ flowchart LR
 
 - Mattermost：Docker Compose（已有 `.run/im-poc/mattermost/`），团队唯一 IM 宿主。
 - Super Agent 服务：单机进程或 docker compose；`start-all.ps1` 默认多 Agent 配置；动态 LAN IP 已具备；数据根隔离/备份恢复已具备。
-- 管理控制台：可先用 `im-service` 静态资源/独立 Web 构建，后续独立前端部署；访问控制待加管理员鉴权。
+- 管理控制台：Admin Console 独立 Web 应用（可先以 `im-service` 静态资源/独立前端构建过渡，后续独立部署）；Mattermost System Console 只保留插件配置（Bridge URL/Token/开关）；访问控制/SSO 待加。
 
 ---
 
