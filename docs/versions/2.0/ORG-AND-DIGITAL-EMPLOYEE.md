@@ -61,6 +61,15 @@ pub struct ChannelBinding {
     pub created_at: String,
 }
 
+// 审计事件（组织/团队/项目/成员/账号等变更留痕；当前 actor=admin）
+pub struct AuditEvent {
+    pub id: String, pub at: String, pub actor: String,
+    pub action: String,        // 如 team.created / project.updated / identity.deleted
+    pub target_type: String,   // organization | department | team | identity | project | channel_binding | member
+    pub target_id: String,
+    pub summary: String,
+}
+
 // 平台账号映射（一个数字员工在每个 IM 平台一个独立账号，不共享 bot）
 pub struct MemberIdentity {
     pub id: String, pub member_id: String,
@@ -86,6 +95,7 @@ teams: Vec<Team>,               // #[serde(default)] 协作团队
 identities: Vec<MemberIdentity>,// #[serde(default)] IM 账号映射
 projects: Vec<Project>,         // #[serde(default)] 项目/仓库
 channel_bindings: Vec<ChannelBinding>, // #[serde(default)] 频道绑定
+audit: Vec<AuditEvent>,         // #[serde(default)] 审计日志（最多保留 2000 条）
 ```
 
 - 所有变更写入 `journal.jsonl`（新增 `organization` / `department` / `department_removed` / `team` / `team_removed` / `identity` / `identity_removed` / `project` / `project_removed` / `channel_binding` / `channel_binding_removed` 事件；`project_removed` 回放时同步级联移除其频道绑定），再原子写 `state.json` + `.bak`；
@@ -160,6 +170,17 @@ channel_bindings: Vec<ChannelBinding>, // #[serde(default)] 频道绑定
 | `DELETE /api/channel-bindings/{id}` | — | 解除绑定 |
 
 广播事件：`project.created`、`project.updated`、`project.deleted`、`channel_binding.created`、`channel_binding.updated`、`channel_binding.deleted`。语义：同一外部频道/话题只绑一个项目；线程（`external_thread_id`）可精确到话题；具体任务 worktree 落入项目 `repo_path` 为后续迭代。
+
+### 2.6 审计日志（Audit）
+
+| 方法/路径 | 请求 | 说明 |
+|---|---|---|
+| `GET /api/audit` | `?limit=200&action=&target_type=`（均可选） | `{events:[...], total, limit}`，按时间倒序（最新在前）；`limit` 默认 200，范围 1..1000；可按 `action`、`target_type` 精确筛选 |
+
+- 写入点：组织更新；部门/团队/项目/频道绑定/IM 账号映射 的创建、更新、删除；成员/数字员工 创建与更新（含停用/启用）。
+- 存储：`PersistedState.audit`（最多 2000 条，超出丢弃最旧）+ journal 事件 `audit`；重启后保留。广播 `audit.created`。
+- 当前 `actor` 固定为 `admin`（Admin Console 尚未接入 SSO/RBAC）；接入后改为真实登录用户。
+- 注意：`log_audit` 同时更新内存状态与 journal/snapshot，保证 `/api/audit` 立即返回且重启可回放。
 
 ## 3. IM 互通（人 ↔ 人、人 ↔ 数字员工、数字员工 ↔ 数字员工）
 

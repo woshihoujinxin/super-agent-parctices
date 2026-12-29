@@ -164,6 +164,35 @@ impl Default for MemberIdentity {
     }
 }
 
+/// Audit trail event (2.0): who changed which organization entity and when.
+/// Actor is `admin` until Admin Console RBAC/SSO lands; records survive restarts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuditEvent {
+    pub id: String,
+    pub at: String,
+    #[serde(default)]
+    pub actor: String,
+    pub action: String,
+    pub target_type: String,
+    pub target_id: String,
+    #[serde(default)]
+    pub summary: String,
+}
+
+impl Default for AuditEvent {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            at: String::new(),
+            actor: "admin".into(),
+            action: String::new(),
+            target_type: String::new(),
+            target_id: String::new(),
+            summary: String::new(),
+        }
+    }
+}
+
 /// Project / repository registry (2.0): a software-factory project owned by an
 /// organization, optionally attached to a collaboration team and department.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -14,13 +14,15 @@
 
 | 页面 | 路由 | 能力 |
 |---|---|---|
-| 概览 | `#/overview` | 组织横幅、成员/部门/团队/IM 账号/任务/ACP Agent 统计、6 服务健康探针、Agent 池在线状态、最近任务 |
+| 概览 | `#/overview` | 组织横幅、成员/部门/团队/项目/IM 账号/任务/ACP Agent 统计、6 服务健康探针、Agent 池在线状态、最近任务 |
+| 快速上手 | `#/guide` | 7 步新手使用步骤、当前准备情况检查清单、入口一览、常见问题 FAQ |
 | 组织架构 | `#/organization` | 编辑组织信息；部门树新增/编辑/删除；部门成员统计 |
 | 协作团队 | `#/teams` | 新建/编辑/归档/恢复/删除 Team；类型 `project|squad|temporary`；Mattermost Team ID 绑定；跨部门成员（人类 + 数字员工） |
 | 项目与频道 | `#/projects` | Project 仓库/默认分支/负责部门/协作团队/状态 CRUD；ChannelBinding 绑定/编辑/解绑（频道/话题、平台、项目、团队、外部 Team ID）；删除项目级联解绑 |
 | 成员与数字员工 | `#/members` | 搜索/部门/类型/状态筛选；新增/编辑/停用成员与数字员工；**IM 账号映射**（添加/停用/启用/解除；一成员一平台一账号） |
 | ACP Agents | `#/agents` | Agent 池（在线/不可用、默认 Agent、绑定数字员工）、AgentDefinition 角色表 |
 | 任务与运行 | `#/tasks` | orchestrator `/api/runtime` 任务列表（状态/工单/计划来源/节点进度/会话/创建时间） |
+| 审计日志 | `#/audit` | 审计事件表（时间/动作/对象/摘要/操作者），支持搜索、动作/对象类型筛选、刷新 |
 | 系统状态 | `#/system` | 服务健康明细与外部入口链接（Mattermost / IM WebUI / H5 / Artifact） |
 
 - 主题：亮色/暗色（localStorage `sa_admin_theme`）；响应式：≤1100px 两列、≤820px 单列 + 抽屉侧栏。
@@ -34,6 +36,7 @@
 | `GET /health` | `{status:"ok", service:"admin-console", version:"2.0"}` |
 | `GET /api/overview` | 聚合组织/部门/成员/团队/身份映射/Agents/任务/服务健康 |
 | `GET /api/tasks` | 归一化的任务列表（来源 orchestrator `/api/runtime`） |
+| `GET /api/audit` | 代理 im-service `/api/audit?limit=500`（审计日志，最新在前） |
 | `GET /api/runtime/agents` | 代理 orchestrator `/api/agents` |
 | `GET/POST /api/organization`、`/api/departments*`、`/api/teams*`、`/api/projects*`、`/api/channel-bindings*`、`/api/members/*`、`/api/identities*` | 代理 `im-service`（组织/部门/团队/项目/频道绑定/成员/数字员工/IM 账号映射） |
 
@@ -63,15 +66,20 @@ cargo run -p admin-console   # 直接以默认 env 启动（需 im-service/orche
 
 # 完整栈
 pwsh scripts/start-all.ps1
+# 一键：服务没起就启动（保留数据），然后打开浏览器
+pwsh scripts/open-admin.ps1
 # 打开 http://127.0.0.1:8088
 ```
+
+首次使用请看 [docs/versions/2.0/USER-GUIDE.md](../../../docs/versions/2.0/USER-GUIDE.md)（页面内「快速上手」有同一份引导）。
 
 测试：`serves_health_and_embedded_spa`（健康检查、内嵌页面、静态资源、favicon）、`token_gate_protects_api_when_configured`（令牌门保护 API 而静态资源可用）。端到端验证见 [docs/versions/2.0/ROADMAP.md](../../../docs/versions/2.0/ROADMAP.md) §1.5/§1.6 与截图 `docs/versions/2.0/assets/admin-console-*.png`。
 
 ## 后续
 
-- Skills/策略/审批收件箱/审计/用量；
+- Skills/策略、审批收件箱、用量；
 - SSO/RBAC 与细粒度权限；
 - Mattermost Bot Account 自动开通（创建 Bot + 写 `MemberIdentity`）与飞书独立 Bot/App 身份适配；
+- 真实登录用户写入审计 `actor`（当前固定 `admin`）；
 - 从 Admin Console 一键跳转 Mattermost DM；
 - 单聊/项目绑定与 Mattermost 插件 RHS 的联动。

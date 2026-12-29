@@ -142,6 +142,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/members/{id}", patch(proxy_update_member))
         .route("/api/runtime/agents", get(proxy_runtime_agents))
         .route("/api/tasks", get(tasks))
+        .route("/api/audit", get(proxy_audit))
         .layer(cors);
     if !state.config.admin_token.is_empty() {
         router = router.layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
@@ -251,6 +252,16 @@ async fn forward_json(
         )
             .into_response(),
     }
+}
+
+async fn proxy_audit(State(state): State<AppState>) -> Response {
+    forward_json(
+        &state,
+        reqwest::Method::GET,
+        &format!("{}/api/audit?limit=500", state.config.im_url),
+        None,
+    )
+    .await
 }
 
 async fn proxy_organization(State(state): State<AppState>) -> Response {

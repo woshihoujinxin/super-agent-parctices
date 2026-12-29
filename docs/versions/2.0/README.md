@@ -26,6 +26,7 @@
 | [ARCHITECTURE.md](ARCHITECTURE.md) | 2.0 技术架构：组件职责、接口/事件、数据模型与持久化、worktree/PR 设计、隔离安全部署、兼容性与可观测性 |
 | [IM-INTEGRATION.md](IM-INTEGRATION.md) | **IM 集成设计**：为什么不自研 IM；Mattermost 主宿主 + 插件面；IM ↔ 组织概念映射；Provider 契约与能力矩阵；飞书/H5；后续 Slack/Teams/WeCom/钉钉 |
 | [UI-UX.md](UI-UX.md) | **界面设计**：Mattermost RHS 工作台 / 卡片 / 数字员工 Bot / 频道项目绑定；Admin Console 导航与线框；飞书/H5；设计系统与分期验收 |
+| **[USER-GUIDE.md](USER-GUIDE.md)** | **新手使用指南**：一键启动、首次使用 7 步（组织/团队/成员/数字员工/IM 账号/项目与频道/去 IM 干活）、页面速查、数据安全、常见问题 |
 | [ORG-AND-DIGITAL-EMPLOYEE.md](ORG-AND-DIGITAL-EMPLOYEE.md) | 2.0 Phase-0 已实现的：组织/部门/成员/数字员工的数据模型、API、过渡 WebUI、IM 互通规则（含防循环）与兼容性 |
 | [ROADMAP.md](ROADMAP.md) | 1.0 → 2.0 已做与后续产品化路线（Mattermost 专业界面、worktree/沙箱/审批、Skills/MCP、控制面）和验收标准 |
 | [DIAGRAMS.md](DIAGRAMS.md) | 全部设计图（Mermaid 源 + 渲染 SVG）：组织/软件工厂/架构/时序/状态机/IM 集成/UI 地图 |
@@ -58,9 +59,10 @@
   - 数据契约：`projects/contracts/code/src/lib.rs`
   - IM 服务/组织 API/数据持久化/IM 触发规则：`projects/im-service/code/src/lib.rs`
   - 过渡 WebUI「组织与数字员工」：`projects/web-client/code/web/{index.html,app.js,styles.css}`
-  - **独立 Admin Console**（`:8088`）：`projects/admin-console/code/src/lib.rs` + `web/{index.html,app.js,styles.css}`（概览/组织架构/协作团队/项目与频道绑定/成员与数字员工/IM 账号映射/ACP Agents/任务与运行/系统状态）
+  - **独立 Admin Console**（`:8088`）：`projects/admin-console/code/src/lib.rs` + `web/{index.html,app.js,styles.css}`（快速上手/概览/组织架构/协作团队/项目与频道绑定/成员与数字员工/IM 账号映射/ACP Agents/任务与运行/审计日志/系统状态）
+  - 一键启动：`scripts/open-admin.ps1`；使用指南：`docs/versions/2.0/USER-GUIDE.md`
 - 测试：
   - `im-service` 新增 `organization_departments_and_digital_employee_lifecycle`、`teams_belong_to_organization_and_support_members_archive_delete`、`member_identities_enforce_one_account_per_platform_and_persist`、`projects_and_channel_bindings_lifecycle_and_persistence`、`digital_employees_can_trigger_each_other_via_im_mentions_and_dm`、`im_api_allows_agent_agent_dm_and_message_but_blocks_disabled_sender`
-  - `admin-console`：`serves_health_and_embedded_spa`、`token_gate_protects_api_when_configured`；Playwright 覆盖团队创建/归档/删除、成员筛选、IM 账号映射添加/停用/启用/解除，零 console/page error
+  - `admin-console`：`serves_health_and_embedded_spa`、`token_gate_protects_api_when_configured`；Playwright 覆盖团队创建/归档/删除、成员筛选、IM 账号映射添加/停用/启用/解除、项目与频道绑定、快速上手引导、审计日志筛选（mock），零 console/page error
   - 既有 `multi_agent_mentions_and_direct_agent_routing` 已更新为 2.0 语义（数字员工可 @ 其他数字员工、不能 @ 自己）
   - 详见 [ROADMAP.md](ROADMAP.md) 的验证记录。

@@ -11,6 +11,9 @@
     teamsFilter: { q: "", kind: "", status: "" },
     projectsFilter: { q: "", status: "" },
     tasksFilter: { q: "", state: "" },
+    audit: null,
+    auditError: "",
+    auditFilter: { q: "", action: "", target_type: "" },
     modal: null,
     modalBusy: false,
     lastError: "",
@@ -18,12 +21,14 @@
 
   const PAGES = {
     overview: { title: "概览", crumb: "工作台 / 概览" },
+    guide: { title: "快速上手", crumb: "工作台 / 快速上手" },
     tasks: { title: "任务与运行", crumb: "工作台 / 任务与运行" },
     organization: { title: "组织架构", crumb: "组织 / 组织架构" },
     teams: { title: "协作团队", crumb: "组织 / 协作团队" },
     projects: { title: "项目与频道", crumb: "组织 / 项目与频道" },
     members: { title: "成员与数字员工", crumb: "组织 / 成员与数字员工" },
     agents: { title: "ACP Agents", crumb: "平台 / ACP Agents" },
+    audit: { title: "审计日志", crumb: "平台 / 审计日志" },
     system: { title: "系统状态", crumb: "平台 / 系统状态" },
   };
 
@@ -244,7 +249,7 @@
       state.overview = data;
       state.lastError = "";
       updateChrome();
-      if (!silent || ["overview", "organization", "teams", "projects", "members", "agents", "system"].includes(state.page)) {
+      if (!silent || ["overview", "guide", "organization", "teams", "projects", "members", "agents", "system"].includes(state.page)) {
         renderCurrent();
       }
     } catch (err) {
@@ -280,6 +285,8 @@
     let html = "";
     if (state.lastError) html += `<div class="error-banner">部分数据刷新失败：${esc(state.lastError)}</div>`;
     if (page === "overview") html += renderOverview();
+    else if (page === "guide") html += renderGuide();
+    else if (page === "audit") html += renderAudit();
     else if (page === "organization") html += renderOrganization();
     else if (page === "teams") html += renderTeams();
     else if (page === "projects") html += renderProjects();
@@ -291,6 +298,9 @@
     bindPageInputs();
     if (page === "tasks" && !state.tasks) {
       loadTasks(false).then(() => { if (state.page === "tasks") renderCurrent(); });
+    }
+    if (page === "audit" && !state.audit) {
+      loadAudit(false).then(() => { if (state.page === "audit") renderCurrent(); });
     }
   }
 
@@ -511,6 +521,216 @@
         </div>
       </div>
       <div id="teams-cards" class="section-gap">${teamCardsHtml()}</div>`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Quick start guide (快速上手)
+  // ---------------------------------------------------------------------------
+  function renderGuide() {
+    const base = hostBase();
+    const digitalCount = members().filter(isDigital).length;
+    const mappedDigital = identities().length;
+    const checks = [
+      { done: departments().length > 0, optional: false, title: "已建立部门结构", hint: `当前 ${departments().length} 个部门`, href: "#/organization" },
+      { done: digitalCount > 0, optional: false, title: "已添加数字员工", hint: `当前 ${digitalCount} 个数字员工`, href: "#/members" },
+      { done: mappedDigital > 0, optional: false, title: "数字员工已映射 IM 账号", hint: `当前 ${mappedDigital} 个账号映射（一个数字员工一个账号）`, href: "#/members" },
+      { done: teams().length > 0, optional: true, title: "已建立协作团队", hint: `当前 ${teams().length} 个团队（可选，按项目/临时任务拉起）`, href: "#/teams" },
+      { done: projects().length > 0, optional: true, title: "已登记项目（仓库）", hint: `当前 ${projects().length} 个项目`, href: "#/projects" },
+      { done: channelBindings().length > 0, optional: true, title: "已绑定 IM 频道到项目", hint: `当前 ${channelBindings().length} 个频道绑定`, href: "#/projects" },
+    ];
+    const checkHtml = checks
+      .map(
+        (c) => `<div class="checklist-row">
+          <span class="dot ${c.done ? "dot-ok" : "dot-muted"}"></span>
+          <div class="checklist-main"><div class="checklist-title">${esc(c.title)}</div><div class="checklist-hint">${esc(c.hint)}</div></div>
+          ${c.done ? '<span class="pill green">已完成</span>' : c.optional ? '<span class="pill gray">可选</span>' : '<span class="pill amber">建议补充</span>'}
+          <a class="btn sm" href="${c.href}">去处理</a>
+        </div>`
+      )
+      .join("");
+    const steps = [
+      {
+        title: "确认组织与部门",
+        body: "在「组织架构」确认组织名称与部门（默认：产品部 / 研发部 / 运维部 / 数字员工部）。部门是事实组织的一部分，不会随 IM 团队变化。",
+        page: "#/organization",
+        label: "打开组织架构",
+      },
+      {
+        title: "（可选）拉起协作团队",
+        body: "在「协作团队」为项目或临时任务建 Team，可跨部门勾选人类成员与数字员工；若已有 Mattermost Team，把它的 Team ID 填到「Mattermost Team ID」。Team 可归档，不影响组织归属。",
+        page: "#/teams",
+        label: "打开协作团队",
+      },
+      {
+        title: "添加人类成员 / 数字员工",
+        body: "在「成员与数字员工」点「＋ 添加成员 / 数字员工」；数字员工需选择 ACP 执行后端（如 opencode / codex / claudecode）并填写人设说明；可设置部门、直属上级、工号。",
+        page: "#/members",
+        label: "打开成员目录",
+      },
+      {
+        title: "给数字员工配 IM 账号（一个数字员工一个账号）",
+        body: "在成员列表对应数字员工行点「账号」→ 选择平台（Mattermost / 飞书等）→ 填平台账号 ID（如 Mattermost bot user id）→ 点「添加账号映射」。同一成员在每个平台只能有一个账号，不允许共享 bot。",
+        page: "#/members",
+        label: "去配 IM 账号",
+      },
+      {
+        title: "登记项目并绑定 IM 频道",
+        body: "在「项目与频道」点「＋ 新建项目」填仓库路径 / 默认分支 / 负责部门 / 协作团队；再点「＋ 绑定频道」把 Mattermost 或飞书频道（或话题）ID 绑定到项目。一个频道/话题只能绑一个项目。",
+        page: "#/projects",
+        label: "打开项目与频道",
+      },
+      {
+        title: "去 IM 里跟数字员工干活",
+        body: "日常聊天不在 Admin Console：打开 Mattermost（:8065）或飞书 / H5（:8090/h5）或过渡 IM Web（:8081），在频道 @数字员工 或私聊它；任务完成后在 H5 查看交付物。管理后台只负责配置与观测。",
+        external: true,
+      },
+      {
+        title: "数据与重启（不会丢）",
+        body: "所有配置自动写入 im-service 的 state.json / journal.jsonl。重启用 pwsh scripts/start-all.ps1（不要带 -Fresh）；-Fresh 在数据非空时默认拒绝，备份在 .run/backups，恢复用 -RestoreBackup latest。",
+      },
+    ];
+    const stepsHtml = steps
+      .map(
+        (st, idx) => `<div class="guide-step">
+          <div class="guide-num">${idx + 1}</div>
+          <div style="min-width:0">
+            <div class="guide-step-title">${esc(st.title)}</div>
+            <div class="guide-step-body">${esc(st.body)}</div>
+            ${st.page ? `<div class="guide-step-actions"><a class="btn sm" href="${st.page}">${esc(st.label)}</a></div>` : ""}
+          </div>
+        </div>`
+      )
+      .join("");
+    return `
+      <section class="card guide-hero" style="margin-top:0">
+        <div style="display:flex;gap:16px;align-items:flex-start;justify-content:space-between;flex-wrap:wrap">
+          <div style="max-width:760px">
+            <div class="guide-hero-title">5 分钟上手 Super Agent Admin Console</div>
+            <div class="card-sub" style="font-size:12.5px;line-height:1.75">这是独立管理后台（不是聊天窗口）：在这里配置组织、数字员工、IM 账号、项目与频道绑定；日常对话与任务在 Mattermost / 飞书 / H5 里完成。第一次使用按下面 7 步走一遍即可。</div>
+          </div>
+          <div class="card-actions">
+            <a class="btn primary" href="${base}:8065/" target="_blank" rel="noopener">打开 Mattermost</a>
+            <a class="btn" href="${base}:8081/" target="_blank" rel="noopener">打开 IM Web</a>
+            <a class="btn" href="${base}:8090/h5" target="_blank" rel="noopener">打开 H5</a>
+          </div>
+        </div>
+      </section>
+      <div class="grid-2 section-gap">
+        <section class="card">
+          <div class="card-head"><div><div class="card-title">使用步骤</div><div class="card-sub">按顺序完成一次；之后日常只需要加人 / 改项目 / 看审计</div></div></div>
+          <div class="guide-steps">${stepsHtml}</div>
+        </section>
+        <div>
+          <section class="card">
+            <div class="card-head"><div><div class="card-title">当前准备情况</div><div class="card-sub">根据当前数据实时判断，点击「去处理」直接跳转</div></div></div>
+            ${checkHtml}
+          </section>
+          <section class="card section-gap">
+            <div class="card-head"><div><div class="card-title">入口一览</div><div class="card-sub">Admin Console 只做管理；聊天 / 任务在 IM</div></div></div>
+            <div class="entry-list">
+              <a class="entry-row" href="${base}:8088/"><div><div class="entry-name">Super Agent Admin Console</div><div class="entry-url">${base}:8088</div></div><span class="pill blue">管理后台</span></a>
+              <a class="entry-row" href="${base}:8065/" target="_blank" rel="noopener"><div><div class="entry-name">Mattermost（主 IM）</div><div class="entry-url">${base}:8065</div></div><span class="pill green">聊天 / 任务</span></a>
+              <a class="entry-row" href="${base}:8081/" target="_blank" rel="noopener"><div><div class="entry-name">IM Web（过渡聊天 / 调试）</div><div class="entry-url">${base}:8081</div></div><span class="pill gray">过渡</span></a>
+              <a class="entry-row" href="${base}:8090/h5" target="_blank" rel="noopener"><div><div class="entry-name">飞书 / H5 任务中心</div><div class="entry-url">${base}:8090/h5</div></div><span class="pill violet">移动 / 外部</span></a>
+            </div>
+          </section>
+        </div>
+      </div>
+      <section class="card section-gap">
+        <div class="card-head"><div><div class="card-title">常见问题</div><div class="card-sub">遇到问题先看这里</div></div></div>
+        <div class="faq-grid">
+          <div class="faq-item"><div class="faq-q">页面打不开 / 服务没启动怎么办？</div><div class="faq-a">在项目根目录运行 <code>pwsh scripts/open-admin.ps1</code>：会自动启动整套服务并打开本页面；也可以手动运行 <code>pwsh scripts/start-all.ps1</code> 后访问 <code>http://127.0.0.1:8088</code>。</div></div>
+          <div class="faq-item"><div class="faq-q">改完配置要重启吗？</div><div class="faq-a">不用。组织、团队、成员、数字员工、IM 账号、项目、频道绑定都实时写入 im-service 的 state.json / journal.jsonl，刷新页面即可看到变化。</div></div>
+          <div class="faq-item"><div class="faq-q">数据会不会丢？</div><div class="faq-a">正常重启不会。请使用 <code>pwsh scripts/start-all.ps1</code>（不要带 <code>-Fresh</code>）；<code>-Fresh</code> 在数据非空时会拒绝执行，确认清空需显式 <code>-ForceReset</code>（先备份到 <code>.run/backups</code>）。恢复：<code>pwsh scripts/start-all.ps1 -RestoreBackup latest</code>。</div></div>
+          <div class="faq-item"><div class="faq-q">为什么这里没有聊天窗口？</div><div class="faq-a">2.0 决定不自研 IM：聊天在 Mattermost / 飞书 / H5；本后台负责组织、人、数字员工、账号、项目、频道绑定、任务观测与审计。</div></div>
+          <div class="faq-item"><div class="faq-q">一个数字员工可以有多个账号吗？</div><div class="faq-a">不可以。每个数字员工在每个 IM 平台只有一个独立账号（如一个 Mattermost Bot Account），通过「成员与数字员工 → 账号」映射；停用/解除会保留历史记录与审计。</div></div>
+          <div class="faq-item"><div class="faq-q">操作历史在哪看？</div><div class="faq-a">左侧「平台 → 审计日志」记录组织/部门/团队/成员/数字员工/IM 账号/项目/频道绑定的创建、修改、删除与停用。</div></div>
+          <div class="faq-item"><div class="faq-q">现在还没做的能力？</div><div class="faq-a">Mattermost 插件 RHS 升级与 Bot 自动开通（当前账号映射由管理员录入）、任务 worktree 自动创建、审批 / Needs you 收件箱、Skills / 策略、SSO / RBAC 登录；这些在 2.0 路线图中按阶段实现。</div></div>
+          <div class="faq-item"><div class="faq-q">可选环境变量（安全）</div><div class="faq-a">设置 <code>$env:ADMIN_CONSOLE_TOKEN = "你的令牌"</code> 后重启，可给 Admin Console API 加 <code>X-Admin-Token</code> 保护；浏览器首次访问会提示输入并记在本地。内网开发可不设。</div></div>
+        </div>
+      </section>`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Audit log (审计日志)
+  // ---------------------------------------------------------------------------
+  function auditEvents() {
+    return state.audit || [];
+  }
+  function targetTypeLabel(t) {
+    const map = { organization: "组织", department: "部门", team: "协作团队", identity: "IM 账号", project: "项目", channel_binding: "频道绑定", member: "成员" };
+    return map[t] || t || "—";
+  }
+  function auditActionPill(action) {
+    const verb = String(action || "").split(".").pop();
+    const cls = verb === "deleted" ? "red" : verb === "created" ? "green" : verb === "updated" ? "blue" : "gray";
+    return `<span class="pill ${cls}">${esc(action || "—")}</span>`;
+  }
+  function auditFiltered() {
+    const f = state.auditFilter;
+    const q = f.q.trim().toLowerCase();
+    return auditEvents().filter((e) => {
+      if (f.action && e.action !== f.action) return false;
+      if (f.target_type && e.target_type !== f.target_type) return false;
+      if (q) {
+        const hay = [e.action, e.target_type, e.target_id, e.summary, e.actor, e.id].join(" ").toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+  function auditRowsHtml() {
+    const list = auditFiltered();
+    if (!list.length) return '<tr><td colspan="6"><div class="empty"><strong>没有符合条件的审计记录</strong>在后台做组织/团队/项目/成员/账号变更后，这里会记录操作历史。</div></td></tr>';
+    return list
+      .map(
+        (e) => `<tr>
+        <td>${esc(fmtTime(e.at))}<div class="cell-sub mono">${esc(e.id || "")}</div></td>
+        <td>${auditActionPill(e.action)}</td>
+        <td>${esc(targetTypeLabel(e.target_type))}</td>
+        <td class="mono">${esc(e.target_id || "—")}</td>
+        <td>${esc(e.summary || "—")}</td>
+        <td>${esc(e.actor || "admin")}</td>
+      </tr>`
+      )
+      .join("");
+  }
+  function renderAudit() {
+    if (!state.audit) {
+      return '<div class="loading-state"><span class="spinner"></span><span>正在加载审计日志…</span></div>';
+    }
+    const f = state.auditFilter;
+    const actions = [...new Set(auditEvents().map((e) => e.action))].sort();
+    const types = [...new Set(auditEvents().map((e) => e.target_type))].sort();
+    return `
+      <div class="note-box"><strong>审计日志：</strong>记录组织、部门、协作团队、成员/数字员工、IM 账号映射、项目、频道绑定的创建、修改、删除与停用；保留最近 2000 条并随 im-service 持久化。当前操作者记为 <code>admin</code>（SSO/RBAC 接入后记录真实用户）。</div>
+      <div class="card" style="padding:14px 16px">
+        <div class="toolbar">
+          <input id="audit-search" class="input search" placeholder="搜索摘要 / 对象 ID / 动作 / 操作者" value="${esc(f.q)}" />
+          <select id="audit-action" class="input"><option value="">全部动作</option>${actions.map((a) => `<option value="${esc(a)}"${f.action === a ? " selected" : ""}>${esc(a)}</option>`).join("")}</select>
+          <select id="audit-target" class="input"><option value="">全部对象类型</option>${types.map((t) => `<option value="${esc(t)}"${f.target_type === t ? " selected" : ""}>${esc(targetTypeLabel(t))}</option>`).join("")}</select>
+          <div class="spacer"></div>
+          <button class="btn sm" data-action="refresh-audit">↻ 刷新</button>
+        </div>
+        <div class="card-sub">共 ${auditEvents().length} 条记录${state.auditError ? ` · <span style="color:var(--red)">${esc(state.auditError)}</span>` : ""}</div>
+      </div>
+      <section class="card section-gap" style="padding-top:6px">
+        <div class="table-wrap"><table class="data">
+          <thead><tr><th>时间</th><th>动作</th><th>对象类型</th><th>对象 ID</th><th>摘要</th><th>操作者</th></tr></thead>
+          <tbody id="audit-tbody">${auditRowsHtml()}</tbody>
+        </table></div>
+      </section>`;
+  }
+  async function loadAudit(force) {
+    if (state.audit && !force) return;
+    try {
+      const data = await api("/api/audit");
+      state.audit = data.events || [];
+      state.auditError = data.error || "";
+    } catch (err) {
+      state.audit = [];
+      state.auditError = err.message;
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -874,6 +1094,21 @@
       projectsSearch.oninput = update;
       const statusSel = $("projects-status");
       if (statusSel) statusSel.onchange = update;
+    }
+    const auditSearch = $("audit-search");
+    if (auditSearch) {
+      const update = () => {
+        state.auditFilter.q = auditSearch.value;
+        state.auditFilter.action = $("audit-action").value;
+        state.auditFilter.target_type = $("audit-target").value;
+        const tbody = $("audit-tbody");
+        if (tbody) tbody.innerHTML = auditRowsHtml();
+      };
+      auditSearch.oninput = update;
+      ["audit-action", "audit-target"].forEach((id) => {
+        const el = $(id);
+        if (el) el.onchange = update;
+      });
     }
     const tasksSearch = $("tasks-search");
     if (tasksSearch) {
@@ -1409,6 +1644,7 @@
     else if (action === "toggle-team") toggleTeam(id);
     else if (action === "delete-team") deleteTeam(id);
     else if (action === "refresh") loadOverview(false);
+    else if (action === "refresh-audit") loadAudit(true).then(() => { if (state.page === "audit") renderCurrent(); toast("审计日志已刷新", "success"); });
     else if (action === "reload") loadOverview(false);
     else if (action === "refresh-tasks") {
       try { await loadTasks(true); if (state.page === "tasks") renderCurrent(); toast("任务列表已刷新", "success"); } catch (err) { toast(err.message, "error"); }
@@ -1456,6 +1692,7 @@
     $("btn-refresh").onclick = async () => {
       await loadOverview(true);
       if (state.page === "tasks") await loadTasks(true);
+      if (state.page === "audit") await loadAudit(true);
       renderCurrent();
       toast("已刷新", "success");
     };

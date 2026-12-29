@@ -14,6 +14,7 @@
 - [ARCHITECTURE.md](versions/2.0/ARCHITECTURE.md) — 2.0 技术架构：组件/接口/事件/数据/Worktree/隔离与部署
 - [IM-INTEGRATION.md](versions/2.0/IM-INTEGRATION.md) — IM 集成设计：Mattermost 主宿主 + 插件、飞书/H5、Provider 契约与多 IM 演进
 - [UI-UX.md](versions/2.0/UI-UX.md) — UI/UX 设计：Mattermost RHS/卡片/Bot/项目绑定、Admin Console 线框与设计系统
+- [USER-GUIDE.md](versions/2.0/USER-GUIDE.md) ：新手使用指南（一键启动、首次使用 7 步、页面速查、数据安全、常见问题）
 - [ORG-AND-DIGITAL-EMPLOYEE.md](versions/2.0/ORG-AND-DIGITAL-EMPLOYEE.md) — 2.0 Phase-0 已实现：组织/成员/数字员工 API、过渡 WebUI 与 IM 互通实现
 - [ROADMAP.md](versions/2.0/ROADMAP.md) — 2.0 已交付内容、后续产品化路线与验收标准
 - [DIAGRAMS.md](versions/2.0/DIAGRAMS.md) — 全部设计图（渲染 SVG + Mermaid 源索引）

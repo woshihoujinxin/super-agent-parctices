@@ -79,7 +79,7 @@ flowchart LR
 | **Workspace/Git Service**（目标） | 项目 repo 注册、每任务 worktree、branch/diff/patch/PR、清理 | Prompt/模型 |
 | **Approval/Policy**（目标/部分 in orchestrator） | Needs you 收件箱、权限审批、澄清回答、验收动作；策略校验 | 模型调用 |
 | **Audit/Usage**（目标） | 审计事件查询、用量/成本归因、成员操作日志 | 业务规则 |
-| **Admin Console**（`projects/admin-console`，`:8088`，独立 Web + axum 后端，**已落地**） | 概览、组织/部门/Team/项目/频道绑定/成员/数字员工 CRUD、IM 账号映射（MemberIdentity）、ACP Agents、任务与运行、服务健康；代理 im-service/orchestrator，不另存权威数据；后续补 Skills/策略、审批/审计/用量、SSO/RBAC、Bot 自动开通 | 日常聊天；Mattermost System Console 仅放插件必要配置；不存业务权威数据 |
+| **Admin Console**（`projects/admin-console`，`:8088`，独立 Web + axum 后端，**已落地**） | 快速上手引导、概览、组织/部门/Team/项目/频道绑定/成员/数字员工 CRUD、IM 账号映射（MemberIdentity）、ACP Agents、任务与运行、审计日志、服务健康；代理 im-service/orchestrator，不另存权威数据；后续补 Skills/策略、审批/用量、SSO/RBAC、Bot 自动开通 | 日常聊天；Mattermost System Console 仅放插件必要配置；不存业务权威数据 |
 
 ---
 
@@ -92,7 +92,7 @@ flowchart LR
 | Mattermost plugin → Bridge | 已有：`/api/integration/{roots,roots/{id},actions,artifacts/{id}/download}` | 增加 `needs-you` 列表、项目绑定、数字员工目录/映射、卡片动作扩展、任务详情优化 |
 | Bridge → Orchestrator | `POST /api/triggers`、`GET /api/runtime`、`GET /api/roots/{id}/history`、`POST /api/actions` | 增加 `project_id`/`channel_binding`/`approval` 字段；幂等键强化 |
 | im-service | `/api/bootstrap`、`/api/organization`、`/api/departments`、`/api/teams`、`/api/projects`、`/api/channel-bindings`、`/api/users`、`/api/agents`、`/api/identities`、`/api/conversations/{id}/messages`、`/api/uploads`、WS | 拆分 Org/Project/Skill 为独立服务；补权限；Team/Identity/Project/ChannelBinding 已实现 |
-| Admin Console API（已落地） | `:8088` 内嵌 SPA；`/api/overview`、`/api/tasks`、`/api/runtime/agents`；代理 `/api/organization`、`/api/departments*`、`/api/teams*`、`/api/identities*`、`/api/projects*`、`/api/channel-bindings*`、`/api/members/*`；可选 `X-Admin-Token`（`ADMIN_CONSOLE_TOKEN`） | 独立 `/api/admin/*` 与 RBAC/SSO、审计/用量、策略 API |
+| Admin Console API（已落地） | `:8088` 内嵌 SPA；`/api/overview`、`/api/tasks`、`/api/audit`、`/api/runtime/agents`；代理 `/api/organization`、`/api/departments*`、`/api/teams*`、`/api/identities*`、`/api/projects*`、`/api/channel-bindings*`、`/api/members/*`；可选 `X-Admin-Token`（`ADMIN_CONSOLE_TOKEN`） | 独立 `/api/admin/*` 与 RBAC/SSO、用量、策略 API |
 | Worker 工具/MCP | 无（Agent 直接在工作区用 CLI） | Mattermost MCP + Super Agent MCP（任务/项目/worktree/产物） |
 
 ### 3.2 核心领域事件（审计/广播）
@@ -104,6 +104,7 @@ flowchart LR
 | `identity.created/updated/deleted` | 数字员工/成员 IM 账号映射（一成员一平台一账号） | Admin、审计、IM Bridge（Bot 开通/同步） |
 | `project.created/updated/deleted` | 项目/仓库登记、归档、级联解除频道绑定 | Admin、审计、Orchestrator（任务项目归属/后续 worktree） |
 | `channel_binding.created/updated/deleted` | IM 频道/话题 ↔ 项目绑定 | Admin、审计、IM Bridge/Orchestrator（任务项目上下文） |
+| `audit.created` | 任一带审计的管理变更（`/api/audit` 可查询） | Admin 审计页、外部审计订阅 |
 | `user.created/updated`（含数字员工） | 成员管理、停用/启用 | IM Bridge（bot 映射/同步）、Admin、审计 |
 | `channel.bound` / `project.created` | 频道绑定项目 | Orchestrator（任务上下文）、Admin |
 | `trigger.accepted` / `plan.decided` / `root.created` | 任务入口/规划 | IM 卡片、RHS、审计 |
@@ -207,7 +208,7 @@ flowchart LR
 
 - Mattermost：Docker Compose（已有 `.run/im-poc/mattermost/`），团队唯一 IM 宿主。
 - Super Agent 服务：单机进程或 docker compose；`start-all.ps1` 默认多 Agent 配置；动态 LAN IP 已具备；数据根隔离/备份恢复已具备。
-- 管理控制台：Admin Console 已是独立进程/独立 Web 应用（`projects/admin-console`，`:8088`，默认绑定 `0.0.0.0:8088`，可用 `ADMIN_CONSOLE_BIND` 覆盖；可选 `ADMIN_CONSOLE_TOKEN` 令牌门）；`scripts/start-all.ps1` 启动并做 `/health` 检查，`pids.json` 管理。Mattermost System Console 只保留插件配置（Bridge URL/Token/开关）；SSO/RBAC 待加。
+- 管理控制台：Admin Console 已是独立进程/独立 Web 应用（`projects/admin-console`，`:8088`，默认绑定 `0.0.0.0:8088`，可用 `ADMIN_CONSOLE_BIND` 覆盖；可选 `ADMIN_CONSOLE_TOKEN` 令牌门）；`scripts/start-all.ps1` 启动并做 `/health` 检查，`pids.json` 管理；`scripts/open-admin.ps1` 一键检查/启动并打开浏览器（保留数据，不传 `-Fresh`）。Mattermost System Console 只保留插件配置（Bridge URL/Token/开关）；SSO/RBAC 待加。
 
 ---
 

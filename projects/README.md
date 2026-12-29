@@ -12,7 +12,7 @@
 | ACP | [acp-gateway](acp-gateway/docs/README.md) | 服务 `:8085` | Planner/Worker 角色端点、上下文注入、工作区/产物/checks/deploy、live/cancel、RESUME 检查点 |
 | ACP | [acp-bridge](acp-bridge/docs/README.md) | 服务 `:8086` | ACP v1 客户端桥、适配器注册、会话/权限/tool_call、live/cancel |
 | 产品 | [im-service](im-service/docs/README.md) | 服务 `:8081` | IM API/WS/卡片/会话、Web 静态资源、WAL 持久化、`/api/runtime` 代理；2.0 组织/部门/协作团队/成员/IM 账号映射 API |
-| 管理 | [admin-console](admin-console/docs/README.md) | 服务 `:8088` | 独立 Admin Console：内嵌 SPA + 代理 im-service/orchestrator；概览、组织架构、协作团队、项目与频道绑定、成员与数字员工、IM 账号映射、ACP Agents、任务与运行、系统状态 |
+| 管理 | [admin-console](admin-console/docs/README.md) | 服务 `:8088` | 独立 Admin Console：内嵌 SPA + 代理 im-service/orchestrator；快速上手、概览、组织架构、协作团队、项目与频道绑定、成员与数字员工、IM 账号映射、ACP Agents、任务与运行、审计日志、系统状态 |
 | 领域 | [workitem-service](workitem-service/docs/README.md) | 服务 `:8087` | 工单（root/task）、parent/blocks 关系、DAG/ready、审计 |
 | 基础 | [artifact-service](artifact-service/docs/README.md) | 服务 `:8084` | 产物 SHA-256 存储/下载、公开 URL |
 | 前端 | [web-client](web-client/docs/README.md) | 库（嵌入 im-service） | 对话 UI、工作台、交互式 DAG、运行实况 |

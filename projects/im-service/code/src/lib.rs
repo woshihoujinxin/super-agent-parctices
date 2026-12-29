@@ -16,7 +16,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{
-        DefaultBodyLimit, Path, State,
+        DefaultBodyLimit, Path, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::{StatusCode, header},
@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 use base64::Engine as _;
 use super_agent_contracts::{
     AGENT_MENTIONS, AGENT_NAME, AGENT_USER_ID, AgentAction, AgentFeedback, AgentTrigger,
-    Attachment, Card, ChannelBinding, ChatMessage, Conversation, ConversationKind, Department, FeedbackAck,
+    Attachment, AuditEvent, Card, ChannelBinding, ChatMessage, Conversation, ConversationKind, Department, FeedbackAck,
     HistoryTurn, MemberIdentity, MemberStatus, Organization, Project, SenderKind, Team, User, UserKind, new_id, now_iso,
 };
 use tokio::io::AsyncWriteExt;
@@ -337,6 +337,8 @@ struct PersistedState {
     projects: Vec<Project>,
     #[serde(default)]
     channel_bindings: Vec<ChannelBinding>,
+    #[serde(default)]
+    audit: Vec<AuditEvent>,
 }
 
 impl PersistedState {
@@ -462,6 +464,7 @@ impl PersistedState {
             identities: Vec::new(),
             projects: Vec::new(),
             channel_bindings: Vec::new(),
+            audit: Vec::new(),
         }
     }
 
@@ -727,6 +730,7 @@ impl PersistedState {
             identities: self.identities.clone(),
             projects: self.projects.clone(),
             channel_bindings: self.channel_bindings.clone(),
+            audit: self.audit.clone(),
         }
     }
 
@@ -816,6 +820,15 @@ impl PersistedState {
             JournalEvent::ChannelBindingRemoved { id } => {
                 self.channel_bindings.retain(|b| b.id != id);
             }
+            JournalEvent::Audit { event } => {
+                if !self.audit.iter().any(|e| e.id == event.id) {
+                    self.audit.push(event);
+                }
+                if self.audit.len() > 2000 {
+                    let drop = self.audit.len() - 2000;
+                    self.audit.drain(0..drop);
+                }
+            }
         }
     }
 }
@@ -841,6 +854,7 @@ enum JournalEvent {
     ProjectRemoved { id: String },
     ChannelBinding { binding: ChannelBinding },
     ChannelBindingRemoved { id: String },
+    Audit { event: AuditEvent },
 }
 
 // ---------------------------------------------------------------------------
@@ -890,6 +904,7 @@ pub fn app(state: AppState) -> Router {
             "/api/channel-bindings/{id}",
             patch(update_channel_binding).delete(delete_channel_binding),
         )
+        .route("/api/audit", get(list_audit))
         .route("/api/users", get(list_users).post(create_user))
         .route("/api/users/{id}", patch(update_member))
         .route("/api/users/import", post(import_users))
@@ -1053,6 +1068,14 @@ async fn create_user(
             user: user.clone(),
         })
         .await;
+    log_audit(
+        &state,
+        "member.created",
+        "member",
+        &user.id,
+        format!("创建成员「{}」", user.name),
+    )
+    .await;
     state.broadcast("user.created", json!(user));
     Ok(Json(user))
 }
@@ -1119,6 +1142,14 @@ async fn register_agent(
             user: user.clone(),
         })
         .await;
+    log_audit(
+        &state,
+        "member.created",
+        "member",
+        &user.id,
+        format!("创建成员「{}」", user.name),
+    )
+    .await;
     state.broadcast("user.created", json!(user));
     Ok(Json(user))
 }
@@ -1163,6 +1194,14 @@ async fn update_member(
             user: updated.clone(),
         })
         .await;
+    log_audit(
+        &state,
+        "member.updated",
+        "member",
+        &updated.id,
+        format!("更新成员「{}」", updated.name),
+    )
+    .await;
     state.broadcast("user.updated", json!(updated));
     Ok(Json(updated))
 }
@@ -1187,6 +1226,14 @@ async fn update_agent(
             user: updated.clone(),
         })
         .await;
+    log_audit(
+        &state,
+        "member.updated",
+        "member",
+        &updated.id,
+        format!("更新成员「{}」", updated.name),
+    )
+    .await;
     state.broadcast("user.updated", json!(updated));
     Ok(Json(updated))
 }
@@ -1323,6 +1370,14 @@ async fn update_organization(
             organization: updated.clone(),
         })
         .await;
+    log_audit(
+        &state,
+        "organization.updated",
+        "organization",
+        &updated.id,
+        format!("更新组织「{}」", updated.name),
+    )
+    .await;
     state.broadcast("organization.updated", json!(updated));
     Ok(Json(updated))
 }
@@ -1423,6 +1478,14 @@ async fn create_department(
             department: created.clone(),
         })
         .await;
+    log_audit(
+        &state,
+        "department.created",
+        "department",
+        &created.id,
+        format!("创建部门「{}」", created.name),
+    )
+    .await;
     state.broadcast("department.created", json!(created));
     Ok(Json(created))
 }
@@ -1470,6 +1533,14 @@ async fn update_department(
             department: updated.clone(),
         })
         .await;
+    log_audit(
+        &state,
+        "department.updated",
+        "department",
+        &updated.id,
+        format!("更新部门「{}」", updated.name),
+    )
+    .await;
     state.broadcast("department.updated", json!(updated));
     Ok(Json(updated))
 }
@@ -1505,6 +1576,14 @@ async fn delete_department(
     state
         .record(JournalEvent::DepartmentRemoved { id: id.clone() })
         .await;
+    log_audit(
+        &state,
+        "department.deleted",
+        "department",
+        &id,
+        format!("删除部门 {id}"),
+    )
+    .await;
     state.broadcast("department.deleted", json!({ "id": id }));
     Ok(Json(json!({ "ok": true, "id": id })))
 }
@@ -1612,6 +1691,14 @@ async fn create_team(
             team: created.clone(),
         })
         .await;
+    log_audit(
+        &state,
+        "team.created",
+        "team",
+        &created.id,
+        format!("创建协作团队「{}」", created.name),
+    )
+    .await;
     state.broadcast("team.created", json!(created));
     Ok(Json(created))
 }
@@ -1667,6 +1754,14 @@ async fn update_team(
             team: updated.clone(),
         })
         .await;
+    log_audit(
+        &state,
+        "team.updated",
+        "team",
+        &updated.id,
+        format!("更新协作团队「{}」", updated.name),
+    )
+    .await;
     state.broadcast("team.updated", json!(updated));
     Ok(Json(updated))
 }
@@ -1683,6 +1778,14 @@ async fn delete_team(
         inner.teams.retain(|t| t.id != id);
     }
     state.record(JournalEvent::TeamRemoved { id: id.clone() }).await;
+    log_audit(
+        &state,
+        "team.deleted",
+        "team",
+        &id,
+        format!("删除协作团队 {id}"),
+    )
+    .await;
     state.broadcast("team.deleted", json!({ "id": id }));
     Ok(Json(json!({ "ok": true, "id": id })))
 }
@@ -1819,6 +1922,14 @@ async fn create_identity(
             identity: created.clone(),
         })
         .await;
+    log_audit(
+        &state,
+        "identity.created",
+        "identity",
+        &created.id,
+        format!("为成员 {} 添加 {} 账号 {}", created.member_id, created.provider, created.external_account_id),
+    )
+    .await;
     state.broadcast("identity.created", json!(created));
     Ok(Json(created))
 }
@@ -1883,6 +1994,14 @@ async fn update_identity(
             identity: updated.clone(),
         })
         .await;
+    log_audit(
+        &state,
+        "identity.updated",
+        "identity",
+        &updated.id,
+        format!("更新成员 {} 的 {} 账号（{}）", updated.member_id, updated.provider, updated.status),
+    )
+    .await;
     state.broadcast("identity.updated", json!(updated));
     Ok(Json(updated))
 }
@@ -1899,6 +2018,14 @@ async fn delete_identity(
         inner.identities.retain(|i| i.id != id);
     }
     state.record(JournalEvent::IdentityRemoved { id: id.clone() }).await;
+    log_audit(
+        &state,
+        "identity.deleted",
+        "identity",
+        &id,
+        format!("解除 IM 账号映射 {id}"),
+    )
+    .await;
     state.broadcast("identity.deleted", json!({ "id": id }));
     Ok(Json(json!({ "ok": true, "id": id })))
 }
@@ -2016,6 +2143,14 @@ async fn create_project(
             project: created.clone(),
         })
         .await;
+    log_audit(
+        &state,
+        "project.created",
+        "project",
+        &created.id,
+        format!("创建项目「{}」", created.name),
+    )
+    .await;
     state.broadcast("project.created", json!(created));
     Ok(Json(created))
 }
@@ -2077,6 +2212,14 @@ async fn update_project(
             project: updated.clone(),
         })
         .await;
+    log_audit(
+        &state,
+        "project.updated",
+        "project",
+        &updated.id,
+        format!("更新项目「{}」（{}）", updated.name, updated.status),
+    )
+    .await;
     state.broadcast("project.updated", json!(updated));
     Ok(Json(updated))
 }
@@ -2097,6 +2240,14 @@ async fn delete_project(
         removed_bindings = before - inner.channel_bindings.len();
     }
     state.record(JournalEvent::ProjectRemoved { id: id.clone() }).await;
+    log_audit(
+        &state,
+        "project.deleted",
+        "project",
+        &id,
+        format!("删除项目 {id}（同时解除 {removed_bindings} 个频道绑定）"),
+    )
+    .await;
     state.broadcast("project.deleted", json!({ "id": id }));
     Ok(Json(json!({ "ok": true, "id": id, "removed_bindings": removed_bindings })))
 }
@@ -2183,6 +2334,14 @@ async fn create_channel_binding(
             binding: created.clone(),
         })
         .await;
+    log_audit(
+        &state,
+        "channel_binding.created",
+        "channel_binding",
+        &created.id,
+        format!("绑定 {} 频道 {} 到项目 {}", created.provider, created.external_channel_id, created.project_id),
+    )
+    .await;
     state.broadcast("channel_binding.created", json!(created));
     Ok(Json(created))
 }
@@ -2247,6 +2406,14 @@ async fn update_channel_binding(
             binding: updated.clone(),
         })
         .await;
+    log_audit(
+        &state,
+        "channel_binding.updated",
+        "channel_binding",
+        &updated.id,
+        format!("更新频道绑定 {}（{}）", updated.external_channel_id, updated.project_id),
+    )
+    .await;
     state.broadcast("channel_binding.updated", json!(updated));
     Ok(Json(updated))
 }
@@ -2265,8 +2432,83 @@ async fn delete_channel_binding(
     state
         .record(JournalEvent::ChannelBindingRemoved { id: id.clone() })
         .await;
+    log_audit(
+        &state,
+        "channel_binding.deleted",
+        "channel_binding",
+        &id,
+        format!("解除频道绑定 {id}"),
+    )
+    .await;
     state.broadcast("channel_binding.deleted", json!({ "id": id }));
     Ok(Json(json!({ "ok": true, "id": id })))
+}
+
+// ---------------------------------------------------------------------------
+// Audit trail (2.0): organization/team/project/identity/member mutations
+// ---------------------------------------------------------------------------
+
+async fn log_audit(
+    state: &AppState,
+    action: &str,
+    target_type: &str,
+    target_id: &str,
+    summary: impl Into<String>,
+) {
+    let event = AuditEvent {
+        id: new_id("aud"),
+        at: now_iso(),
+        actor: "admin".into(),
+        action: action.to_string(),
+        target_type: target_type.to_string(),
+        target_id: target_id.to_string(),
+        summary: summary.into(),
+    };
+    {
+        let mut inner = state.inner.write().await;
+        if !inner.audit.iter().any(|e| e.id == event.id) {
+            inner.audit.push(event.clone());
+        }
+        if inner.audit.len() > 2000 {
+            let drop = inner.audit.len() - 2000;
+            inner.audit.drain(0..drop);
+        }
+    }
+    state.record(JournalEvent::Audit { event: event.clone() }).await;
+    state.broadcast("audit.created", json!(event));
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AuditQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    target_type: Option<String>,
+}
+
+async fn list_audit(
+    State(state): State<AppState>,
+    Query(q): Query<AuditQuery>,
+) -> Json<Value> {
+    let inner = state.inner.read().await;
+    let action = q.action.as_deref().unwrap_or("").trim();
+    let target_type = q.target_type.as_deref().unwrap_or("").trim();
+    let mut events: Vec<&AuditEvent> = inner
+        .audit
+        .iter()
+        .rev()
+        .filter(|e| action.is_empty() || e.action == action)
+        .filter(|e| target_type.is_empty() || e.target_type == target_type)
+        .collect();
+    let limit = q.limit.unwrap_or(200).clamp(1, 1000);
+    events.truncate(limit);
+    Json(json!({
+        "events": events,
+        "total": inner.audit.len(),
+        "limit": limit
+    }))
 }
 
 async fn list_messages(
@@ -4395,5 +4637,73 @@ mod tests {
         let (_, bindings) = request_json(&router2, "GET", "/api/channel-bindings", None).await;
         assert!(bindings["channel_bindings"].as_array().unwrap().is_empty());
         let _ = thread_binding;
+    }
+
+    #[tokio::test]
+    async fn audit_trail_records_org_changes_filters_and_persists() {
+        let dir = std::env::temp_dir().join(format!("im-audit-{}", new_id("t")));
+        let state = AppState::load(Config::for_tests(), dir.clone()).await;
+        let router = app(state.clone());
+
+        // Create a department, team, project and identity mapping -> each should be audited.
+        let (status, dept) = request_json(
+            &router,
+            "POST",
+            "/api/departments",
+            Some(json!({"name": "质量保障部", "description": "QA"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, team) = request_json(
+            &router,
+            "POST",
+            "/api/teams",
+            Some(json!({"name": "审计测试组", "kind": "temporary"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, project) = request_json(
+            &router,
+            "POST",
+            "/api/projects",
+            Some(json!({"name": "审计测试项目", "repo_path": "C:/tmp/audit"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = request_json(
+            &router,
+            "POST",
+            "/api/identities",
+            Some(json!({"member_id": AGENT_USER_ID, "provider": "mattermost", "external_account_id": "mmbot_audit"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, audit) = request_json(&router, "GET", "/api/audit?limit=50", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let events = audit["events"].as_array().unwrap();
+        assert!(audit["total"].as_u64().unwrap() >= 4);
+        assert_eq!(events[0]["action"], "identity.created");
+        assert_eq!(events[0]["target_type"], "identity");
+        assert_eq!(events[0]["actor"], "admin");
+        assert!(events.iter().any(|e| e["action"] == "department.created" && e["target_id"] == dept["id"]));
+        assert!(events.iter().any(|e| e["action"] == "team.created" && e["target_id"] == team["id"]));
+        assert!(events.iter().any(|e| e["action"] == "project.created" && e["target_id"] == project["id"]));
+
+        // Filter by action + limit works; newest first.
+        let (status, filtered) = request_json(&router, "GET", "/api/audit?action=team.created&limit=1", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let ev = filtered["events"].as_array().unwrap();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0]["action"], "team.created");
+
+        let (_, limited) = request_json(&router, "GET", "/api/audit?limit=2", None).await;
+        assert_eq!(limited["events"].as_array().unwrap().len(), 2);
+
+        // Reload from disk: audit trail persisted.
+        let reloaded = AppState::load(Config::for_tests(), dir.clone()).await;
+        let router2 = app(reloaded);
+        let (_, audit2) = request_json(&router2, "GET", "/api/audit?limit=50", None).await;
+        assert!(audit2["events"].as_array().unwrap().iter().any(|e| e["action"] == "project.created"));
     }
 }

@@ -43,6 +43,13 @@ orchestrator 记录共享上下文，把任务作为 AgentJob 交给 AgentRegist
 
 ## 快速开始
 
+> **第一次用、不知道从哪下手？** 看 [2.0 使用指南](docs/versions/2.0/USER-GUIDE.md)，或直接运行一键脚本（服务没起会自动启动并保留数据，然后打开浏览器）：
+
+```powershell
+pwsh scripts/open-admin.ps1
+# → http://127.0.0.1:8088（左侧「快速上手」有 7 步图文引导）
+```
+
 ```powershell
 # 真实 opencode 模式（本机需已登录 opencode）
 # 默认启动保留已持久化数据；-Fresh 在默认数据目录非空时会拒绝清空
