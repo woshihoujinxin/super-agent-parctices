@@ -27,6 +27,7 @@
 | [IM-INTEGRATION.md](IM-INTEGRATION.md) | **IM 集成设计**：为什么不自研 IM；Mattermost 主宿主 + 插件面；IM ↔ 组织概念映射；Provider 契约与能力矩阵；飞书/H5；后续 Slack/Teams/WeCom/钉钉 |
 | [UI-UX.md](UI-UX.md) | **界面设计**：Mattermost RHS 工作台 / 卡片 / 数字员工 Bot / 频道项目绑定；Admin Console 导航与线框；飞书/H5；设计系统与分期验收 |
 | **[USER-GUIDE.md](USER-GUIDE.md)** | **新手使用指南**：一键启动、首次使用 7 步（组织/团队/成员/数字员工/IM 账号/项目与频道/去 IM 干活）、页面速查、数据安全、常见问题 |
+| **[EXPERIENCE.md](EXPERIENCE.md)** | **经验沉淀与复用设计**：从已持久化任务到 Case → Playbook → Skill 的经验飞轮；采集/提炼/检索注入/归因评估/权限与分阶段落地 |
 | [ORG-AND-DIGITAL-EMPLOYEE.md](ORG-AND-DIGITAL-EMPLOYEE.md) | 2.0 Phase-0 已实现的：组织/部门/成员/数字员工的数据模型、API、过渡 WebUI、IM 互通规则（含防循环）与兼容性 |
 | [ROADMAP.md](ROADMAP.md) | 1.0 → 2.0 已做与后续产品化路线（Mattermost 专业界面、worktree/沙箱/审批、Skills/MCP、控制面）和验收标准 |
 | [DIAGRAMS.md](DIAGRAMS.md) | 全部设计图（Mermaid 源 + 渲染 SVG）：组织/软件工厂/架构/时序/状态机/IM 集成/UI 地图 |
