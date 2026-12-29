@@ -373,6 +373,9 @@ pub struct RootWork {
     /// Worker agent explicitly pinned by the user/conversation for this task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_agent: Option<String>,
+    /// Experience items retrieved & injected into planner/worker prompts for this task.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub experience_refs: Vec<super_agent_contracts::ExperienceRef>,
     /// RFC3339 time when the task first started running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
@@ -748,6 +751,7 @@ mod tests {
             shared_context: vec![],
             attachments: vec![],
             pinned_agent: None,
+            experience_refs: Vec::new(),
             started_at: None,
             finished_at: None,
             duration_ms: None,

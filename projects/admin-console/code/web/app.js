@@ -14,6 +14,10 @@
     audit: null,
     auditError: "",
     auditFilter: { q: "", action: "", target_type: "" },
+    experience: null,
+    experienceError: "",
+    experienceFilter: { q: "", status: "", kind: "" },
+    experienceSearch: { q: "", result: null, error: "" },
     modal: null,
     modalBusy: false,
     lastError: "",
@@ -29,6 +33,7 @@
     members: { title: "成员与数字员工", crumb: "组织 / 成员与数字员工" },
     agents: { title: "ACP Agents", crumb: "平台 / ACP Agents" },
     audit: { title: "审计日志", crumb: "平台 / 审计日志" },
+    experience: { title: "经验库", crumb: "知识 / 经验库" },
     system: { title: "系统状态", crumb: "平台 / 系统状态" },
   };
 
@@ -287,6 +292,7 @@
     if (page === "overview") html += renderOverview();
     else if (page === "guide") html += renderGuide();
     else if (page === "audit") html += renderAudit();
+    else if (page === "experience") html += renderExperience();
     else if (page === "organization") html += renderOrganization();
     else if (page === "teams") html += renderTeams();
     else if (page === "projects") html += renderProjects();
@@ -301,6 +307,9 @@
     }
     if (page === "audit" && !state.audit) {
       loadAudit(false).then(() => { if (state.page === "audit") renderCurrent(); });
+    }
+    if (page === "experience" && !state.experience) {
+      loadExperience(false).then(() => { if (state.page === "experience") renderCurrent(); });
     }
   }
 
@@ -734,6 +743,254 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Experience library (经验库)
+  // ---------------------------------------------------------------------------
+  function experienceItems() {
+    return state.experience || [];
+  }
+  function experienceStats() {
+    const items = experienceItems();
+    const stats = { total: items.length, published: 0, draft: 0, negative: 0, usefulness_up: 0, usefulness_down: 0, reuse_total: 0, accepted: 0 };
+    for (const it of items) {
+      const s = String(it.status || "");
+      if (s === "published") stats.published += 1;
+      if (s === "draft") stats.draft += 1;
+      if (s === "negative") stats.negative += 1;
+      const q = it.quality || {};
+      if (q.outcome === "accepted") stats.accepted += 1;
+      stats.usefulness_up += Number(q.usefulness_up || 0);
+      stats.usefulness_down += Number(q.usefulness_down || 0);
+      stats.reuse_total += Number(q.reuse_count || 0);
+    }
+    return stats;
+  }
+  function experienceKindLabel(kind) {
+    const map = { case: "案例", playbook: "打法", skill: "技能指导", note: "知识", rule: "规则" };
+    return map[kind] || kind || "—";
+  }
+  function experienceStatusPill(status) {
+    const map = { published: ["green", "已发布"], draft: ["amber", "待审核"], negative: ["red", "反面教材"], archived: ["gray", "已归档"], rejected: ["gray", "已驳回"] };
+    const it = map[String(status || "")] || ["gray", status || "—"];
+    return `<span class="pill ${it[0]}">${esc(it[1])}</span>`;
+  }
+  function experienceOutcomePill(outcome) {
+    const map = { accepted: ["green", "验收通过"], failed: ["red", "失败"], cancelled: ["gray", "已取消"], closed_unaccepted: ["amber", "关闭未验收"] };
+    const it = map[String(outcome || "")] || ["gray", outcome || "—"];
+    return `<span class="pill ${it[0]}">${esc(it[1])}</span>`;
+  }
+  function experienceFiltered() {
+    const f = state.experienceFilter;
+    const q = f.q.trim().toLowerCase();
+    return experienceItems().filter((it) => {
+      if (f.status && it.status !== f.status) return false;
+      if (f.kind && it.kind !== f.kind) return false;
+      if (q) {
+        const hay = [it.title, it.summary, it.id, ...(it.task_types || []), ...(it.keywords || []), ...((it.source || {}).root_ids || []), ...((it.lessons || []).map((l) => l.text))].join(" ").toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+  function experienceRowsHtml() {
+    const list = experienceFiltered();
+    if (!list.length) {
+      return '<tr><td colspan="7"><div class="empty"><strong>还没有经验条目</strong>任务进入终态后会自动采集为待审核 Case；失败任务作为反面教材保留。也可以运行一个任务后点「刷新」。</div></td></tr>';
+    }
+    return list
+      .map((it) => {
+        const q = it.quality || {};
+        const rootIds = (it.source && it.source.root_ids) || [];
+        const canPublish = it.status === "draft" && q.outcome === "accepted" && Number(q.checks_passed || 0) === Number(q.checks_total || 0);
+        return `<tr>
+          <td><div class="cell-main">${esc(it.title)}</div><div class="cell-sub">${esc((it.summary || "").slice(0, 90))}${(it.summary || "").length > 90 ? "…" : ""}</div><div class="mono">${esc(it.id)}</div></td>
+          <td><span class="badge muted">${esc(experienceKindLabel(it.kind))}</span><div class="cell-sub">${esc((it.task_types || []).join(" / ") || "—")}</div></td>
+          <td>${experienceStatusPill(it.status)}<div style="margin-top:4px">${experienceOutcomePill(q.outcome)}</div></td>
+          <td><div class="cell-sub">检查 ${Number(q.checks_passed || 0)}/${Number(q.checks_total || 0)} · 节点 ${Number(q.node_count || 0)}</div><div class="cell-sub">有用 ${Number(q.usefulness_up || 0)} / 无用 ${Number(q.usefulness_down || 0)} · 复用 ${Number(q.reuse_count || 0)}</div></td>
+          <td class="mono">${esc(rootIds.join(", ") || "—")}</td>
+          <td>${esc(fmtTime(it.updated_at))}</td>
+          <td><div class="row-actions">
+            <button class="btn sm" data-action="view-experience" data-id="${esc(it.id)}">查看</button>
+            ${canPublish ? `<button class="btn sm primary" data-action="publish-experience" data-id="${esc(it.id)}">发布</button>` : ""}
+            ${it.status === "published" || it.status === "draft" ? `<button class="btn sm danger" data-action="archive-experience" data-id="${esc(it.id)}">归档</button>` : ""}
+          </div></td>
+        </tr>`;
+      })
+      .join("");
+  }
+  function renderExperienceSearchResult() {
+    const sr = state.experienceSearch;
+    if (sr.error) return `<div class="error-banner" style="margin-top:10px">${esc(sr.error)}</div>`;
+    if (!sr.result) return "";
+    const r = sr.result;
+    const hits = r.items || [];
+    return `<div style="margin-top:10px">
+      <div class="card-sub">命中 ${Number(r.total || 0)} 条已发布经验（Top ${hits.length}）· 以下内容就是 Planner/Worker 会收到的注入上下文</div>
+      ${hits.length ? `<div class="exp-chip-row" style="margin:8px 0">${hits.map((h) => `<a class="identity-chip" href="JavaScript:void(0)" data-action="view-experience" data-id="${esc(h.id)}" title="${esc(h.id)}">${esc(experienceKindLabel(h.kind))} · ${esc(h.title)}（分 ${Number(h.score || 0).toFixed(2)}）</a>`).join("")}</div>` : ""}
+      <pre class="experience-context">${esc(r.context || "（没有命中：当前只有「已发布」的经验参与检索；请先在列表中审核并发布一个 Case）")}</pre>
+    </div>`;
+  }
+  function renderExperience() {
+    if (!state.experience) {
+      return '<div class="loading-state"><span class="spinner"></span><span>正在加载经验库…</span></div>';
+    }
+    const f = state.experienceFilter;
+    const stats = experienceStats();
+    const items = experienceItems();
+    const kinds = [...new Set(items.map((i) => i.kind))];
+    const statuses = [...new Set(items.map((i) => i.status))];
+    return `
+      <div class="note-box"><strong>经验库：</strong>任务进入终态后由 Orchestrator 自动采集为结构化 Case（问题/计划/节点做法/坑/验证/来源）。成功的 Case 进入<strong>待审核</strong>，人工审核后<strong>发布</strong>才会参与下次任务的 Planner / Worker 注入；失败或返工任务保留为<strong>反面教材</strong>（不可发布）。每个操作写入历史，可追溯来源任务。</div>
+      <div class="exp-stats">
+        <div class="stat-card accent"><div class="stat-label">经验条目</div><div class="stat-value">${stats.total}</div><div class="stat-sub">验收通过 ${stats.accepted} · 已发布 ${stats.published}</div></div>
+        <div class="stat-card"><div class="stat-label">待审核草稿</div><div class="stat-value">${stats.draft}</div><div class="stat-sub">人工审核后可发布参与检索</div></div>
+        <div class="stat-card"><div class="stat-label">反面教材</div><div class="stat-value">${stats.negative}</div><div class="stat-sub">来自失败/取消任务，仅作教训</div></div>
+        <div class="stat-card"><div class="stat-label">反馈与复用</div><div class="stat-value">${stats.usefulness_up}<span style="font-size:14px;font-weight:600;color:var(--ink-faint)"> 有用 / ${stats.usefulness_down} 无用</span></div><div class="stat-sub">任务引用复用次数 ${stats.reuse_total}</div></div>
+      </div>
+      <div class="card" style="padding:14px 16px">
+        <div class="toolbar">
+          <input id="exp-q" class="input search" placeholder="搜索标题 / 摘要 / 关键词 / 来源任务 ID" value="${esc(f.q)}" />
+          <select id="exp-status" class="input"><option value="">全部状态</option>${statuses.map((s) => `<option value="${esc(s)}"${f.status === s ? " selected" : ""}>${esc(s)}</option>`).join("")}</select>
+          <select id="exp-kind" class="input"><option value="">全部类型</option>${kinds.map((k) => `<option value="${esc(k)}"${f.kind === k ? " selected" : ""}>${esc(experienceKindLabel(k))}</option>`).join("")}</select>
+          <div class="spacer"></div>
+          <a class="btn sm" href="#/guide">怎么用</a>
+          <button class="btn sm" data-action="refresh-experience">↻ 刷新</button>
+        </div>
+        <div class="card-sub">共 ${items.length} 条（${stats.published} 已发布 / ${stats.draft} 待审核 / ${stats.negative} 反面教材）${state.experienceError ? ` · <span style="color:var(--red)">${esc(state.experienceError)}</span>` : ""}</div>
+      </div>
+      <section class="card section-gap">
+        <div class="card-head"><div><div class="card-title">检索测试（验证注入效果）</div><div class="card-sub">输入一个未来任务描述，查看会命中哪些已发布经验、以及实际注入 Planner 的上下文文本</div></div></div>
+        <div class="exp-search-row">
+          <input id="exp-search-input" class="input" placeholder="例如：调研 axum / actix-web / Rocket 三个 Rust Web 框架并输出对比报告" value="${esc(state.experienceSearch.q)}" />
+          <button class="btn primary" data-action="exp-search">测试检索</button>
+        </div>
+        ${renderExperienceSearchResult()}
+      </section>
+      <section class="card section-gap" style="padding-top:6px">
+        <div class="table-wrap"><table class="data">
+          <thead><tr><th>标题 / 摘要</th><th>类型 / 任务类型</th><th>状态 / 结果</th><th>质量</th><th>来源任务</th><th>更新时间</th><th style="text-align:right">审核操作</th></tr></thead>
+          <tbody id="exp-tbody">${experienceRowsHtml()}</tbody>
+        </table></div>
+      </section>`;
+  }
+  function experienceDetailHtml(it) {
+    const q = it.quality || {};
+    const src = it.source || {};
+    const history = it.history || [];
+    const lessons = it.lessons || [];
+    const steps = it.steps || [];
+    const verification = it.verification || [];
+    const rows = (label, val) => `<dt>${esc(label)}</dt><dd>${val}</dd>`;
+    return `
+      <div class="exp-chip-row" style="margin-bottom:8px">
+        <span class="badge muted">${esc(experienceKindLabel(it.kind))}</span>
+        ${experienceStatusPill(it.status)}
+        ${experienceOutcomePill(q.outcome)}
+        <span class="mono" style="align-self:center">${esc(it.id)}</span>
+      </div>
+      <p style="font-size:12.5px;line-height:1.7;color:var(--ink-soft);margin:6px 0 4px">${esc(it.summary || "（无摘要）")}</p>
+      <div class="exp-section-title">质量与可信度</div>
+      <dl class="exp-kv">
+        ${rows("结果", `${esc(q.outcome || "—")} · 检查 ${Number(q.checks_passed || 0)}/${Number(q.checks_total || 0)} · 节点 ${Number(q.node_count || 0)} · 重试 ${Number(q.retries || 0)} 次`)}
+        ${rows("反馈", `有用 ${Number(q.usefulness_up || 0)} / 无用 ${Number(q.usefulness_down || 0)} · 复用 ${Number(q.reuse_count || 0)} · 人工评分 ${q.human_rating == null ? "—" : esc(String(q.human_rating))}`)}
+        ${rows("来源任务", `<span class="mono">${esc((src.root_ids || []).join(", ") || "—")}</span>`)}
+        ${rows("工单", esc((src.ticket_codes || []).join(", ") || "—"))}
+        ${rows("时间", `创建 ${esc(fmtTime(it.created_at))} · 更新 ${esc(fmtTime(it.updated_at))} · 最近复核 ${esc(it.last_verified_at ? fmtTime(it.last_verified_at) : "—")}`)}
+      </dl>
+      ${(it.applicability || []).length ? `<div class="exp-section-title">适用条件</div><div class="exp-chip-row">${(it.applicability || []).map((a) => `<span class="identity-chip">${esc(a)}</span>`).join("")}</div>` : ""}
+      ${(it.plan_outline || []).length ? `<div class="exp-section-title">计划骨架</div><ol class="exp-list">${(it.plan_outline || []).map((p) => `<li>${esc(p)}</li>`).join("")}</ol>` : ""}
+      ${steps.length ? `<div class="exp-section-title">可复用节点做法（${steps.length}）</div><div class="exp-list">${steps.map((st) => `<div style="margin-bottom:5px"><strong>${esc(st.key)} · ${esc(st.title)}</strong> <span class="badge muted">${esc(st.kind)}</span>${st.agent ? ` <span class="cell-sub">agent: ${esc(st.agent)}</span>` : ""}<div class="cell-sub">${esc((st.instruction || "").slice(0, 240))}${(st.instruction || "").length > 240 ? "…" : ""}</div></div>`).join("")}</div>` : ""}
+      ${lessons.length ? `<div class="exp-section-title">经验 / 踩坑（${lessons.length}）</div><ul class="exp-list">${lessons.map((l) => `<li><span class="badge ${l.kind === "tip" ? "human" : l.kind === "rejection" || l.kind === "check_failed" || l.kind === "node_failed" ? "digital" : "muted"}">${esc(l.kind)}</span> ${esc(l.text)}</li>`).join("")}</ul>` : ""}
+      ${verification.length ? `<div class="exp-section-title">验证参考（${verification.length}）</div><ul class="exp-list">${verification.slice(0, 10).map((v) => `<li>${esc(v)}</li>`).join("")}</ul>` : ""}
+      ${(it.tools || []).length ? `<div class="exp-section-title">使用过的工具</div><div class="exp-chip-row">${(it.tools || []).map((t) => `<span class="badge muted">${esc(t)}</span>`).join("")}</div>` : ""}
+      <div class="exp-section-title">审核操作</div>
+      <div class="card-actions" style="margin-bottom:6px">
+        ${it.status !== "published" && q.outcome === "accepted" && Number(q.checks_passed || 0) === Number(q.checks_total || 0) ? `<button class="btn sm primary" type="button" data-action="publish-experience" data-id="${esc(it.id)}">发布（参与检索）</button>` : ""}
+        ${it.status === "published" ? `<button class="btn sm" type="button" data-action="archive-experience" data-id="${esc(it.id)}">归档（停止检索）</button>` : ""}
+        <button class="btn sm" type="button" data-action="rate-experience" data-id="${esc(it.id)}" data-rating="1">👍 有用</button>
+        <button class="btn sm" type="button" data-action="rate-experience" data-id="${esc(it.id)}" data-rating="-1">👎 无用</button>
+        <button class="btn sm" type="button" data-action="rate-experience" data-id="${esc(it.id)}" data-rating="0">清除评分</button>
+      </div>
+      <div class="cell-sub">发布门禁：仅「验收通过且全部 checks 通过」的 Case 可发布；失败/取消任务为反面教材不可发布。当前操作者记为 admin。</div>
+      <div class="exp-section-title">操作历史（可审查）</div>
+      <ul class="exp-list">${history.slice().reverse().map((h) => `<li><span class="cell-sub">${esc(fmtTime(h.at))} · ${esc(h.actor)} · ${esc(h.action)}</span> — ${esc(h.detail || "")}</li>`).join("") || "<li>（无）</li>"}</ul>`;
+  }
+  function openExperienceDetail(itemId) {
+    const it = experienceItems().find((x) => x.id === itemId);
+    if (!it) return;
+    openModal({
+      kind: "experience",
+      itemId,
+      title: `经验详情 · ${it.title}`,
+      sub: "查看来源、质量、经验要点与审核历史；发布后参与后续任务检索注入",
+      size: "lg",
+      hideSubmit: true,
+      body: experienceDetailHtml(it),
+    });
+  }
+  async function loadExperience(force) {
+    if (state.experience && !force) return;
+    try {
+      const data = await api("/api/experience/items");
+      state.experience = data.items || [];
+      state.experienceError = data.error || "";
+    } catch (err) {
+      state.experience = [];
+      state.experienceError = err.message;
+    }
+  }
+  async function updateExperienceStatus(itemId, status) {
+    try {
+      const res = await api(`/api/experience/items/${encodeURIComponent(itemId)}`, { method: "PATCH", body: JSON.stringify({ status }) });
+      await loadExperience(true);
+      toast(status === "published" ? "已发布，后续任务可检索到这条经验" : "已归档，停止参与检索", "success");
+      if (state.modal && state.modal.kind === "experience") {
+        if (res && res.item) openExperienceDetail(itemId);
+        else closeModal();
+      }
+      if (state.page === "experience") renderCurrent();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+  async function rateExperience(itemId, rating) {
+    try {
+      if (rating === 0) {
+        // Clearing uses PATCH human_rating=0? Use feedback-like rating only for +/-1;
+        // for 0 we use PATCH human_rating 0 (neutral).
+        await api(`/api/experience/items/${encodeURIComponent(itemId)}`, { method: "PATCH", body: JSON.stringify({ human_rating: 0 }) });
+        toast("已清除人工评分", "success");
+      } else {
+        const useful = rating > 0;
+        await api(`/api/experience/items/${encodeURIComponent(itemId)}/feedback`, { method: "POST", body: JSON.stringify({ useful }) });
+        toast(useful ? "已记录：有用" : "已记录：无用", "success");
+      }
+      await loadExperience(true);
+      if (state.modal && state.modal.kind === "experience") openExperienceDetail(itemId);
+      if (state.page === "experience") renderCurrent();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+  async function runExperienceSearch() {
+    const input = document.getElementById("exp-search-input");
+    const q = input ? input.value.trim() : "";
+    if (!q) {
+      toast("请输入要测试检索的任务描述", "error");
+      return;
+    }
+    state.experienceSearch.q = q;
+    try {
+      const result = await api("/api/experience/search", { method: "POST", body: JSON.stringify({ query: q, top_k: 3 }) });
+      state.experienceSearch.result = result;
+      state.experienceSearch.error = "";
+    } catch (err) {
+      state.experienceSearch.result = null;
+      state.experienceSearch.error = err.message;
+    }
+    if (state.page === "experience") renderCurrent();
+  }
+
+  // ---------------------------------------------------------------------------
   // Projects & channel bindings
   // ---------------------------------------------------------------------------
   function projectFiltered() {
@@ -963,7 +1220,7 @@
     return list
       .map(
         (t) => `<tr>
-        <td><div class="cell-main">${esc(t.title || t.id)}</div><div class="cell-sub mono">${esc(t.id || "")}</div></td>
+        <td><div class="cell-main">${esc(t.title || t.id)}</div><div class="cell-sub mono">${esc(t.id || "")}${(t.experience_refs || []).length ? ` · 引用经验 ${(t.experience_refs || []).length}` : ""}</div></td>
         <td>${statusPill(t.state)}</td>
         <td>${esc(t.ticket_code || "—")}</td>
         <td>${esc(t.plan_source || "—")}</td>
@@ -1094,6 +1351,33 @@
       projectsSearch.oninput = update;
       const statusSel = $("projects-status");
       if (statusSel) statusSel.onchange = update;
+    }
+    const expSearchInput = $("exp-search-input");
+    if (expSearchInput) {
+      expSearchInput.oninput = () => {
+        state.experienceSearch.q = expSearchInput.value;
+      };
+      expSearchInput.onkeydown = (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          runExperienceSearch();
+        }
+      };
+    }
+    const expQ = $("exp-q");
+    if (expQ) {
+      const update = () => {
+        state.experienceFilter.q = expQ.value;
+        state.experienceFilter.status = $("exp-status").value;
+        state.experienceFilter.kind = $("exp-kind").value;
+        const tbody = $("exp-tbody");
+        if (tbody) tbody.innerHTML = experienceRowsHtml();
+      };
+      expQ.oninput = update;
+      ["exp-status", "exp-kind"].forEach((id) => {
+        const el = $(id);
+        if (el) el.onchange = update;
+      });
     }
     const auditSearch = $("audit-search");
     if (auditSearch) {
@@ -1623,7 +1907,18 @@
     if (!target) return;
     const action = target.getAttribute("data-action");
     const id = target.getAttribute("data-id");
-    if (action === "add-member") { event.preventDefault(); openMemberModal(null); }
+    if (action === "refresh-experience") {
+      loadExperience(true).then(() => {
+        if (state.page === "experience") renderCurrent();
+        toast("经验库已刷新", "success");
+      });
+    }
+    else if (action === "view-experience") openExperienceDetail(id);
+    else if (action === "publish-experience") updateExperienceStatus(id, "published");
+    else if (action === "archive-experience") updateExperienceStatus(id, "archived");
+    else if (action === "rate-experience") rateExperience(id, Number(target.getAttribute("data-rating") || 0));
+    else if (action === "exp-search") runExperienceSearch();
+    else if (action === "add-member") { event.preventDefault(); openMemberModal(null); }
     else if (action === "edit-member") openMemberModal(memberById(id));
     else if (action === "toggle-member") toggleMember(memberById(id));
     else if (action === "identities") openIdentityModal(memberById(id));
@@ -1693,6 +1988,7 @@
       await loadOverview(true);
       if (state.page === "tasks") await loadTasks(true);
       if (state.page === "audit") await loadAudit(true);
+      if (state.page === "experience") await loadExperience(true);
       renderCurrent();
       toast("已刷新", "success");
     };

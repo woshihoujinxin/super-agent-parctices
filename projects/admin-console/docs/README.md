@@ -23,6 +23,7 @@
 | ACP Agents | `#/agents` | Agent 池（在线/不可用、默认 Agent、绑定数字员工）、AgentDefinition 角色表 |
 | 任务与运行 | `#/tasks` | orchestrator `/api/runtime` 任务列表（状态/工单/计划来源/节点进度/会话/创建时间） |
 | 审计日志 | `#/audit` | 审计事件表（时间/动作/对象/摘要/操作者），支持搜索、动作/对象类型筛选、刷新 |
+| 知识 → 经验库 | `#/experience` | 经验统计、搜索/筛选、Case 详情（质量/计划/步骤/踩坑/验证/来源/历史）、发布/归档/👍👎/评分；**检索测试**展示命中与真实注入上下文 |
 | 系统状态 | `#/system` | 服务健康明细与外部入口链接（Mattermost / IM WebUI / H5 / Artifact） |
 
 - 主题：亮色/暗色（localStorage `sa_admin_theme`）；响应式：≤1100px 两列、≤820px 单列 + 抽屉侧栏。
@@ -37,6 +38,7 @@
 | `GET /api/overview` | 聚合组织/部门/成员/团队/身份映射/Agents/任务/服务健康 |
 | `GET /api/tasks` | 归一化的任务列表（来源 orchestrator `/api/runtime`） |
 | `GET /api/audit` | 代理 im-service `/api/audit?limit=500`（审计日志，最新在前） |
+| `GET /api/experience/items`、`PATCH /api/experience/items/{id}`、`POST /api/experience/items/{id}/feedback`、`POST /api/experience/search` | 代理 `experience-service`（`:8089`，`EXPERIENCE_URL` 可覆盖）；经验库列表/审核/反馈/检索测试 |
 | `GET /api/runtime/agents` | 代理 orchestrator `/api/agents` |
 | `GET/POST /api/organization`、`/api/departments*`、`/api/teams*`、`/api/projects*`、`/api/channel-bindings*`、`/api/members/*`、`/api/identities*` | 代理 `im-service`（组织/部门/团队/项目/频道绑定/成员/数字员工/IM 账号映射） |
 
@@ -54,6 +56,7 @@
 | `GATEWAY_URL` | `http://127.0.0.1:8085` | acp-gateway 健康探针 |
 | `BRIDGE_URL` | `http://127.0.0.1:8086` | acp-bridge 健康探针 |
 | `WORKITEM_URL` | `http://127.0.0.1:8087` | workitem-service 健康探针 |
+| `EXPERIENCE_URL` | `http://127.0.0.1:8089` | experience-service 代理与健康探针 |
 
 `scripts/start-all.ps1` 自动启动本服务并等待 `/health`；`scripts/stop-all.ps1` 依据 `.run/pids.json` 停止；`start-all.ps1` 会把 `ADMIN_CONSOLE_BIND`、`ADMIN_CONSOLE_TOKEN` 从调用环境传入。
 

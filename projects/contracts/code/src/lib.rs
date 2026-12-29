@@ -164,6 +164,219 @@ impl Default for MemberIdentity {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Experience library (2.0): cases -> playbooks -> skills, retrieval & feedback
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ExperienceStep {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub deps: Vec<String>,
+    #[serde(default)]
+    pub instruction: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ExperienceLesson {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ExperienceSource {
+    #[serde(default)]
+    pub root_ids: Vec<String>,
+    #[serde(default)]
+    pub node_ids: Vec<String>,
+    #[serde(default)]
+    pub conversation_ids: Vec<String>,
+    #[serde(default)]
+    pub ticket_codes: Vec<String>,
+    #[serde(default)]
+    pub artifact_names: Vec<String>,
+    #[serde(default)]
+    pub root_state: String,
+    #[serde(default)]
+    pub acceptance_state: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ExperienceQuality {
+    /// accepted | failed | cancelled | closed_unaccepted | draft
+    #[serde(default)]
+    pub outcome: String,
+    #[serde(default)]
+    pub checks_passed: u32,
+    #[serde(default)]
+    pub checks_total: u32,
+    #[serde(default)]
+    pub node_count: u32,
+    #[serde(default)]
+    pub retries: u32,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub human_rating: Option<i32>,
+    #[serde(default)]
+    pub usefulness_up: u32,
+    #[serde(default)]
+    pub usefulness_down: u32,
+    #[serde(default)]
+    pub reuse_count: u32,
+    #[serde(default)]
+    pub success_after_reuse: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ExperienceHistory {
+    pub at: String,
+    pub action: String,
+    pub actor: String,
+    #[serde(default)]
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExperienceItem {
+    pub id: String,
+    /// case | playbook | skill | note | rule
+    pub kind: String,
+    /// draft | published | archived | rejected | negative
+    pub status: String,
+    #[serde(default)]
+    pub org_id: String,
+    #[serde(default)]
+    pub department_id: Option<String>,
+    #[serde(default)]
+    pub team_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    /// org | project | team | private
+    #[serde(default = "default_experience_visibility")]
+    pub visibility: String,
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub task_types: Vec<String>,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub stacks: Vec<String>,
+    #[serde(default)]
+    pub applicability: Vec<String>,
+    #[serde(default)]
+    pub plan_outline: Vec<String>,
+    #[serde(default)]
+    pub steps: Vec<ExperienceStep>,
+    #[serde(default)]
+    pub worker_hints: Vec<String>,
+    #[serde(default)]
+    pub verification: Vec<String>,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub lessons: Vec<ExperienceLesson>,
+    #[serde(default)]
+    pub source: ExperienceSource,
+    #[serde(default)]
+    pub derived_from: Vec<String>,
+    #[serde(default)]
+    pub content_hash: String,
+    #[serde(default = "default_experience_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub supersedes: Option<String>,
+    #[serde(default)]
+    pub quality: ExperienceQuality,
+    #[serde(default = "default_experience_created_by")]
+    pub created_by: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub last_verified_at: Option<String>,
+    #[serde(default)]
+    pub history: Vec<ExperienceHistory>,
+}
+
+fn default_experience_visibility() -> String {
+    "org".into()
+}
+fn default_experience_version() -> u32 {
+    1
+}
+fn default_experience_created_by() -> String {
+    "system".into()
+}
+
+impl Default for ExperienceItem {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            kind: "case".into(),
+            status: "draft".into(),
+            org_id: "org_default".into(),
+            department_id: None,
+            team_id: None,
+            project_id: None,
+            visibility: default_experience_visibility(),
+            title: String::new(),
+            summary: String::new(),
+            task_types: Vec::new(),
+            keywords: Vec::new(),
+            stacks: Vec::new(),
+            applicability: Vec::new(),
+            plan_outline: Vec::new(),
+            steps: Vec::new(),
+            worker_hints: Vec::new(),
+            verification: Vec::new(),
+            tools: Vec::new(),
+            lessons: Vec::new(),
+            source: ExperienceSource::default(),
+            derived_from: Vec::new(),
+            content_hash: String::new(),
+            version: default_experience_version(),
+            supersedes: None,
+            quality: ExperienceQuality::default(),
+            created_by: default_experience_created_by(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            last_verified_at: None,
+            history: Vec::new(),
+        }
+    }
+}
+
+/// Reference to an experience item injected into a task (stored on RootWork for attribution).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExperienceRef {
+    pub item_id: String,
+    pub kind: String,
+    pub title: String,
+    /// planner | worker
+    pub stage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_key: Option<String>,
+    #[serde(default)]
+    pub rank: u32,
+    #[serde(default)]
+    pub score: f32,
+}
+
 /// Audit trail event (2.0): who changed which organization entity and when.
 /// Actor is `admin` until Admin Console RBAC/SSO lands; records survive restarts.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -735,6 +948,9 @@ pub struct PlannerRequest {
     /// custom Agent binding). `None` means platform default (not pinned).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_agent: Option<String>,
+    /// Retrieved experience hints (published cases/playbooks) formatted for prompt injection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experience_context: Option<String>,
 }
 
 /// Structured decision produced by a planner agent (or gateway error fallback).
@@ -966,6 +1182,9 @@ pub struct ExecuteRequest {
     /// Worker agent explicitly pinned for this task (if any).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_agent: Option<String>,
+    /// Retrieved experience hints (published cases/playbooks) formatted for prompt injection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experience_context: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

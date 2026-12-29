@@ -558,6 +558,7 @@ mod tests {
             available_agents: vec![],
             attachments: vec![],
             pinned_agent: None,
+            experience_context: None,
         })
     }
 
@@ -580,6 +581,7 @@ mod tests {
             shared_context: vec![],
             attachments: vec![],
             pinned_agent: None,
+            experience_context: None,
         })
     }
 

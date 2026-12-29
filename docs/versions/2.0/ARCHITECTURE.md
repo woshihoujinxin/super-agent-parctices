@@ -71,7 +71,8 @@ flowchart LR
 | **Feishu + H5** | 飞书长连接/卡片；H5 任务中心（移动端工作台） | 核心领域数据 |
 | **IM Bridge / Adapter** (`:8090`) | 入站事件归一化、Provider 能力和卡片渲染、附件下载/上传、动作回调、Integration API；H5 静态与 API | 业务 plan/checks、长期权威上下文 |
 | **im-service** (`:8081`) | 当前：成员/组织/会话/消息/Web 静态资源/WS；2.0 目标：Organization & Identity 领域模块；保留本地 WebUI/管理控制台 API | ACP 调用、DAG 编排 |
-| **agent-orchestrator** (`:8082`) | Trigger 接入、Planner job、DAG/工单、AgentRegistry/回退、SharedContext、验收/返工/重试、runtime 聚合 | IM 卡片渲染、ACP 协议细节 |
+| **agent-orchestrator** (`:8082`) | Trigger 接入、Planner job、DAG/工单、AgentRegistry/回退、SharedContext、验收/返工/重试、runtime 聚合；终态任务异步提交经验采集；Planner/Worker 派发前检索经验并记录 `experience_refs` | IM 卡片渲染、ACP 协议细节；经验提取/检索实现（在 experience-service） |
+| **experience-service** (`:8089`，Phase 1 已落地) | 经验库：终态任务自动提取结构化 Case（幂等/回填）、质量门与审核发布、字段加权检索 + 注入上下文、反馈/指标；journal+snapshot 持久化 | 业务编排、不存权威任务数据（只引用 root/artifact） |
 | **acp-gateway** (`:8085`) | 角色 prompt、workspace 物化、ACP 调用、产物收集/checks/trace、部署监管、live | 选择 Agent / DAG / 审批（orchestrator 负责） |
 | **acp-bridge** (`:8086`) | ACP v1 initialize/session/new/resume/load/prompt/cancel，适配器注册，会话列表，图像块/思考文本 | 业务语义 |
 | **artifact-service** (`:8084`) | 产物元数据/内容（文本+二进制 base64）、下载、公共 URL | 任务/权限 |
@@ -105,6 +106,7 @@ flowchart LR
 | `project.created/updated/deleted` | 项目/仓库登记、归档、级联解除频道绑定 | Admin、审计、Orchestrator（任务项目归属/后续 worktree） |
 | `channel_binding.created/updated/deleted` | IM 频道/话题 ↔ 项目绑定 | Admin、审计、IM Bridge/Orchestrator（任务项目上下文） |
 | `audit.created` | 任一带审计的管理变更（`/api/audit` 可查询） | Admin 审计页、外部审计订阅 |
+| 经验库 HTTP（非广播） | `POST /api/experience/capture`（orchestrator sweeper 终态采集）、`POST /api/experience/search`（Planner/Worker 前检索）、`PATCH items`（发布审核/归档）、`POST feedback` | Admin 经验库页、Orchestrator/Gateway 注入上下文 |
 | `user.created/updated`（含数字员工） | 成员管理、停用/启用 | IM Bridge（bot 映射/同步）、Admin、审计 |
 | `channel.bound` / `project.created` | 频道绑定项目 | Orchestrator（任务上下文）、Admin |
 | `trigger.accepted` / `plan.decided` / `root.created` | 任务入口/规划 | IM 卡片、RHS、审计 |
@@ -209,6 +211,7 @@ flowchart LR
 - Mattermost：Docker Compose（已有 `.run/im-poc/mattermost/`），团队唯一 IM 宿主。
 - Super Agent 服务：单机进程或 docker compose；`start-all.ps1` 默认多 Agent 配置；动态 LAN IP 已具备；数据根隔离/备份恢复已具备。
 - 管理控制台：Admin Console 已是独立进程/独立 Web 应用（`projects/admin-console`，`:8088`，默认绑定 `0.0.0.0:8088`，可用 `ADMIN_CONSOLE_BIND` 覆盖；可选 `ADMIN_CONSOLE_TOKEN` 令牌门）；`scripts/start-all.ps1` 启动并做 `/health` 检查，`pids.json` 管理；`scripts/open-admin.ps1` 一键检查/启动并打开浏览器（保留数据，不传 `-Fresh`）。Mattermost System Console 只保留插件配置（Bridge URL/Token/开关）；SSO/RBAC 待加。
+- 经验库：独立 `experience-service`（`:8089`，数据目录 `projects/experience-service/artifacts/data`，已纳入备份/隔离数据目录）；由 `start-all.ps1` 启动，Orchestrator/Admin Console 通过 `EXPERIENCE_URL` 访问；不可用时自动降级不阻塞任务。设计见 `EXPERIENCE.md`。
 
 ---
 

@@ -7,7 +7,8 @@ Starts the full Super Agent IM stack locally (ACP backend only):
   agent-orchestrator :8082 (Agent abstraction + planner/worker definitions + shared context,
                             DAG scheduler, ACP agents via acp-agent),
   im-service :8081 (web client),
-  admin-console :8088 (独立 Admin Console 管理后台, 2.0).
+  admin-console :8088 (独立 Admin Console 管理后台, 2.0),
+  experience-service :8089 (经验库：任务采集 / 检索 / 审核 / 反馈, 2.0).
 
 Planner and worker are both Agent jobs executed through the Agent abstraction
 (`projects/agent`); the concrete backend is ACP (`projects/acp-agent` ->
@@ -49,6 +50,7 @@ $defaultDataDirs = @(
   "projects/workitem-service/artifacts/data",
   "projects/agent-orchestrator/artifacts/data",
   "projects/im-service/artifacts/data",
+  "projects/experience-service/artifacts/data",
   "projects/acp-bridge/artifacts/data",
   "projects/acp-gateway/artifacts/data",
   "projects/acp-gateway/artifacts/workspaces"
@@ -171,7 +173,8 @@ $orchestratorAgentEnv = @{}
 foreach ($key in @(
     "PLANNER_AGENT", "WORKER_AGENT", "ACP_PLANNER_MODEL", "ACP_WORKER_MODEL",
     "PLANNER_INSTRUCTIONS", "WORKER_INSTRUCTIONS",
-    "AGENT_DEFAULT", "AGENT_FALLBACKS", "ACP_AGENTS_CONFIG"
+    "AGENT_DEFAULT", "AGENT_FALLBACKS", "ACP_AGENTS_CONFIG",
+    "EXPERIENCE_TOP_K", "EXPERIENCE_TIMEOUT_MS"
   )) {
   $value = [Environment]::GetEnvironmentVariable($key)
   if ($value) { $orchestratorAgentEnv[$key] = $value }
@@ -251,6 +254,7 @@ $dGateway = Get-DataPath "projects/acp-gateway/artifacts/data"
 $dWorkspaces = Get-DataPath "projects/acp-gateway/artifacts/workspaces"
 $dOrch = Get-DataPath "projects/agent-orchestrator/artifacts/data"
 $dIm = Get-DataPath "projects/im-service/artifacts/data"
+$dExperience = Get-DataPath "projects/experience-service/artifacts/data"
 if ($DataRoot) { Write-Host "[start-all] isolated data root: $dataBase (production data untouched)" }
 $services = @(
   @{
@@ -289,6 +293,14 @@ $services = @(
     } + $agentEnv
   },
   @{
+    Name = "experience-service"
+    Health = "http://127.0.0.1:8089/health"
+    Env = @{
+      EXPERIENCE_BIND = "127.0.0.1:8089"
+      EXPERIENCE_DATA_DIR = $dExperience
+    }
+  },
+  @{
     Name = "agent-orchestrator"
     Health = "http://127.0.0.1:8082/health"
     Env = @{
@@ -297,6 +309,7 @@ $services = @(
       IM_URL = "http://127.0.0.1:8081"
       WORKITEM_URL = "http://127.0.0.1:8087"
       ACP_GATEWAY_URL = "http://127.0.0.1:8085"
+      EXPERIENCE_URL = "http://127.0.0.1:8089"
     } + $orchestratorAgentEnv
   },
   @{
@@ -320,6 +333,7 @@ $services = @(
       GATEWAY_URL = "http://127.0.0.1:8085"
       BRIDGE_URL = "http://127.0.0.1:8086"
       WORKITEM_URL = "http://127.0.0.1:8087"
+      EXPERIENCE_URL = "http://127.0.0.1:8089"
       ADMIN_CONSOLE_TOKEN = if ($env:ADMIN_CONSOLE_TOKEN) { $env:ADMIN_CONSOLE_TOKEN } else { "" }
     }
   }

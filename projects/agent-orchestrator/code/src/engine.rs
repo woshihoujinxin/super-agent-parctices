@@ -3,6 +3,7 @@
 //! External systems are reached over HTTP ports: Agent execution through
 //! `AgentRegistry` + `AcpAgent` (ACP driver), artifact service and IM service.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use futures_util::future::join_all;
@@ -171,6 +172,8 @@ pub async fn on_trigger(
         let excess = merged_history.len() - 45;
         merged_history.drain(0..excess);
     }
+    let (planner_experience_context, planner_experience_refs) =
+        crate::experience::retrieve(state, &text, "planner", None).await;
     let planner_request = PlannerRequest {
         conversation_id: trigger.conversation_id.clone(),
         conversation_kind: trigger.conversation_kind.clone(),
@@ -189,6 +192,7 @@ pub async fn on_trigger(
         available_agents,
         attachments: trigger.attachments.clone(),
         pinned_agent: pinned_agent.clone(),
+        experience_context: planner_experience_context,
     };
     let call =
         match planner::decide_with_agent(&state.agents, &planner_def.runtime, &planner_request)
@@ -470,6 +474,7 @@ pub async fn on_trigger(
                 shared_context: shared_context.clone(),
                 attachments: trigger.attachments.clone(),
                 pinned_agent: pinned_agent.clone(),
+                experience_refs: planner_experience_refs.clone(),
                 started_at: Some(now.clone()),
                 finished_at: None,
                 duration_ms: None,
@@ -602,6 +607,7 @@ pub async fn ensure_root_running(state: &AppState, root_id: &str) {
 pub fn spawn_sweeper(state: AppState) {
     tokio::spawn(async move {
         let interval = Duration::from_millis(state.config.sweep_interval_ms.max(200));
+        let mut captured_roots: HashMap<String, String> = HashMap::new();
         loop {
             tokio::time::sleep(interval).await;
             let running: Vec<String> = {
@@ -615,6 +621,9 @@ pub fn spawn_sweeper(state: AppState) {
             for root_id in running {
                 ensure_root_running(&state, &root_id).await;
             }
+            // Best-effort experience capture for terminal roots (also backfills
+            // roots that finished before experience-service was available).
+            crate::experience::sync_terminal_roots(&state, &mut captured_roots).await;
         }
     });
 }
@@ -642,6 +651,38 @@ async fn run_root(state: &AppState, root_id: &str) -> Result<(), String> {
             break;
         }
         let dispatch: Vec<String> = ready_keys.into_iter().take(max_parallel).collect();
+        // Retrieve experience hints before taking the roots write lock (HTTP
+        // retrieval must never block other roots).
+        let dispatch_queries: Vec<(String, String)> = {
+            let roots = state.roots.read().await;
+            let Some(root) = roots.get(root_id) else {
+                return Ok(());
+            };
+            dispatch
+                .iter()
+                .filter_map(|key| {
+                    root.node(key).map(|n| {
+                        (
+                            key.clone(),
+                            format!(
+                                "{} {} {} {}",
+                                n.title, n.kind, n.description, n.instruction
+                            ),
+                        )
+                    })
+                })
+                .collect()
+        };
+        let mut node_experience: HashMap<String, (Option<String>, Vec<super_agent_contracts::ExperienceRef>)> =
+            HashMap::new();
+        for (key, query) in &dispatch_queries {
+            let result = crate::experience::retrieve(state, query, "worker", Some(key.as_str())).await;
+            node_experience.insert(key.clone(), result);
+        }
+        let worker_experience_refs: Vec<super_agent_contracts::ExperienceRef> = node_experience
+            .values()
+            .flat_map(|(_, refs)| refs.iter().cloned())
+            .collect();
         let mut requests: Vec<ExecuteRequest> = Vec::new();
         let mut started_events: Vec<(String, String, u32)> = Vec::new();
         let (conversation_id, card_message_id, work_card, progress_text) = {
@@ -707,8 +748,12 @@ async fn run_root(state: &AppState, root_id: &str) -> Result<(), String> {
                     shared_context: root.shared_context.clone(),
                     attachments: root.attachments.clone(),
                     pinned_agent: root.pinned_agent.clone(),
+                    experience_context: node_experience
+                        .get(key.as_str())
+                        .and_then(|(ctx, _)| ctx.clone()),
                 });
             }
+            root.experience_refs.extend(worker_experience_refs.iter().cloned());
             root.updated_at = now_iso();
             let titles: Vec<String> = dispatch
                 .iter()

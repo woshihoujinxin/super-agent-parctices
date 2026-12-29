@@ -1,0 +1,34 @@
+== 1. health ==
+  PASS  experience-service healthy at http://127.0.0.1:8089
+  PASS  admin-console healthy at http://127.0.0.1:8088
+  PASS  admin overview sees experience-service healthy
+== 2. capture (auto from terminal roots) ==
+  PASS  at least one experience item captured (2)
+      candidate: Rust Web 框架对比调研报告 (query matches=7)
+  PASS  found a publishable/reviewable accepted case matching the query topic
+  PASS  case has source root id (wi_32719b01bb0a)
+  PASS  case checks passed (28/28)
+  PASS  case has plan outline
+== 3. idempotent recapture ==
+  PASS  recapture is idempotent (status=duplicate, id=exp_e318c456d8cb)
+== 4. quality gate + publish ==
+  PASS  case already published (id=exp_e318c456d8cb)
+  PASS  published case has last_verified_at
+== 5. retrieval + injectable context ==
+  PASS  retrieval hit count = 1
+  PASS  published case exp_e318c456d8cb is in retrieval hits
+  PASS  context has experience header
+  PASS  context contains verification reference
+  PASS  context cites source root wi_32719b01bb0a
+  PASS  context marks experience as reference, not instruction
+== 6. feedback + reviewable history ==
+  PASS  useful feedback incremented (2 -> 3)
+  PASS  history has captured entry
+  PASS  history has review/publish entry
+  PASS  history has feedback entry
+== 7. metrics ==
+  PASS  metrics reports published >= 1
+  PASS  metrics reports usefulness_up >= 1
+  PASS  metrics total matches list count (2)
+
+ALL EXPERIENCE CHECKS PASSED (item=exp_e318c456d8cb root=wi_32719b01bb0a)

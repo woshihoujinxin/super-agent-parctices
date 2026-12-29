@@ -8,7 +8,7 @@ acp-gateway -> acp-bridge -> ACP stdio path; no model calls):
 The real opencode ACP planner + worker path is verified by scripts/verify-opencode.ps1.
 
 Covers:
-  1. health of all 6 services + web client assets + /api/agents (acp:mock only, agent/v1)
+  1. health of all 7 services + web client assets + /api/agents (acp:mock only, agent/v1)
   2. bootstrap seed data
   3. reply intent (small talk answered directly, no task)
   4. confirm intent (vague request asks one clarifying question)
@@ -80,7 +80,8 @@ foreach ($svc in @(
     @{ name = "acp-gateway"; url = "$GATEWAY/health" },
     @{ name = "acp-bridge"; url = "$BRIDGE/health" },
     @{ name = "artifact-service"; url = "$ART/health" },
-    @{ name = "workitem-service"; url = "http://127.0.0.1:8087/health" }
+    @{ name = "workitem-service"; url = "http://127.0.0.1:8087/health" },
+    @{ name = "experience-service"; url = "http://127.0.0.1:8089/health" }
   )) {
   try {
     $h = Get-Json $svc.url

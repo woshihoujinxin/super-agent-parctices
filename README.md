@@ -55,9 +55,10 @@ pwsh scripts/open-admin.ps1
 # 默认启动保留已持久化数据；-Fresh 在默认数据目录非空时会拒绝清空
 pwsh scripts/start-all.ps1
 # 本机 Web: http://127.0.0.1:8081
-# 独立 Admin Console: http://127.0.0.1:8088（组织/部门/协作团队/项目与频道绑定/成员与数字员工/IM 账号映射/Agents/任务/系统状态）
+# 独立 Admin Console: http://127.0.0.1:8088（组织/部门/协作团队/项目与频道绑定/成员与数字员工/IM 账号映射/Agents/任务/审计/经验库/系统状态）
 # 启动日志还会打印 web client / admin console (LAN) 地址；其他机器可访问 LAN IP:8081 / :8088
 # 可选：$env:ADMIN_CONSOLE_TOKEN = "..." 后启动，为 Admin Console API 启用 X-Admin-Token 令牌门
+# 经验库验证：任务完成后自动采集 Case，可在 Admin Console「知识 → 经验库」审核发布；跑 pwsh scripts/verify-experience.ps1 验证闭环
 
 # 查看 Agent 池、AgentDefinition 与会话共享上下文
 Invoke-RestMethod http://127.0.0.1:8082/api/agents

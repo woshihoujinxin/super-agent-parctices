@@ -218,6 +218,7 @@ Super Agent Admin
 | ACP Agents | `#/agents` | Agent 池卡片（在线/不可用、默认 Agent、绑定的数字员工）、AgentDefinition 角色表 |
 | 任务与运行 | `#/tasks` | orchestrator `/api/runtime` 任务列表（状态、工单、计划来源、节点进度、会话、创建时间）+ 筛选/刷新 |
 | 审计日志 | `#/audit` | 时间/动作/对象类型/对象 ID/摘要/操作者表格；搜索 + 按动作/对象类型筛选 + 刷新（数据来自 im-service `/api/audit`） |
+| 知识 → 经验库 | `#/experience` | 统计卡（条目/待审核/反面教材/反馈）；搜索/状态/类型筛选；列表（标题/类型/状态/质量/来源/时间/审核操作）；详情弹窗（质量、适用条件、计划骨架、可复用步骤、踩坑、验证、来源、审核历史）；发布/归档/👍👎/评分；**检索测试**（显示命中与 Planner 注入上下文） |
 | 系统状态 | `#/system` | 服务健康明细、Mattermost / IM WebUI / H5 / Artifact 入口链接、部署说明 |
 
 **实现要点**
@@ -225,9 +226,9 @@ Super Agent Admin
 - 独立服务、独立端口与独立页面：`http://127.0.0.1:8088`（`ADMIN_CONSOLE_BIND` 默认 `0.0.0.0:8088`）；可选 `ADMIN_CONSOLE_TOKEN` 启用 API 令牌门（401 时前端提示输入，存 localStorage，`X-Admin-Token`）；静态资源始终可打开。
 - 后端只做代理/聚合：`/api/organization`、`/api/departments*`、`/api/teams*`、`/api/members/*`、`/api/identities*` → `im-service`；`/api/runtime/agents`、`/api/tasks` → `agent-orchestrator` / `/api/runtime`；`/api/overview` 并行探测 6 服务健康。数据权威仍在 im-service / orchestrator，Admin Console 不另存一份。
 - 设计语言：中性专业后台色板（深色侧栏 + 浅灰画布 + 白色卡片）、Inter/系统字体、`13.5px` 密度；暗/亮双主题（localStorage）；`1100px` 平板两列、`820px` 窄屏单列抽屉式侧栏；loading/empty/error 状态 + toast + 确认防误删 + Esc 关闭弹窗；`/favicon.ico` 204。
-- 截图：概览 `assets/admin-console-overview.png`；快速上手 `assets/admin-console-guide.png`；成员与 IM 账号映射 `assets/admin-console-members.png`；账号映射弹窗 `assets/admin-console-identity-modal.png`；项目与频道绑定 `assets/admin-console-projects.png`；审计日志 `assets/admin-console-audit.png`。
+- 截图：概览 `assets/admin-console-overview.png`；快速上手 `assets/admin-console-guide.png`；成员与 IM 账号映射 `assets/admin-console-members.png`；账号映射弹窗 `assets/admin-console-identity-modal.png`；项目与频道绑定 `assets/admin-console-projects.png`；审计日志 `assets/admin-console-audit.png`；经验库 `assets/admin-console-experience.png`；经验详情 `assets/admin-console-experience-detail.png`。
 
-**仍未做的（下一迭代）**：Skills/策略、审批收件箱、用量页、单聊入口跳转 Mattermost、Mattermost Bot 自动开通（当前为管理员录入 `MemberIdentity`）、SSO/RBAC 登录体系（审计日志当前 actor 记为 `admin`）。
+**仍未做的（下一迭代）**：Playbook 聚类/Skill 自动生成与编辑、Skills/策略、审批收件箱、用量页、单聊入口跳转 Mattermost、Mattermost Bot 自动开通（当前为管理员录入 `MemberIdentity`）、SSO/RBAC 登录体系（审计/经验操作当前 actor 记为 `admin`）。
 - 审批/项目/审计等页面沿用同一布局规范（列表 + 筛选 + 详情抽屉 + 操作反馈）。
 
 ---

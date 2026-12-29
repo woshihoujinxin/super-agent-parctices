@@ -629,6 +629,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "experience-service"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "hex",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "sha2",
+ "super-agent-contracts",
+ "tokio",
+ "tower",
+ "tower-http",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

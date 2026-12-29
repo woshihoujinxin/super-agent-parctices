@@ -10,6 +10,7 @@ members = [
     "projects/agent-orchestrator/code",
     "projects/artifact-service/code",
     "projects/contracts/code",
+    "projects/experience-service/code",
     "projects/im-service/code",
     "projects/super-agent/code",
     "projects/web-client/code",

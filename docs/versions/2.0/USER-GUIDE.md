@@ -92,7 +92,18 @@ pwsh scripts/start-all.ps1     # 默认保留已有数据（不要带 -Fresh）
 - 在 H5 任务中心（`:8090/h5`）查看任务、DAG、思考过程与交付物；
 - 在「任务与运行」页可以看到所有任务状态（运行中 / 已完成 / 失败）与节点进度。
 
-### 第 7 步：看操作历史（审计）
+### 第 7 步：沉淀经验（知识 → 经验库）
+
+打开 **经验库**（`#/experience`）：
+
+1. 任务进入终态（完成/失败/取消）后，Orchestrator 的 sweeper 会自动把任务采集为结构化 Case；
+2. 成功的 Case 是「待审核」状态：点「查看」可看到来源任务、质量（checks 通过率）、计划骨架、节点做法、踩坑、验证参考和操作历史；
+3. 确认有价值后点 **「发布」**：只有「验收通过且全部 checks 通过」的 Case 才能发布；失败/取消任务是「反面教材」，不可发布，只作为教训保留；
+4. 发布后，下一次有同类任务时 Planner/Worker 会自动检索并注入「相关历史经验（仅作资料参考）」；任务详情可看到「引用经验 N」；
+5. 在页面上方「检索测试」输入未来任务描述，可以立刻看到会命中哪些经验、以及实际注入 Planner 的上下文文本；
+6. 对经验点 👍 / 👎 反馈；每次采集/更新/发布/反馈都写入历史，可点击来源 root 追溯。
+
+### 第 8 步：看操作历史（审计）
 
 打开 **审计日志**（`#/audit`）：
 
@@ -138,5 +149,8 @@ pwsh scripts/start-all.ps1     # 默认保留已有数据（不要带 -Fresh）
 **Q：一个数字员工可以有多个账号吗？**
 不可以。同一成员同一平台只能一个账号（一数字员工一账号）；更换时先解除旧映射或编辑原账号。
 
+**Q：经验库怎么验证有效？**
+运行 `pwsh scripts/verify-experience.ps1`（健康、自动采集、幂等重采、发布门禁、检索命中与注入上下文、反馈历史、指标全部打印 PASS/FAIL）；单元测试 `cargo test -p experience-service`、`cargo test -p agent-orchestrator`、`cargo test -p acp-gateway`。真实效果（成功率/耗时提升）需要更多任务后按 `EXPERIENCE.md §12.3` 做离线回放与灰度 A/B，当前不夸大统计结论。
+
 **Q：现在还没做的能力？**
-Mattermost 插件 RHS 三视图升级、数字员工 Mattermost Bot 自动开通、任务 worktree 自动创建与 diff/PR、审批 / Needs you 收件箱、Skills / 策略、SSO / RBAC 登录。路线见 [ROADMAP.md](ROADMAP.md)。
+Mattermost 插件 RHS 三视图升级、数字员工 Mattermost Bot 自动开通、任务 worktree 自动创建与 diff/PR、审批 / Needs you 收件箱、Playbook/Skill 自动蒸馏与 Skills 管理、SSO / RBAC 登录。路线见 [ROADMAP.md](ROADMAP.md)。

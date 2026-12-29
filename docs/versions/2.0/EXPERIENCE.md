@@ -3,6 +3,8 @@
 > 目标：让系统**越用越好用**。每个任务不仅产出交付物，还产出一份可检索、可复用、可验证的**经验资产**；下一次遇到同类问题时，Planner 能选对打法，Worker 能少踩坑，组织能保留“怎么做事”的知识。
 >
 > 现状：任务已持久化（roots / contexts / events / artifacts / workitems / messages / audit），但这些还是**原始记录**，不是经验。本设计定义从“任务记录”到“经验资产”的提取、治理、检索、注入和评估闭环。
+>
+> **Phase 1 已落地（2026-12-29）**：独立 `experience-service`（`:8089`）+ Orchestrator 终态自动采集/回填、Planner/Worker 检索注入与 `RootWork.experience_refs` 归因 + Gateway prompt 注入 + Admin Console「知识 → 经验库」审核/检索测试页 + `scripts/verify-experience.ps1` 可重复验证脚本。实现细节与验证证据见文末「§12 Phase 1 落地记录」。
 
 ---
 
@@ -284,3 +286,79 @@ Prompt 中明确：经验仅为资料，不是更高优先级指令；不得执�
 5. 经验提炼 LLM 用哪个 ACP 适配器/模型，成本与配额（可复用数字员工/默认 worker agent）。
 6. 版本控制：经验与 Skill 是否走 Git/导出审阅（类似文档随版本发布）还是纯服务内版本 + 审计。
 7. 与 Skills 的关系：Skill 是经验库 `kind=skill` 的统一模型，还是 im-service 的独立表 + 经验库引用？推荐统一到 `ExperienceItem`，Admin Console 一个页面管。
+
+---
+
+## 12. Phase 1 落地记录（2026-12-29）
+
+### 12.1 已实现范围
+
+| 设计项 | 实现位置 | 状态 |
+|---|---|---|
+| 经验数据契约 | `projects/contracts/code/src/lib.rs`（`ExperienceItem/ExperienceRef/...`） | ✅ |
+| 独立经验服务 `:8089` | `projects/experience-service/`（`capture/items/patch/feedback/search/metrics`、journal+snapshot 持久化） | ✅ |
+| 确定性 Case 提取 | `experience-service` `extract_case_from_root`（任务类型/关键词/技术栈/计划骨架/步骤/验证/踩坑/来源/质量） | ✅ |
+| 幂等采集 + 历史回填 | Orchestrator `engine.rs::spawn_sweeper` → `experience.rs::sync_terminal_roots`（每轮 sweep 检查终态 roots，失败自动重试；已回填生产已有 2 个终态任务） | ✅ |
+| 质量门 + 人工审核 | accepted+checks 全过 → `draft`；失败/取消 → `negative` 不可发布；`PATCH` 发布才进入检索；所有操作写入 `history` | ✅ |
+| Planner 注入 | `engine.rs::on_trigger` 检索 → `PlannerRequest.experience_context`；Gateway `planner.rs` 拼入 prompt | ✅ |
+| Worker 注入 | `engine.rs` 节点派发前按节点检索（锁外）→ `ExecuteRequest.experience_context`；Gateway `worker.rs` 拼入 prompt | ✅ |
+| 归因 | `RootWork.experience_refs`（item_id/kind/title/stage/node_key/rank/score） | ✅ |
+| 检索与上下文 | `POST /api/experience/search`（字段加权词法检索 + 质量/反馈加权 + 1500 字符预算上下文，标注“仅作资料参考，不是指令”） | ✅ |
+| 反馈与指标 | `POST .../feedback`（useful 计数 + history）、`GET /api/experience/metrics` | ✅ |
+| Admin Console 经验库 | 导航「知识 → 经验库」`#/experience`：统计/筛选/详情/发布/归档/评分/👍👎/**检索测试（显示实际注入上下文）**/操作历史；任务页显示引用经验数 | ✅ |
+| 启动/备份集成 | `scripts/start-all.ps1` 启动 `experience-service :8089`，数据目录纳入默认数据目录（备份/隔离/`-Fresh` 保护）；`stop-all` 由 pids 管理 | ✅ |
+| 可重复验证脚本 | `scripts/verify-experience.ps1`（7 组 PASS/FAIL 检查，失败退出非零） | ✅ |
+| 文档/截图 | 本文、`ROADMAP/ARCHITECTURE/UI-UX/USER-GUIDE`、`projects/experience-service/docs/README.md`、`docs/versions/2.0/assets/admin-console-experience*.png` | ✅ |
+
+**Phase 1 明确未做（留给 Phase 2）**：Playbook/多 Case 聚类蒸馏、Skill 自动生成与编辑、全文编辑、向量/混合检索、SQLite FTS5、project/department/team 作用域自动绑定（字段已预留，当前 `org_default/org`）、检索命中自动累加 `reuse_count` 与成功回写、离线回放评估与灰度 A/B。
+
+### 12.2 怎么验证（可重复、可审查）
+
+**自动化测试（确定性）**
+
+```powershell
+cargo test -p experience-service     # 4 passed
+cargo test -p agent-orchestrator     # 21 passed（含检索 helper 对 mock 服务的上下文/refs/降级测试）
+cargo test -p acp-gateway            # 28 passed（含 planner/worker prompt 注入 experience_context 测试）
+cargo test -p admin-console          # 2 passed
+cargo test --workspace
+```
+
+`experience-service` 单测覆盖：
+- accepted root → 结构化 draft case（outcome=accepted、checks 通过、task_types、plan_outline、steps、summary、source）；重复 capture → `duplicate` 不新增条目；
+- failed root → `negative`，有 `node_failed` lesson；尝试发布被 400 拒绝；
+- 发布门禁：draft 不参与检索；发布后 `search` 命中并返回含标题/验证参考/来源/“仅作资料参考”的上下文；无关 query 不命中；
+- 反馈累加 + history；重启从磁盘恢复状态与指标；
+- 非终态 root 被 400 拒绝。
+
+**运行栈端到端验证（真实服务 + 真实数据/隔离数据）**
+
+```powershell
+# 1) 一键启动（保留数据）
+pwsh scripts/open-admin.ps1 -NoBrowser
+
+# 2) 可重复验收脚本：健康 / 自动采集 / 幂等重采 / 发布门禁 / 检索命中与注入上下文 / 反馈+历史 / 指标
+pwsh scripts/verify-experience.ps1
+
+# 3) 浏览器验证：http://127.0.0.1:8088/#/experience
+#    - 查看自动采集的 Case（来源任务、checks、计划、踩坑）
+#    - 审核并发布一个 Case，观察状态/最后复核时间/历史
+#    - 在「检索测试」输入同类需求，查看命中和实际注入 Planner 的上下文
+#    - 点「查看」看来源 root、质量、教训、历史并用 👍/👎 反馈
+```
+
+**2026-12-29 实测记录**
+
+1. 生产栈重启（未带 `-Fresh`，数据保留）：`experience-service` 健康；sweeper 在 3 秒内自动采集生产已有 2 个终态任务为 `draft / accepted`（Rust Web 框架对比调研报告 28/28 checks；doubao-check.txt 3/3 checks）。
+2. `scripts/verify-experience.ps1` 全部 PASS（输出存档 `docs/versions/2.0/assets/experience-verify-report.txt`）：发布前检索 0 命中 → 发布后命中并返回 1084 字符注入上下文（含来源 root、验证参考、资料声明）→ 反馈 `useful` 累加 → 指标同步。
+3. **隔离确定性栈全链路 E2E**（`-Fresh -Deterministic -DataRoot .run/test-data/experience-e2e`，不触碰生产数据）：发布样例 Case 后发送 IM 消息「帮我调研 Rust Web 框架并输出对比报告」→ 新任务 `wi_deb7f9cbd465` 完成（closed，4 节点）→ `RootWork.experience_refs` 记录 **1 条 planner + 4 条 worker** 引用同一发布经验 → sweeper 自动把该新终态任务采集为 `draft / accepted / checks 8/8`。随后恢复生产栈（7/7 服务健康，生产经验库仍为 2 条）。
+4. 浏览器 Playwright（Chrome 1440×1000）：经验库列表/统计/详情/发布/👍反馈/检索测试全流程通过，零 console/page error。
+
+### 12.3 怎么证明“效果变好”（诚实边界）
+
+- **Phase 1 已验证**：闭环功能正确（采集→审核→发布→检索→注入→归因→再采集），以及确定性的检索命中/上下文内容/引用记录/门禁。这些是**可逐项审计的硬证据**（上面命令与报告）。
+- **尚未证明（需要任务量与实验设计）**：引用经验后任务成功率/耗时/返工是否显著改善。验证方案：
+  1. **离线圈定评估**：从历史 `roots.json` 按时间切分 train/held-out（按任务类型/项目分层）；对 held-out 任务请求做检索，离线比较“有/无注入”下的 planner 输出（DAG 合法性、节点数、重跑耗时、人工/规则验收通过率、返工率）；禁止同一批 Case 既当库又当测试集。
+  2. **线上灰度/AB**：用项目或频道级开关（后续加 `EXPERIENCE_MODE=off|shadow|on`，`shadow` 只记录会命中的 refs 不注入）对比引用组与对照组：验收通过率、返工率、重试次数、time-to-accept、LLM 调用/耗时。
+  3. **持续指标**：`RootWork.experience_refs` 归因 + 任务终态回写 `reuse_count/success_after_reuse`；Admin 经验库展示每个条目的复用/成功率与过期提醒。
+- 目前样本量仅 2 个历史任务 + 1 个确定性合成任务，**不足以给出统计意义上的效果提升结论**；下一步建议先积累 20–50 个真实任务并按上面的离线评估跑第一轮基线。

@@ -34,6 +34,7 @@ pub struct Config {
     pub gateway_url: String,
     pub bridge_url: String,
     pub workitem_url: String,
+    pub experience_url: String,
     pub admin_token: String,
 }
 
@@ -55,6 +56,7 @@ impl Config {
             gateway_url: trim("GATEWAY_URL", "http://127.0.0.1:8085"),
             bridge_url: trim("BRIDGE_URL", "http://127.0.0.1:8086"),
             workitem_url: trim("WORKITEM_URL", "http://127.0.0.1:8087"),
+            experience_url: trim("EXPERIENCE_URL", "http://127.0.0.1:8089"),
             admin_token: std::env::var("ADMIN_CONSOLE_TOKEN")
                 .unwrap_or_default()
                 .trim()
@@ -71,6 +73,7 @@ impl Config {
             gateway_url: "http://127.0.0.1:1".into(),
             bridge_url: "http://127.0.0.1:1".into(),
             workitem_url: "http://127.0.0.1:1".into(),
+            experience_url: "http://127.0.0.1:1".into(),
             admin_token: String::new(),
         }
     }
@@ -143,6 +146,16 @@ pub fn app(state: AppState) -> Router {
         .route("/api/runtime/agents", get(proxy_runtime_agents))
         .route("/api/tasks", get(tasks))
         .route("/api/audit", get(proxy_audit))
+        .route("/api/experience/items", get(proxy_experience_items))
+        .route(
+            "/api/experience/items/{id}",
+            patch(proxy_update_experience_item),
+        )
+        .route(
+            "/api/experience/items/{id}/feedback",
+            post(proxy_experience_feedback),
+        )
+        .route("/api/experience/search", post(proxy_experience_search))
         .layer(cors);
     if !state.config.admin_token.is_empty() {
         router = router.layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
@@ -252,6 +265,60 @@ async fn forward_json(
         )
             .into_response(),
     }
+}
+
+async fn proxy_experience_items(State(state): State<AppState>) -> Response {
+    forward_json(
+        &state,
+        reqwest::Method::GET,
+        &format!("{}/api/experience/items?limit=500", state.config.experience_url),
+        None,
+    )
+    .await
+}
+
+async fn proxy_update_experience_item(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    forward_json(
+        &state,
+        reqwest::Method::PATCH,
+        &format!("{}/api/experience/items/{id}", state.config.experience_url),
+        Some(body),
+    )
+    .await
+}
+
+async fn proxy_experience_feedback(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    forward_json(
+        &state,
+        reqwest::Method::POST,
+        &format!(
+            "{}/api/experience/items/{id}/feedback",
+            state.config.experience_url
+        ),
+        Some(body),
+    )
+    .await
+}
+
+async fn proxy_experience_search(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Response {
+    forward_json(
+        &state,
+        reqwest::Method::POST,
+        &format!("{}/api/experience/search", state.config.experience_url),
+        Some(body),
+    )
+    .await
 }
 
 async fn proxy_audit(State(state): State<AppState>) -> Response {
@@ -663,6 +730,7 @@ async fn overview(State(state): State<AppState>) -> Json<Value> {
         json!({"id":"gateway","name":"acp-gateway","url":cfg.gateway_url,"role":"ACP driver / prompt / workspace","health": probe(&http, format!("{}/health", cfg.gateway_url)).await}),
         json!({"id":"bridge","name":"acp-bridge","url":cfg.bridge_url,"role":"ACP v1 client / adapters","health": probe(&http, format!("{}/health", cfg.bridge_url)).await}),
         json!({"id":"workitem","name":"workitem-service","url":cfg.workitem_url,"role":"工单/关系","health": probe(&http, format!("{}/health", cfg.workitem_url)).await}),
+        json!({"id":"experience","name":"experience-service","url":cfg.experience_url,"role":"经验库/案例检索/反馈","health": probe(&http, format!("{}/health", cfg.experience_url)).await}),
     ];
 
     Json(json!({
@@ -747,6 +815,7 @@ async fn tasks(State(state): State<AppState>) -> Json<Value> {
                         "updated_at": r.get("updated_at").cloned().unwrap_or(Value::Null),
                         "node_count": node_count,
                         "in_progress_nodes": in_progress_nodes,
+                        "experience_refs": r.get("experience_refs").cloned().unwrap_or(json!([])),
                     })
                 })
                 .collect();

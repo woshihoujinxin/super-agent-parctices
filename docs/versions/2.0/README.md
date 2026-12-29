@@ -27,7 +27,7 @@
 | [IM-INTEGRATION.md](IM-INTEGRATION.md) | **IM 集成设计**：为什么不自研 IM；Mattermost 主宿主 + 插件面；IM ↔ 组织概念映射；Provider 契约与能力矩阵；飞书/H5；后续 Slack/Teams/WeCom/钉钉 |
 | [UI-UX.md](UI-UX.md) | **界面设计**：Mattermost RHS 工作台 / 卡片 / 数字员工 Bot / 频道项目绑定；Admin Console 导航与线框；飞书/H5；设计系统与分期验收 |
 | **[USER-GUIDE.md](USER-GUIDE.md)** | **新手使用指南**：一键启动、首次使用 7 步（组织/团队/成员/数字员工/IM 账号/项目与频道/去 IM 干活）、页面速查、数据安全、常见问题 |
-| **[EXPERIENCE.md](EXPERIENCE.md)** | **经验沉淀与复用设计**：从已持久化任务到 Case → Playbook → Skill 的经验飞轮；采集/提炼/检索注入/归因评估/权限与分阶段落地 |
+| **[EXPERIENCE.md](EXPERIENCE.md)** | **经验沉淀与复用设计 + Phase 1 落地记录**：从已持久化任务到 Case → Playbook → Skill 的经验飞轮；采集/提炼/检索注入/归因评估/权限与分阶段落地；含验证脚本与实测证据 |
 | [ORG-AND-DIGITAL-EMPLOYEE.md](ORG-AND-DIGITAL-EMPLOYEE.md) | 2.0 Phase-0 已实现的：组织/部门/成员/数字员工的数据模型、API、过渡 WebUI、IM 互通规则（含防循环）与兼容性 |
 | [ROADMAP.md](ROADMAP.md) | 1.0 → 2.0 已做与后续产品化路线（Mattermost 专业界面、worktree/沙箱/审批、Skills/MCP、控制面）和验收标准 |
 | [DIAGRAMS.md](DIAGRAMS.md) | 全部设计图（Mermaid 源 + 渲染 SVG）：组织/软件工厂/架构/时序/状态机/IM 集成/UI 地图 |
@@ -60,8 +60,9 @@
   - 数据契约：`projects/contracts/code/src/lib.rs`
   - IM 服务/组织 API/数据持久化/IM 触发规则：`projects/im-service/code/src/lib.rs`
   - 过渡 WebUI「组织与数字员工」：`projects/web-client/code/web/{index.html,app.js,styles.css}`
-  - **独立 Admin Console**（`:8088`）：`projects/admin-console/code/src/lib.rs` + `web/{index.html,app.js,styles.css}`（快速上手/概览/组织架构/协作团队/项目与频道绑定/成员与数字员工/IM 账号映射/ACP Agents/任务与运行/审计日志/系统状态）
-  - 一键启动：`scripts/open-admin.ps1`；使用指南：`docs/versions/2.0/USER-GUIDE.md`
+  - **独立 Admin Console**（`:8088`）：`projects/admin-console/code/src/lib.rs` + `web/{index.html,app.js,styles.css}`（快速上手/概览/组织架构/协作团队/项目与频道绑定/成员与数字员工/IM 账号映射/ACP Agents/任务与运行/审计日志/经验库/系统状态）
+  - **经验服务**（`:8089`）：`projects/experience-service/`（Case 自动采集/质量门/检索上下文/反馈/指标；详见 `projects/experience-service/docs/README.md`）
+  - 一键启动：`scripts/open-admin.ps1`；使用指南：`docs/versions/2.0/USER-GUIDE.md`；经验库验证：`scripts/verify-experience.ps1`
 - 测试：
   - `im-service` 新增 `organization_departments_and_digital_employee_lifecycle`、`teams_belong_to_organization_and_support_members_archive_delete`、`member_identities_enforce_one_account_per_platform_and_persist`、`projects_and_channel_bindings_lifecycle_and_persistence`、`digital_employees_can_trigger_each_other_via_im_mentions_and_dm`、`im_api_allows_agent_agent_dm_and_message_but_blocks_disabled_sender`
   - `admin-console`：`serves_health_and_embedded_spa`、`token_gate_protects_api_when_configured`；Playwright 覆盖团队创建/归档/删除、成员筛选、IM 账号映射添加/停用/启用/解除、项目与频道绑定、快速上手引导、审计日志筛选（mock），零 console/page error

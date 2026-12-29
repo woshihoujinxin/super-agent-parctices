@@ -14,7 +14,8 @@ pub mod agents;
 pub mod context_board;
 pub mod domain;
 pub mod engine;
-pub mod planner;
+pub mod experience;
+mod planner;
 pub mod workitems;
 
 use std::{
@@ -73,6 +74,11 @@ pub struct Config {
     pub max_attempts: u32,
     pub retry_delay_ms: u64,
     pub sweep_interval_ms: u64,
+    /// Experience library service base URL (`EXPERIENCE_URL`; unset disables
+    /// retrieval + capture gracefully).
+    pub experience_url: Option<String>,
+    pub experience_top_k: usize,
+    pub experience_timeout_ms: u64,
 }
 
 impl Config {
@@ -131,6 +137,9 @@ impl Config {
             max_attempts: parse("ORCH_MAX_ATTEMPTS", 3).max(1) as u32,
             retry_delay_ms: parse("ORCH_RETRY_DELAY_MS", 400),
             sweep_interval_ms: parse("ORCH_SWEEP_MS", 1000).max(200),
+            experience_url: enabled(std::env::var("EXPERIENCE_URL").unwrap_or_default()),
+            experience_top_k: parse("EXPERIENCE_TOP_K", 3).clamp(1, 10) as usize,
+            experience_timeout_ms: parse("EXPERIENCE_TIMEOUT_MS", 300).clamp(50, 5_000),
         }
     }
 
@@ -152,6 +161,9 @@ impl Config {
             max_attempts: 3,
             retry_delay_ms: 100,
             sweep_interval_ms: 200,
+            experience_url: None,
+            experience_top_k: 3,
+            experience_timeout_ms: 300,
         }
     }
 }
@@ -1097,6 +1109,7 @@ mod runtime_tests {
             shared_context: vec![],
             attachments: vec![],
             pinned_agent: None,
+            experience_refs: Vec::new(),
             started_at: Some(now.clone()),
             finished_at: None,
             duration_ms: None,
@@ -1199,6 +1212,7 @@ mod runtime_tests {
             shared_context: vec![],
             attachments: vec![],
             pinned_agent: None,
+            experience_refs: Vec::new(),
             started_at: Some(now.clone()),
             finished_at: Some(now.clone()),
             duration_ms: Some(1000),
