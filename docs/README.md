@@ -4,7 +4,8 @@
 
 | 版本 | 状态 | 文档入口 | 说明 |
 |---|---|---|---|
-| **2.0** | 当前版本 | [versions/2.0/README.md](versions/2.0/README.md) | 组织、人、数字员工统一管理；组织成员 IM 互通；后续产品化路线（worktree/沙箱/审批/Skills/MCP 等） |
+| **3.0 实验** | 分支 `feat/router-worker-context-v3` | [versions/3.0/README.md](versions/3.0/README.md) | Router/Worker 无状态无人设 + 任务树（无 DAG）+ Context Service；v2/v3 对比 |
+| **2.0** | 当前主干 | [versions/2.0/README.md](versions/2.0/README.md) | 组织、人、数字员工统一管理；组织成员 IM 互通；后续产品化路线（worktree/沙箱/审批/Skills/MCP 等） |
 | **1.0（MVP）** | 冻结归档 | [versions/1.0/README.md](versions/1.0/README.md) | 对应 tag `v0.1.0-mvp`（commit `79f8f8d`）；多 ACP Agent + IM 入口 + H5/WebUI + 多模态 MVP |
 
 ## 2.0 文档列表

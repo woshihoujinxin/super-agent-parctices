@@ -41,6 +41,17 @@ orchestrator 记录共享上下文，把任务作为 AgentJob 交给 AgentRegist
 - **ACP 是 Agent 的一种实现**（`projects/acp-agent` 的 Rust 类型 `AcpAgent`），不是抽象层；`acp-gateway`/`acp-bridge` 是 ACP driver；外部工具进程统一称 **ACP 适配器进程**，不再用大小写变体称呼两种东西。
 - **共享上下文**的权威存储在 orchestrator；`agent-context` 负责原生会话读取/格式转换/注入与 `AGENT_CONTEXT.md` 渲染。
 
+## v3 实验分支（Router / Worker / Context Service，无 DAG）
+
+当前工作树分支 `feat/router-worker-context-v3` 在保留 v2 的同时新增了 v3 垂直切片：
+
+- `projects/context-service`（`:8091`）：`context_pack / read / search / write` 上下文服务（资源森林 + 任务工作记忆）
+- `projects/agent-v3`（`:8092`）：无状态 Router + 无状态 Worker + Worker 自拆任务树（无 Planner、无 DAG）
+- `scripts/sa_v3.py` + `skills/superagent-context/SKILL.md`：Worker 上下文/任务 CLI 与配套 Skill
+- `scripts/start-v3.ps1` / `stop-v3.ps1`：启动/停止 v3 服务
+- `python scripts/compare_v3.py`：一键对比 v2（Planner+DAG）vs v3（Router/Worker+Context）确定性场景
+- 文档：`docs/versions/3.0/README.md`、`docs/versions/3.0/COMPARE.md`、`docs/versions/3.0/COMPARE-RESULT.md`
+
 ## 快速开始
 
 > **第一次用、不知道从哪下手？** 看 [2.0 使用指南](docs/versions/2.0/USER-GUIDE.md)，或直接运行一键脚本（服务没起会自动启动并保留数据，然后打开浏览器）：

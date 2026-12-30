@@ -14,6 +14,8 @@
 | 产品 | [im-service](im-service/docs/README.md) | 服务 `:8081` | IM API/WS/卡片/会话、Web 静态资源、WAL 持久化、`/api/runtime` 代理；2.0 组织/部门/协作团队/成员/IM 账号映射 API |
 | 管理 | [admin-console](admin-console/docs/README.md) | 服务 `:8088` | 独立 Admin Console：内嵌 SPA + 代理 im-service/orchestrator/experience；快速上手、概览、组织架构、协作团队、项目与频道绑定、成员与数字员工、IM 账号映射、ACP Agents、任务与运行、审计日志、经验库、系统状态 |
 | 知识 | [experience-service](experience-service/docs/README.md) | 服务 `:8089` | 经验库 Phase 1：终态任务自动采集 Case（幂等/回填）、质量门与审核发布、检索上下文、反馈/指标；journal+snapshot 持久化 |
+| v3 上下文 | [context-service](context-service/docs/README.md) | 服务 `:8091`（分支 feat/router-worker-context-v3） | 上下文服务：资源森林 `ctx://` + `context_pack/read/search/write`；任务工作记忆（journal+snapshot）；只读投影 im/agent-v3/experience/orchestrator |
+| v3 执行 | [agent-v3](agent-v3/docs/README.md) | 服务 `:8092`（分支 feat/router-worker-context-v3） | 无状态 Router + 无状态 Worker + Worker 自拆任务树（无 Planner/无 DAG）；mock/acp executor；任务 API |
 | 领域 | [workitem-service](workitem-service/docs/README.md) | 服务 `:8087` | 工单（root/task）、parent/blocks 关系、DAG/ready、审计 |
 | 基础 | [artifact-service](artifact-service/docs/README.md) | 服务 `:8084` | 产物 SHA-256 存储/下载、公开 URL |
 | 前端 | [web-client](web-client/docs/README.md) | 库（嵌入 im-service） | 对话 UI、工作台、交互式 DAG、运行实况 |

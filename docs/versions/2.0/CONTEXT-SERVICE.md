@@ -1,6 +1,6 @@
 # 2.0 架构调整：Router / Worker / Context Service（无 DAG、无状态、按需上下文）
 
-> 状态：设计提案（2026-12-30），待确认后分期实现。
+> 状态：设计提案（2026-12-30）；**Phase B/C 垂直切片已在分支 `feat/router-worker-context-v3` 落地**（`projects/context-service :8091`、`projects/agent-v3 :8092`、`scripts/sa_v3.py`、`skills/superagent-context/SKILL.md`、`scripts/compare_v3.py`）；详见 `docs/versions/3.0/`。
 > 目标：把 `planner / worker` 还原为 **router / worker**；两者**无状态、无人设**；Worker 是纯执行者，任务拆分由 Worker 自己按需进行；所有上下文通过统一的 **Context Service** 按“最短路径”获取；配套 Skill 告诉 AI 怎么用，而不是让 AI 每次反复推理接口。
 >
 > 本文回答四个问题：
