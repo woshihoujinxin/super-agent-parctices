@@ -16,6 +16,7 @@
 - [UI-UX.md](versions/2.0/UI-UX.md) — UI/UX 设计：Mattermost RHS/卡片/Bot/项目绑定、Admin Console 线框与设计系统
 - [USER-GUIDE.md](versions/2.0/USER-GUIDE.md) ：新手使用指南（一键启动、首次使用 7 步、页面速查、数据安全、常见问题）
 - [EXPERIENCE.md](versions/2.0/EXPERIENCE.md) ：经验沉淀与复用设计 + **Phase 1 落地记录**（Case → Playbook → Skill 飞轮、检索注入、归因度量、验证证据）
+- [CONTEXT-SERVICE.md](versions/2.0/CONTEXT-SERVICE.md) ：Router / Worker / Context Service 设计提案（无状态无人设、上下文资源森林与最短路径接口、Skill、任务树替代 DAG）
 - [ORG-AND-DIGITAL-EMPLOYEE.md](versions/2.0/ORG-AND-DIGITAL-EMPLOYEE.md) — 2.0 Phase-0 已实现：组织/成员/数字员工 API、过渡 WebUI 与 IM 互通实现
 - [ROADMAP.md](versions/2.0/ROADMAP.md) — 2.0 已交付内容、后续产品化路线与验收标准
 - [DIAGRAMS.md](versions/2.0/DIAGRAMS.md) — 全部设计图（渲染 SVG + Mermaid 源索引）
