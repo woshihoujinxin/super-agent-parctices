@@ -13,6 +13,7 @@
 
 | 方法/路径 | 说明 |
 |---|---|
+| `GET /` / `GET /demo` | 内嵌演示台 HTML：任务树可视化、触发 reply/clarify/research、Context Pack 预览、指标卡（调用 `:8091` 上下文服务） |
 | `GET /health` | 服务/executor/架构标识 |
 | `POST /api/v3/triggers` | `{text, conversation_id?, requester_id?, requester_name?, project_id?, member_id?}` → Router 决策 `{decision, reply|question, task?, router}`；dispatch 时创建根任务并异步驱动 |
 | `GET /api/v3/tasks` / `GET /api/v3/tasks/{id}` | 任务列表/详情（`children` 展开为子任务摘要：id/title/state/attempt/result/error） |

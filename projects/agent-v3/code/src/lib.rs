@@ -33,6 +33,8 @@ use super_agent_contracts::{new_id, now_iso};
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use tower_http::cors::{Any, CorsLayer};
 
+const DEMO_HTML: &str = include_str!("../web/demo.html");
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind: String,
@@ -400,6 +402,8 @@ pub fn app(state: AppState) -> Router {
         .allow_methods(Any)
         .allow_headers(Any);
     Router::new()
+        .route("/", get(demo_page))
+        .route("/demo", get(demo_page))
         .route("/health", get(health))
         .route("/api/v3/triggers", post(trigger))
         .route("/api/v3/tasks", get(list_tasks))
@@ -409,6 +413,10 @@ pub fn app(state: AppState) -> Router {
         .route("/api/v3/metrics", get(metrics_handler))
         .layer(cors)
         .with_state(state)
+}
+
+async fn demo_page() -> axum::response::Html<&'static str> {
+    axum::response::Html(DEMO_HTML)
 }
 
 async fn health(State(state): State<AppState>) -> Json<Value> {

@@ -45,6 +45,10 @@ cargo test -p agent-v3          # 2 passed：router reply/clarify + research 任
 ```powershell
 # 启动 v3 服务（默认 mock executor，确定性，无 LLM）
 pwsh scripts/start-v3.ps1
+# 打开演示台（可视化看任务树 / Context Pack / 指标）
+# http://127.0.0.1:8092/demo
+
+# 或命令行触发
 # 触发
 # POST http://127.0.0.1:8092/api/v3/triggers {"text":"帮我调研 Rust Web 框架并输出对比报告","conversation_id":"c_agent"}
 # 查看
@@ -54,6 +58,18 @@ pwsh scripts/start-v3.ps1
 # 停止
 pwsh scripts/stop-v3.ps1
 ```
+
+## 演示台（可视化）
+
+启动 v3 后打开 `http://127.0.0.1:8092/demo`：
+
+- 顶部按钮：`说“你好” → reply`、`说“帮我处理一下” → clarify`、`调研 Rust Web 框架 → dispatch/任务树`；
+- 任务树卡片：根任务 + Worker 自拆的子任务、状态、attempt/duration、checks/summary；
+- 点击任务上的「查看 Worker Context Pack」：显示 `worker.continue` 的实际注入条目（contract/progress/evidence/subtasks/thread/experience/tools）；
+- 指标卡：触发/路由、Worker 运行、任务树、Context Service pack/read/write、上下文调用与 pack 字符数。
+- 截图：`docs/versions/3.0/assets/v3-demo.png`。
+
+> 指标为进程内计数（重启 agent-v3 会清零，任务与工作记忆仍持久化）。
 
 ## 对比 v2 vs v3（可重复）
 
