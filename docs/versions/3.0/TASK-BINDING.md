@@ -184,3 +184,66 @@ v2 的真实行为：
 - Worker 卡住需要人实时接管看日志、改方向、批权限；
 - 客服/专家工作台需要实时看 Worker 每一步并随时插话；
 - 反之：普通“提需求 → 等交付物”的异步任务不需要 C，B 的 Inbox + 只读 live 已足够，保持无状态的可替换/可重放优势。
+
+## 7. 多个活跃任务时，“加一个风险章节”到底加到哪？
+
+场景：群里同时有 task A（周报，运行中）和 task B（PPT，运行中），用户只说“加一个风险章节”，没有说加到哪个任务。**原则：能确定就确定，不能确定就一次问清，绝不静默猜。**
+
+### 7.1 消歧优先级（确定性越强越优先）
+
+```text
+1. 线程/回复/引用/按钮：
+   - 在 task A 的 thread / 卡片 thread 内回复 → task A
+   - 点的是 task B 的“加需求”按钮 / reply 引用了 B 的消息 → task B
+2. 显式目标：
+   - 文本含“周报”“PPT”等能唯一匹配 task title/aliases → 对应 task
+   - 含 task_id / 产物名 / @对应数字员工 → 对应 task
+3. 待回答的澄清（pending clarification）：
+   - 上一条系统问过“周报还是 PPT？”，用户回复“周报”/点了按钮 → 对应 task（确定性映射，不再调 LLM）
+4. 用户粘性（sticky last_task）：
+   - 同一 (conversation_id, sender_id) 最近一次明确指向/查询的任务是 A（例如上一句刚问“周报进度如何”），
+     且未超过 TTL（默认 15–30 分钟），且这条消息是修改类指令（加/改/删/补充）而不是明显新任务
+     → 绑定 A
+5. 候选唯一：
+   - 当前活跃/最近相关任务只有一个（例如 B 已完成归档/已取消，或 B 不匹配消息中的对象词） → 绑定它
+6. Router 语义判断（仅当以上都不能确定时）：
+   - 把 active_tasks 摘要 + 最近 2–3 轮消息 + 用户粘性 task 给 Router；
+   - Router 只返回 followup(task_id) 或 clarify(candidates)，不允许“猜一个”；
+   - 若多个候选都合理（周报和 PPT 都可以有“风险章节”）→ 必须 clarify，语义匹配不用于强行选一个
+7. “两个都加 / 都改 / 两个都要” → 扇出到两个候选 task（各自 Inbox）
+```
+
+### 7.2 澄清卡片（结构化、一次问清）
+
+不要反问一句自然语言让用户再打一遍；直接给可点击选项：
+
+```text
+你想在哪个任务里加“风险章节”？
+[ 周报（task A · 运行中 60%） ]  [ PPT（task B · 运行中 20%） ]  [ 两个都加 ]
+```
+
+- 实现：Router `clarify` 返回 `{reason: "ambiguous_target", candidates:[{task_id,title,state,brief}], pending_text:"加一个风险章节"}`；Mattermost interactive buttons / 飞书卡片按钮 / H5 / 演示台按钮；
+- 用户点击/回复“周报” → 确定性解析 task A → 写入 A 的 Inbox（`instruction`）→ 回执“已加到周报任务” → 更新 sticky task A；
+- 点“两个都加” → 给 A、B 各写一条 Inbox；
+- pending clarification 有 TTL（如 10 分钟）；期间用户发新任务/无关消息 → 丢弃 pending，不进旧任务；
+- 用户回复“周报”或“第一个”等短答，只要 pending 存在，优先按 pending 解析，不再调用 Router。
+
+### 7.3 用户粘性（sticky）的更新与边界
+
+- 状态存在任务绑定存储：`(conversation_id, sender_id) -> { last_task_id, last_task_at }`；
+- 任何消息明确指向/查询/修改某 task（线程回复、显式目标、按钮、status_query、followup）后更新；
+- 新建任务会更新该用户的 sticky 到新任务（避免“刚说写周报，又说加风险章节”被误绑到旧 PPT），但显式线程回复仍按线程优先；
+- TTL 过期后不再默认绑定，退回 Router/clarify；
+- 群聊按**用户**独立 sticky，不是整个群共享：甲刚问过周报，乙说“加风险章节”时乙的 sticky 为空 → 乙会被问清，而不是跟甲的周报走。
+
+### 7.4 例子
+
+| 上下文 | 用户说 | 判定 |
+|---|---|---|
+| 在 task A（周报）thread 内 | 加一个风险章节 | 直接 task A（线程优先，不调 Router） |
+| 群里平铺，上一句（同一用户）刚问“周报进度如何” | 加一个风险章节 | sticky = A（周报）→ task A；回执中注明“已加到周报任务” |
+| 群里平铺，没有上文，A/B 都在运行 | 加一个风险章节 | 两个都合理 → clarify 卡片给 [周报][PPT][两个都加] |
+| 群里平铺，B（PPT）已取消/完成归档 | 加一个风险章节 | 只剩 A 活跃 → task A（候选唯一） |
+| 群里平铺 | “PPT 加一个风险章节” | 显式目标 → task B，不调 Router |
+| 群里平铺，pending 在问 A/B | 用户点 [周报] | pending 解析 → task A，不再调 Router |
+| 群里平铺，甲刚问周报，乙说“加一个风险章节” | 乙无 sticky、A/B 都可能 | clarify（按乙的视角提问），不跟甲走 |
