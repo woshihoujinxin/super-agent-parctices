@@ -82,6 +82,8 @@ python scripts/compare_v3.py
 
 对比口径、指标定义、真实 LLM 对比方案见 [COMPARE.md](COMPARE.md)；最新一次实测结果见 [COMPARE-RESULT.md](COMPARE-RESULT.md)。
 
+任务后续消息（follow-up）与“周报进度如何”如何绑定回同一任务：见 [TASK-BINDING.md](TASK-BINDING.md)。
+
 ## 当前边界（诚实说明）
 
 - 对比默认使用确定性 mock 执行器（v2 的 `-Deterministic` mock agent 与 v3 的 mock router/worker），**证明的是架构行为差异与可运行性**，不代表真实 LLM 下的成功率/耗时。
