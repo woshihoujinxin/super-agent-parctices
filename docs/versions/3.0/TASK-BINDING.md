@@ -126,3 +126,61 @@ v2 的真实行为：
 - “周报进度如何”：若绑定到 task A → **直接由任务状态/进度记忆回答**，不触发 Worker，也不新建任务；如未绑定/无 @，按群聊安静规则不触发。
 - 真正要修改任务（加需求/补充资料/返工）→ 绑定 task A → 写 Inbox → 当前 run 结束后自动 `worker.continue` 注入；不打断正在运行的 Worker。
 - v2 目前没有这套绑定/Inbox，所以三句话会变成三次独立 Planner 触发（且群聊无 @ 不触发）；这正是 v3 要补的关键能力。
+
+## 6. 如果确实需要与 Worker 直连
+
+先区分三种“直连”，不要混成一个：
+
+| 需求 | 例子 | 推荐做法 | 是否破坏无状态 |
+|---|---|---|---|
+| **A. 实时旁听（只读）** | 想看 Worker 正在读什么文件/跑什么命令/卡在哪 | 流式事件通道：任务事件 SSE/WS + bridge live 快照；Worker 的 progress/decisions 写回 Context Service，前端订阅任务事件 | 否 |
+| **B. 实时插话/打断（控制）** | “周报别调研了，先出提纲”“取消 PPT” | 默认走 Task Inbox；紧急用 **Control lane**：`cancel` 当前 run → 用包含 inbox 的新 `worker.continue` Pack 重跑；或拆短 run（checkpoint）让插话在一个 step 内生效 | 否（仍是每次新 run） |
+| **C. 真·直连交互会话（配对/调试/接管）** | 人要和同一个 ACP 会话多轮对话、实时看流、审批权限、随时接管 | 新增可选 **Interactive Worker Session**：持久的 ACP 连接 actor + WebSocket/IM thread 双向通道 | 是（仅此模式；与默认任务执行隔离） |
+
+### 6.1 技术约束（ACP 的真实能力）
+
+- ACP 一个 session 同一时刻只能有 **一个 `session/prompt` 请求在进行**；过程中通过 `session/update` 流式通知（文本/思考/工具调用），通过 `request_permission` 请求权限。
+- 支持 `session/cancel` 通知取消当前 turn（是否及时停止取决于适配器）；`session/load` / `session/resume` 用于在新进程恢复会话。
+- 我们现在 `acp-bridge` 的 `run_acp_with_live` 是**一次 HTTP run = 一个子进程 + 一个 prompt**；`cancel` 目前是结束连接/终止子进程，**不是**“对同一连接发 session/cancel 后继续下一轮”。
+- 所以“直连”有两种实现层级：
+  1. **不改造 bridge（推荐先做）**：只读 live + Inbox/Control（B/A），不追求向运行中的 prompt 塞文本；
+  2. **改造成持久会话（C）**：在 bridge 增加 session actor / 双向通道。
+
+### 6.2 B（实时插话）的推荐实现：Inbox + Control lane
+
+1. 消息进入 Task Inbox（`instruction/info`），Status Responder 立即回执；当前 run 不被普通插话打断。
+2. **紧急控制**：`POST /api/v3/tasks/{id}/control {action: "cancel"|"steer"|"pause"}`：
+   - `cancel`：调 gateway/bridge 取消当前 run（记录取消原因），任务置 `cancelled` 或等待重排；
+   - `steer`：取消当前 run → 把 Inbox 里未处理消息 + 用户最新指令合并进新的 `worker.continue` Pack → 立即启动新 run（如果原 run 留下工作区文件/进度，Pack 的 progress/evidence 会带上，不丢进度）。代价是当前 turn 已做但未落盘的思考丢失；所以 Worker 规范要求“边做边写 progress/证据/落盘”。
+3. **降低插话延迟**：让 Worker 的 run 变短——每完成一个子任务/阶段就 `context_write` + `task_report`，由 Runner 检查 Inbox；有插话就在下一 run 注入。任务树（`task_spawn`）天然鼓励把长活拆成短 run。
+4. 只读实时层：`Task Runner` 提供 `GET /api/v3/tasks/{id}/events`（SSE/WS），聚合 context-service 的 progress/记忆写入、子任务状态变化、ACP live 工具调用（从 bridge `/api/acp/live/{run_id}` 轮询转发）。IM 卡片/演示台订阅它即可“看着 Worker 干活”。
+
+### 6.3 C（真·直连交互会话）的设计草案
+
+仅用于**显式进入的“交互模式/接管”**，默认任务仍是后台无状态 Worker。
+
+```text
+用户/控制台 ──(WS / IM thread)──▶ InteractiveSessionActor ──ACP stdio──▶ Worker 适配器进程
+                                      │  ├─ session/prompt（人类每条消息一轮）
+                                      │  ├─ session/update（流式文本/思考/工具 → 前端/IM 卡片）
+                                      │  ├─ request_permission（转成审批卡片：允许一次/总是/拒绝）
+                                      │  └─ session/cancel（用户点“停止”）
+                                      ├─ 实时写入 ctx://task/{id}/progress|notes
+                                      └─ 结束/超时：生成 task_report 或交回无状态 Runner
+```
+
+- **会话生命周期**：`POST /api/v3/tasks/{id}/interactive`（或 gateway `/api/acp/sessions`）创建/恢复一个持久 ACP 会话（`session/load` 可续），返回 `session_id` + WebSocket 地址；只有任务所有者/管理员可调用并写审计。
+- **输入**：人类每条消息转成 `session/prompt`（同一 session，排队串行）；如果 Worker 正在执行上一条 prompt，用户输入进入该 session 的输入队列；支持“停止当前轮”（session/cancel）和“强制结束会话”。
+- **输出**：流式 `session/update` 通过 WS 推给界面；IM 侧表现为同一 thread 内的实时进度/回复（Mattermost 卡片原地更新 / 飞书卡片更新 / H5 流式）；`request_permission` 不再是默认自动批准，而是转成审批动作（保持“权限由宿主/人强制”的原则）。
+- **与无状态 Runner 的切换**：进入交互模式时，暂停该任务的自动调度（同一任务同一时刻只能一个 runner）；退出交互模式时把会话摘要/决策/产物/未完成项写入任务工作记忆，之后可由后台 Worker `worker.continue` 接管；反之亦然。
+- **bridge 需要新增的能力**：
+  - 持久连接型 API：`POST /api/acp/sessions`、`POST /api/acp/sessions/{id}/prompt`、`POST /api/acp/sessions/{id}/cancel`、`GET/WS /api/acp/sessions/{id}/events`；权限请求不自动批准时挂起等待 `POST .../permission`；
+  - 现有 `/api/acp/runs` 一次性 API 保留给后台任务；`session/cancel` 在持久会话内发 ACP 通知而非直接杀进程（超时/异常再杀）。
+- **风险**：这是“交互式 Copilot/Session”形态，成本高（长连接、并发会话、权限开放），且 worker 不再无状态；因此只作为特定任务/排障/专家接管入口，不作为默认 IM 处理模型。参考官方原型 `Main Session 只路由 + Executor Session 执行` 的思路，交互模式本质是“人暂时坐进 Executor Session”。
+
+### 6.4 什么情况下值得做 C
+
+- 需要人机配对完成复杂调试/探索（探索步骤不可预知，计划/任务拆分失效）；
+- Worker 卡住需要人实时接管看日志、改方向、批权限；
+- 客服/专家工作台需要实时看 Worker 每一步并随时插话；
+- 反之：普通“提需求 → 等交付物”的异步任务不需要 C，B 的 Inbox + 只读 live 已足够，保持无状态的可替换/可重放优势。
