@@ -84,6 +84,8 @@ python scripts/compare_v3.py
 
 任务后续消息（follow-up）与“周报进度如何”如何绑定回同一任务：见 [TASK-BINDING.md](TASK-BINDING.md)。
 
+交互全景、问题清单与交互模型：见 [INTERACTION-MODEL.md](INTERACTION-MODEL.md)、[INTERACTION-QUESTIONS.md](INTERACTION-QUESTIONS.md)（Q1–Q90）、[INTERACTION-MODELS.md](INTERACTION-MODELS.md)（9 个模型 M0–M8 与 12 个必须拍板的决策）。
+
 ## 当前边界（诚实说明）
 
 - 对比默认使用确定性 mock 执行器（v2 的 `-Deterministic` mock agent 与 v3 的 mock router/worker），**证明的是架构行为差异与可运行性**，不代表真实 LLM 下的成功率/耗时。
