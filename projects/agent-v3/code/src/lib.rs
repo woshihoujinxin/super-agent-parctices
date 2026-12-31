@@ -317,6 +317,12 @@ pub struct Task {
     /// Persistent ACP session id for the optional direct interactive lane.
     #[serde(default)]
     pub acp_session_id: Option<String>,
+    /// IM message id of the Work card, so live progress can update it in place.
+    #[serde(default)]
+    pub im_card_message_id: Option<String>,
+    /// Latest live progress snapshot while a Worker run is in flight.
+    #[serde(default)]
+    pub live: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -454,6 +460,7 @@ impl AppState {
             "acceptance_state": task.acceptance_state,
             "attempt": task.attempt,
             "summary": task.result.as_ref().map(|r| r.summary.clone()).unwrap_or_default(),
+            "live": task.live,
         });
         let _ = self.events.send(payload);
     }
@@ -1132,6 +1139,7 @@ fn task_status_json(task: &Task, all: &[Task]) -> Value {
         "acceptance_policy": task.acceptance_policy,
         "acceptance_state": task.acceptance_state,
         "updated_at": task.updated_at,
+        "live": task.live,
         "next_actions": next_actions,
     })
 }
@@ -1379,6 +1387,8 @@ async fn create_task_and_respond(
         agent_user_id: body.agent_user_id.clone(),
         artifact_metas: vec![],
         acp_session_id: None,
+        im_card_message_id: None,
+        live: None,
     };
     state.save_task(task).await;
     if !conv.is_empty() {
@@ -2150,6 +2160,8 @@ async fn spawn_child_handler(
         agent_user_id: parent.agent_user_id.clone(),
         artifact_metas: vec![],
         acp_session_id: None,
+        im_card_message_id: None,
+        live: None,
     };
     state.save_task(child).await;
     let _ = state
@@ -2598,6 +2610,19 @@ async fn drive_task(state: &AppState, id: &str) {
             m.prompt_chars += pack_chars;
         });
 
+        update_live_progress(
+            state,
+            id,
+            "running",
+            "已加载 Context Pack，开始执行任务",
+            0,
+            0,
+            vec![],
+            "",
+            vec![],
+            true,
+        )
+        .await;
         let outcome = if state.config.executor == "acp" {
             execute_worker_acp(state, &task, pack.as_ref()).await
         } else {
@@ -2624,7 +2649,18 @@ async fn drive_task(state: &AppState, id: &str) {
 }
 
 async fn execute_worker_mock(state: &AppState, task: &Task, purpose: &str) -> WorkerOutcome {
-    if state.config.mock_delay_ms > 0 {
+    if state.config.mock_delay_ms >= 150 {
+        let step = (state.config.mock_delay_ms / 3).max(30);
+        for (stage, activity) in [
+            ("analyzing", "正在分析任务与上下文"),
+            ("executing", "正在执行任务 / 生成交付物"),
+            ("verifying", "正在整理交付物与自检"),
+        ] {
+            let elapsed = task.attempt as u64 * 0;
+            update_live_progress(state, &task.id, stage, activity, elapsed, 0, vec![], "", vec![], true).await;
+            tokio::time::sleep(Duration::from_millis(step)).await;
+        }
+    } else if state.config.mock_delay_ms > 0 {
         tokio::time::sleep(Duration::from_millis(state.config.mock_delay_ms)).await;
     }
     let goal = if task.contract.goal.trim().is_empty() {
@@ -2843,6 +2879,93 @@ async fn execute_worker_acp(
     );
     state.bump(|m| m.prompt_chars += prompt.chars().count() as u64);
     let run_id = format!("v3_{}_{}", task.id, task.attempt);
+    update_live_progress(
+        state,
+        &task.id,
+        "starting",
+        "已派发给 Worker，正在准备 ACP 会话",
+        0,
+        0,
+        vec![],
+        "",
+        vec![],
+        true,
+    )
+    .await;
+    // Poll acp-bridge live snapshot while the blocking run is in flight and mirror it
+    // to Task.live (SSE/Admin/Demo) + the IM Work card (in-place update).
+    let monitor_state = state.clone();
+    let monitor_task_id = task.id.clone();
+    let monitor_run_id = run_id.clone();
+    let monitor = tokio::spawn(async move {
+        let mut last_sig = String::new();
+        loop {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let url = format!(
+                "{}/api/acp/live/{}",
+                monitor_state.config.bridge_url.trim_end_matches('/'),
+                monitor_run_id
+            );
+            let Ok(resp) = monitor_state
+                .http
+                .get(&url)
+                .timeout(Duration::from_millis(900))
+                .send()
+                .await
+            else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(v) = resp.json::<Value>().await else {
+                continue;
+            };
+            let status = v.get("status").and_then(Value::as_str).unwrap_or("");
+            if !matches!(status, "starting" | "running") {
+                break;
+            }
+            let activity = v
+                .get("activity")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Worker 正在执行")
+                .to_string();
+            let tool_count = v.get("tool_count").and_then(Value::as_u64).unwrap_or(0);
+            let elapsed = v.get("elapsed_ms").and_then(Value::as_u64).unwrap_or(0);
+            let output_chars = v.get("output_chars").and_then(Value::as_u64).unwrap_or(0);
+            let thought_chars = v.get("thought_chars").and_then(Value::as_u64).unwrap_or(0);
+            let last_text = v.get("last_text").and_then(Value::as_str).unwrap_or("").to_string();
+            let tools_tail: Vec<Value> = v
+                .get("tool_steps")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().rev().take(3).cloned().collect())
+                .unwrap_or_default();
+            let events_tail: Vec<Value> = v
+                .get("events")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().rev().take(5).cloned().collect())
+                .unwrap_or_default();
+            let sig = format!("{activity}|{tool_count}|{output_chars}|{thought_chars}|{}", last_text.chars().count());
+            if sig == last_sig {
+                continue;
+            }
+            last_sig = sig;
+            update_live_progress(
+                &monitor_state,
+                &monitor_task_id,
+                "running",
+                &activity,
+                elapsed,
+                tool_count,
+                tools_tail,
+                &last_text,
+                events_tail,
+                true,
+            )
+            .await;
+        }
+    });
     let body = json!({
         "agent": state.config.acp_agent,
         "role": "worker",
@@ -2863,16 +2986,19 @@ async fn execute_worker_acp(
     {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
+            monitor.abort();
             return WorkerOutcome::Failed {
                 error: format!("acp bridge error status {}", r.status()),
             }
         }
         Err(err) => {
+            monitor.abort();
             return WorkerOutcome::Failed {
                 error: format!("acp bridge request failed: {err}"),
             }
         }
     };
+    monitor.abort();
     let v: Value = match resp.json().await {
         Ok(v) => v,
         Err(err) => {
@@ -3034,6 +3160,8 @@ async fn apply_outcome_inner(
                     agent_user_id: parent.agent_user_id.clone(),
                     artifact_metas: vec![],
                     acp_session_id: None,
+                    im_card_message_id: None,
+                    live: None,
                 };
                 new_children.push((child.id.clone(), child));
             }
@@ -3270,6 +3398,7 @@ async fn handle_done(
                 }
                 t.state = "waiting_acceptance".into();
                 t.acceptance_state = "pending".into();
+                t.live = None;
                 t.result = Some(TaskResult {
                     status: "waiting_acceptance".into(),
                     summary: summary.clone(),
@@ -3340,6 +3469,7 @@ async fn finish_task(
             });
             t.error = error;
             t.finished_at = Some(now_iso());
+            t.live = None;
             if state_name == "done" {
                 t.acceptance_state = "accepted".into();
             }
@@ -3390,6 +3520,7 @@ async fn handle_failure(
             t.state = "failed".into();
             t.error = Some(error.clone());
             t.finished_at = Some(now_iso());
+            t.live = None;
         })
         .await;
     state.bump(|m| {
@@ -3516,6 +3647,13 @@ fn delivery_card(task: &Task, acceptance_state: &str, by: Option<&str>) -> Value
 fn work_card(task: &Task, all: &HashMap<String, Task>) -> Value {
     let mut nodes = Vec::new();
     let mut push_node = |t: &Task, key: String, deps: Vec<String>| {
+        let live = t.live.as_ref();
+        let live_summary = live
+            .and_then(|l| l.get("text").and_then(Value::as_str))
+            .map(str::to_string);
+        let tool_steps = live
+            .and_then(|l| l.get("tool_count").and_then(Value::as_u64))
+            .unwrap_or(0);
         nodes.push(json!({
             "id": t.id,
             "key": key,
@@ -3524,8 +3662,8 @@ fn work_card(task: &Task, all: &HashMap<String, Task>) -> Value {
             "status": t.state,
             "depends_on": deps,
             "attempt": t.attempt,
-            "summary": t.result.as_ref().map(|r| r.summary.clone()),
-            "tool_steps": 0,
+            "summary": live_summary.or_else(|| t.result.as_ref().map(|r| r.summary.clone())),
+            "tool_steps": tool_steps,
         }));
     };
     push_node(task, "root".into(), vec![]);
@@ -3542,29 +3680,45 @@ fn work_card(task: &Task, all: &HashMap<String, Task>) -> Value {
         "acceptance_policy": task.acceptance_policy,
         "max_parallel": 4,
         "nodes": nodes,
-        "note": task.result.as_ref().map(|r| r.summary.clone()),
+        "note": task
+            .live
+            .as_ref()
+            .and_then(|l| l.get("text").and_then(Value::as_str))
+            .map(str::to_string)
+            .or_else(|| task.result.as_ref().map(|r| r.summary.clone())),
         "plan_source": "worker-task-tree",
         "plan_rationale": "Worker 自拆任务树（无 Planner / 无预生成 DAG）",
     })
 }
 
 async fn send_im_feedback(state: &AppState, task: &Task, kind: &str, text: &str, card: Option<Value>) {
-    let Some(im_url) = state.config.im_url.as_deref() else {
-        return;
-    };
+    let _ = send_im_feedback_ex(state, task, kind, text, card, None).await;
+}
+
+/// Send IM feedback; when `message_id` is given im-service updates that message in place.
+/// Returns the ack message id (new or updated).
+async fn send_im_feedback_ex(
+    state: &AppState,
+    task: &Task,
+    kind: &str,
+    text: &str,
+    card: Option<Value>,
+    message_id: Option<&str>,
+) -> Option<String> {
+    let im_url = state.config.im_url.as_deref()?;
     if task.conversation_id.trim().is_empty() {
-        return;
+        return None;
     }
     let body = json!({
         "conversation_id": task.conversation_id,
-        "message_id": Value::Null,
+        "message_id": message_id,
         "root_work_item_id": task.id,
         "kind": kind,
         "text": text,
         "card": card,
         "agent_user_id": task.agent_user_id,
     });
-    let ok = match state
+    match state
         .http
         .post(format!("{}/internal/agent/events", im_url.trim_end_matches('/')))
         .json(&body)
@@ -3572,13 +3726,91 @@ async fn send_im_feedback(state: &AppState, task: &Task, kind: &str, text: &str,
         .send()
         .await
     {
-        Ok(resp) => resp.status().is_success(),
-        Err(_) => false,
+        Ok(resp) if resp.status().is_success() => resp
+            .json::<Value>()
+            .await
+            .ok()
+            .and_then(|v| v.get("message_id").and_then(Value::as_str).map(str::to_string)),
+        _ => {
+            state
+                .audit("im.feedback_failed", Some(&task.id), "system", json!({"kind": kind}))
+                .await;
+            None
+        }
+    }
+}
+
+/// Push live progress: stores `Task.live` (SSE + Admin/Demo/status), and updates the
+/// task's Work card in IM in place (single message, note/node summary/tool steps).
+async fn update_live_progress(
+    state: &AppState,
+    task_id: &str,
+    stage: &str,
+    activity: &str,
+    elapsed_ms: u64,
+    tool_count: u64,
+    tool_steps_tail: Vec<Value>,
+    last_text: &str,
+    events_tail: Vec<Value>,
+    push_im: bool,
+) {
+    let secs = elapsed_ms as f64 / 1000.0;
+    let text = if stage == "starting" {
+        format!("⏳ {activity}")
+    } else if tool_count > 0 {
+        format!("⏳ {activity}（已调用工具 {tool_count} 步 · {secs:.1}s）")
+    } else {
+        format!("⏳ {activity}（{secs:.1}s）")
     };
-    if !ok {
-        state
-            .audit("im.feedback_failed", Some(&task.id), "system", json!({"kind": kind}))
-            .await;
+    let live = json!({
+        "stage": stage,
+        "activity": activity,
+        "text": text,
+        "elapsed_ms": elapsed_ms,
+        "tool_count": tool_count,
+        "tool_steps": tool_steps_tail,
+        "last_text": truncate(last_text, 240),
+        "events": events_tail,
+        "updated_at": now_iso(),
+    });
+    let updated = state
+        .update_task(task_id, |t| {
+            t.live = Some(live.clone());
+        })
+        .await;
+    if !push_im {
+        return;
+    }
+    let Some(task) = updated else {
+        return;
+    };
+    if state.config.im_url.is_none() || task.conversation_id.trim().is_empty() {
+        return;
+    }
+    let all = state.inner.read().await.tasks.clone();
+    let card = work_card(&task, &all);
+    let msg = if stage == "starting" {
+        format!("⏳ 任务「{}」：{activity}", task.title)
+    } else {
+        format!("⏳ 任务「{}」{}", task.title, text)
+    };
+    let ack = send_im_feedback_ex(
+        state,
+        &task,
+        "progress",
+        &msg,
+        Some(card),
+        task.im_card_message_id.as_deref(),
+    )
+    .await;
+    if let Some(mid) = ack {
+        if task.im_card_message_id.as_deref() != Some(mid.as_str()) {
+            let _ = state
+                .update_task(task_id, |t| {
+                    t.im_card_message_id = Some(mid);
+                })
+                .await;
+        }
     }
 }
 
@@ -3628,6 +3860,8 @@ async fn push_trigger_feedback(state: &AppState, body: &TriggerBody, resp: &Valu
             agent_user_id: agent_user.clone(),
             artifact_metas: vec![],
             acp_session_id: None,
+            im_card_message_id: None,
+            live: None,
         });
         t.conversation_id = conv.clone();
         if t.agent_user_id.is_none() {
@@ -3644,7 +3878,14 @@ async fn push_trigger_feedback(state: &AppState, body: &TriggerBody, resp: &Valu
                 .unwrap_or_default();
             let card = work_card(&task, &all);
             let text = if reply.is_empty() { format!("已创建任务「{}」", task.title) } else { reply };
-            send_im_feedback(state, &task, "progress", &text, Some(card)).await;
+            let ack = send_im_feedback_ex(state, &task, "progress", &text, Some(card), None).await;
+            if let (Some(mid), Some(id)) = (ack, task_id.as_deref()) {
+                let _ = state
+                    .update_task(id, |t| {
+                        t.im_card_message_id = Some(mid);
+                    })
+                    .await;
+            }
         }
         "clarify" => {
             let question = resp.get("question").and_then(Value::as_str).unwrap_or(&reply).to_string();
@@ -4274,6 +4515,7 @@ mod tests {
         let t = wait_task(&router, &id, &["done"], 3000).await;
         assert_eq!(t["state"], "done");
         assert_eq!(t["agent_user_id"], "u_agent_custom");
+        assert!(t["live"].is_null(), "live progress cleared on terminal state");
         assert_eq!(t["artifact_metas"].as_array().unwrap().len(), 1);
         // allow async capture_experience (called inside handle_done before completion) to finish
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -4282,6 +4524,10 @@ mod tests {
         let events = im_events.lock().unwrap().clone();
         assert!(events.len() >= 2, "events={events:?}");
         assert_eq!(events[0]["agent_user_id"], "u_agent_custom");
+        // live progress updates the same Work card message in place (message_id from dispatch ack)
+        assert!(events.iter().any(|e| e["message_id"] == "m_feedback"
+            && e["card"]["type"] == "work"
+            && e["card"]["note"].as_str().unwrap_or("").contains("Context Pack")), "live progress update missing: {events:?}");
         let work = events.iter().find(|e| e["card"]["type"] == "work").expect("work card");
         assert_eq!(work["card"]["root_id"], id.as_str());
         assert_eq!(work["card"]["plan_source"], "worker-task-tree");

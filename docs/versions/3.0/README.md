@@ -107,4 +107,6 @@ python scripts/compare_v3.py
 
 **使用指南（启动/IM/Admin/API/配置/排错）**：见 [USER-GUIDE.md](USER-GUIDE.md)。
 
+**九个交互场景（M0–M8）测试清单**：见 [TEST-9-SCENARIOS.md](TEST-9-SCENARIOS.md)。
+
 **实现现状核查（对照 9 个交互模型/Q1–Q90 的支持矩阵与仍未完成项）**：见 [IMPLEMENTATION-STATUS.md](IMPLEMENTATION-STATUS.md)。

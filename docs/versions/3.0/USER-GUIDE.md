@@ -120,7 +120,25 @@ v3 不猜，回一张 **Confirm 卡**（选项按钮）：
 
 > 等待人工处理的任务（`waiting_input` / `waiting_permission` / `waiting_acceptance`）不会自动超时关闭；可在 Admin Console 或 API 处理。
 
-### 3.4 回复线程 / 跨发送者绑定
+### 3.4 实时处理过程反馈（不再像“死了一样”）
+
+任务运行期间，v3 会把实时状态更新到**同一张 Work 卡**（在 IM 聊天里原地刷新，不刷屏），并在 Admin/Demo 展示：
+
+- **IM Work 卡**：收到任务后先出现 `⏳ 已派发给 Worker，正在准备 ACP 会话`；随后原地更新为：
+  - `⏳ 启动 ACP 会话（1.2s）`
+  - `⏳ 已发送任务提示词，等待 agent 执行（2.4s）`
+  - `⏳ 调用工具 shell：shell（已调用工具 1 步 · 7.3s）`
+  - `⏳ 工具 write 执行完成（已调用工具 2 步 · 12.2s）`
+  - `⏳ 思考中（已调用工具 3 步 · 20.6s）`
+  - 完成后发 Delivery 卡（摘要/产物/自检/待验收按钮）
+- **Admin Console**「v3 任务与事件」：运行中的任务卡显示蓝色实时块（当前活动、工具步数、耗时、最近事件），页面每 2.5s 自动刷新。
+- **演示台 `/demo`**：任务卡显示 `Task.live.text` 与最近事件。
+- **API**：`GET /api/v3/tasks/{id}` 与 `/status` 的 `live` 字段（`stage/activity/text/elapsed_ms/tool_count/tool_steps/last_text/events`）；`GET /api/v3/events?task_id=` SSE 实时推送；`GET /api/v3/audit` 可看完整审计。
+- **mock 模式想看到过程**：设置 `$env:V3_MOCK_DELAY_MS="2500"`（或 `start-v3.ps1 -MockDelayMs 2500`），mock executor 会分“分析上下文 → 执行生成交付物 → 整理自检”三段更新进度。
+
+实现方式：`V3_EXECUTOR=acp` 时 v3 在等待 `/api/acp/runs` 的同时每 1.2s 轮询 acp-bridge `/api/acp/live/{run_id}`，把 ACP 的 activity/tool_steps/thought/output 映射成 `Task.live` 并原地更新 Work 卡（`im_card_message_id`）。实测 opencode 20s 任务期间 Work 卡原地更新 9 次。
+
+### 3.5 回复线程 / 跨发送者绑定
 
 通过 API 调用时可传 `thread_root_id`（IM 线程根/被回复消息 id）：同一线程内的消息会确定性绑定到该任务，即使换人/换文字。任务创建时会把 `message_id` 作为默认 `thread_root_id` 记录。
 
@@ -274,6 +292,14 @@ python scripts/sa_v3.py report --status done --summary "完成" --artifact repor
 - 经验采集产出为 `draft`，需在 Admin Console → 经验库人工审核发布后，才会被后续任务的 Context Pack 检索到（Phase 1 发布门禁）。
 
 ---
+
+## 7.2 9 个场景（M0–M8）现在能测吗？
+
+**能。** 完整可执行清单（每步输入、期望结果、mock/真实模型建议、已知边界）见 **[TEST-9-SCENARIOS.md](TEST-9-SCENARIOS.md)**：
+
+- 最快回归：`pwsh scripts/start-all.ps1 -Engine v3 -Deterministic`（mock executor，2 分钟跑完 M0–M6/M8；M7 用 Admin/API 直连）
+- 真实模型：`pwsh scripts/start-all.ps1 -Engine v3`（`V3_AGENT=opencode|codex|doubao`），适合验证 M3/M4 实时进度、真实产物与 M7 直连会话
+- 边界：M7 的 WS 双向接管未做（当前是 SSE + 请求/响应直连）；真实 LLM 自动拆子任务树目前由 mock 覆盖；Mattermost/飞书插件未接（用内置 IM WebUI）
 
 ## 8. 验证与测试
 

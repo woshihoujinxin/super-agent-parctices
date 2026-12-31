@@ -382,7 +382,7 @@ if ($Engine -eq "v3") {
         EXPERIENCE_URL = "http://127.0.0.1:8089"
         V3_EXECUTOR = $v3Executor
         V3_AGENT = $v3Agent
-        V3_MOCK_DELAY_MS = "30"
+        V3_MOCK_DELAY_MS = if ($env:V3_MOCK_DELAY_MS) { $env:V3_MOCK_DELAY_MS } else { "30" }
       }
     }
   )

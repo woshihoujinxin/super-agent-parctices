@@ -164,6 +164,7 @@ button:disabled{opacity:.55;cursor:default}
         </div>
         ${t.permission&&t.permission.status==="pending"?`<div class="task-sum">🔐 权限请求：<b>${esc(t.permission.action)}</b> — ${esc(t.permission.detail||"")}</div>`:""}
         ${(t.inbox||[]).length?`<div class="task-sum">收件箱：${(t.inbox||[]).map(i=>`<span class="badge ${i.status==="consumed"?"green":"amber"}">${esc(i.kind)} · ${esc(i.status)}</span> ${esc(i.text)}`).join(" ｜ ")}</div>`:""}
+        ${t.live?`<div class="task-sum" style="color:var(--blue)"><b>${esc(t.live.text||t.live.activity||"执行中")}</b>${(t.live.events||[]).length?`<div class="mono" style="margin-top:3px">${(t.live.events||[]).slice(0,4).map(ev=>esc(`${ev.kind||""} ${String(ev.text||"").slice(0,90)}`)).join("<br>")}</div>`:""}</div>`:""}
         <div class="task-sum">${esc(res.summary||"")}</div>
         ${checks.length?`<ul class="checks">${checks.map(c=>`<li>${c.passed?"✅":"❌"} ${esc(c.name)} <span class="mono">${esc(c.detail||"")}</span></li>`).join("")}</ul>`:""}
         ${kids.length?`<div class="children">${kids.map(c=>`<div class="child"><span>${pill(c.state)}</span><div><div class="child-title">${esc(c.title||c.id)} <span class="mono">${esc(c.id)} · attempt ${c.attempt??0}</span></div><div class="child-sum">${esc((c.result||{}).summary||"")}</div></div></div>`).join("")}</div>`:""}

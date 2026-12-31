@@ -1354,6 +1354,10 @@
         const accHtml = t.acceptance_policy && t.acceptance_policy !== "auto"
           ? `<span class="pill ${t.acceptance_state === "accepted" ? "green" : "violet"}">验收 ${esc(t.acceptance_state || "—")}${t.rework_count ? ` · 返工 ${t.rework_count}` : ""}</span>`
           : "";
+        const live = t.live || null;
+        const liveHtml = live
+          ? `<div class="card-sub" style="margin-top:6px;color:var(--blue)"><strong>${esc(live.text || live.activity || "执行中")}</strong>${live.last_text ? ` · ${esc(String(live.last_text).slice(0, 140))}` : ""}${(live.events || []).length ? `<div class="mono" style="margin-top:4px">${live.events.slice(0, 4).map((ev) => esc(`${ev.at || ""} ${ev.kind || ""} ${String(ev.text || "").slice(0, 90)}`)).join("<br>")}</div>` : ""}</div>`
+          : "";
         const artMetas = t.artifact_metas || [];
         const artHtml = artMetas.length
           ? `<div class="card-sub" style="margin-top:6px">产物：${artMetas.map((a) => a.url ? `<a href="${esc(a.url)}" target="_blank" rel="noopener">${esc(a.name)}</a>` : esc(a.name)).join(" · ")}</div>`
@@ -1364,6 +1368,7 @@
               <div class="card-sub mono">${esc(t.id)} · attempt ${t.attempt ?? 0}${t.duration_ms != null ? ` · ${t.duration_ms} ms` : ""} · 会话 ${esc(t.conversation_id || "—")} · 需求人 ${esc(t.requester_id || "—")}</div></div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">${v3Pill(t.state)}${accHtml}</div>
           </div>
+          ${liveHtml}
           ${res.summary ? `<div class="card-sub" style="color:var(--text)">${esc(res.summary)}</div>` : ""}
           ${kidsHtml}${checksHtml}${inboxHtml}${permHtml}${artHtml}
           <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:9px">${actions.join("")}</div>
@@ -2220,6 +2225,10 @@
       if (["overview", "tasks", "agents", "system"].includes(state.page)) loadOverview(true);
       if (state.page === "v3") loadV3(true).then(() => { if (state.page === "v3") renderCurrent(); });
     }, 15000);
+    setInterval(() => {
+      if (document.hidden || state.modal) return;
+      if (state.page === "v3") loadV3(true).then(() => { if (state.page === "v3") renderCurrent(); });
+    }, 2500);
   }
 
   boot();

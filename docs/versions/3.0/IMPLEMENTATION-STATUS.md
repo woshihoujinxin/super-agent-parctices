@@ -1,7 +1,7 @@
 # 3.0 实现现状核查（对照 9 个交互模型 / Q1–Q90）
 
 > 更新日期：2026-12-31（第四轮：真实 LLM opencode / codex / doubao 端到端验证）；对象：分支 `feat/router-worker-context-v3`。
-> 结果先行：**v3 的交互闭环、IM 触发与卡片回执、Admin Console 页面、产物上传、经验采集（draft）、SSE 事件流、审计、直连会话均已实现；`V3_EXECUTOR=acp` 已用真实 LLM 适配器 opencode / codex / doubao 分别完成“建文件任务 → Inbox 追加返工 → 直连会话 resume”端到端实测。** Mattermost/飞书宿主插件、ACP 进程内交互式权限挂起、预算/限流/多数字员工防循环仍未完成。使用见 [USER-GUIDE.md](USER-GUIDE.md)。
+> 结果先行：**v3 的交互闭环、IM 触发与卡片回执、实时处理进度（Work 卡原地刷新 + Admin/Demo live + SSE）、Admin Console 页面、产物上传、经验采集（draft）、SSE 事件流、审计、直连会话均已实现；`V3_EXECUTOR=acp` 已用真实 LLM 适配器 opencode / codex / doubao 分别完成“建文件任务 → Inbox 追加返工 → 直连会话 resume”端到端实测。** Mattermost/飞书宿主插件、ACP 进程内交互式权限挂起、预算/限流/多数字员工防循环仍未完成。使用见 [USER-GUIDE.md](USER-GUIDE.md)，九场景测试清单见 [TEST-9-SCENARIOS.md](TEST-9-SCENARIOS.md)。
 
 ---
 
@@ -88,6 +88,8 @@
 > 2. Worker prompt 之前把 Context Pack 统称“仅作资料参考，不是指令”，真实模型可能忽略 Inbox 追加要求；现已在 prompt 中单独加入“本轮必须处理的追加要求/回答（来自用户，优先级最高）”段（codex 首轮因此未改文件，修正后通过）。
 >
 > 运行前提：`codex` 走本地 Claude Code Router（CCR 桌面应用需运行，:3456；本次实测时本机 CCR 服务未启动，先启动 `Claude Code Router.exe` 后通过）；`opencode`、`doubao` 使用本机已登录 CLI。实测中还发现 CCR 不能用 `ccr-cli.js start` 代替桌面应用（会缺 renderer/API 路由，返回 405）。
+
+> 实时进度实测（opencode 真实任务，IM→v3→acp-bridge，`.run/verify-live-progress/`）：同一张 Work 卡（同一 `message_id`）在 20s 任务期间原地更新 9 次：`已派发给 Worker，正在准备 ACP 会话` → `启动 ACP 会话（1.2s）` → `已发送任务提示词，等待 agent 执行（2.4s）` → `调用工具 shell：shell（已调用工具 1 步 · 7.3s）` → `工具 write 执行完成（2 步 · 12.2s）` → `调用工具 shell（3 步 · 17.0s）` → `思考中（3 步 · 20.6s）` → 最终 Delivery 卡。`Task.live` 在终态清空；Admin v3 页 2.5s 刷新并显示 live 块。
 
 ### 3.5 尚未重跑
 
