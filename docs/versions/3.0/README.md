@@ -95,3 +95,5 @@ python scripts/compare_v3.py
 - v2 代码路径保留在分支内未删（用于对比与回退）。
 
 **交互设计全集（合并版，单文件自包含）**：见 [INTERACTION-FULL.md](INTERACTION-FULL.md)（9 个模型 + 决策变量/建议默认 + 任务绑定与直连 + 场景全景表 + Q1–Q90 问题库）。
+
+**实现现状核查（对照 9 个交互模型/Q1–Q90 的缺口矩阵）**：见 [IMPLEMENTATION-STATUS.md](IMPLEMENTATION-STATUS.md)。
