@@ -1,6 +1,6 @@
 # 3.0 实现现状核查（对照 9 个交互模型 / Q1–Q90）
 
-> 更新日期：2026-12-31（第四轮：真实 LLM opencode / codex / doubao 端到端验证）；对象：分支 `feat/router-worker-context-v3`。
+> 更新日期：2026-12-31（第五轮：统一切换默认 Engine=v3 + 实时进度反馈）；对象：分支 `feat/router-worker-context-v3`。`scripts/start-all.ps1` 默认 `-Engine v3`，`-Engine v2` 仅用于对比/回退，v2 回归脚本已显式传 `-Engine v2`。
 > 结果先行：**v3 的交互闭环、IM 触发与卡片回执、实时处理进度（Work 卡原地刷新 + Admin/Demo live + SSE）、Admin Console 页面、产物上传、经验采集（draft）、SSE 事件流、审计、直连会话均已实现；`V3_EXECUTOR=acp` 已用真实 LLM 适配器 opencode / codex / doubao 分别完成“建文件任务 → Inbox 追加返工 → 直连会话 resume”端到端实测。** Mattermost/飞书宿主插件、ACP 进程内交互式权限挂起、预算/限流/多数字员工防循环仍未完成。使用见 [USER-GUIDE.md](USER-GUIDE.md)，九场景测试清单见 [TEST-9-SCENARIOS.md](TEST-9-SCENARIOS.md)。
 
 ---

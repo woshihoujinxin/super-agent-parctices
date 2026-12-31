@@ -27,7 +27,7 @@ if (-not $NoBuild) {
 & (Join-Path $PSScriptRoot "stop-all.ps1") -Quiet
 $code = 1
 try {
-  & (Join-Path $PSScriptRoot "start-all.ps1") -Fresh -NoBuild -Deterministic -StepDelayMs $StepDelayMs -DataRoot ".run/test-data/verify-interactions"
+  & (Join-Path $PSScriptRoot "start-all.ps1") -Engine v2 -Fresh -NoBuild -Deterministic -StepDelayMs $StepDelayMs -DataRoot ".run/test-data/verify-interactions"
   node scripts/interactions-e2e.mjs
   $code = $LASTEXITCODE
 } finally {

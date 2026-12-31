@@ -1,7 +1,7 @@
 # Super Agent 3.0 实验版：Router / Worker / Context Service（无 DAG）
 
 > 分支：`feat/router-worker-context-v3`（worktree 开发，基于 `master` 的 2.0 文档/代码）
-> 定位：Router/Worker/任务树/Context Service 新架构实现，默认 mock 可完整回归；通过 `start-all.ps1 -Engine v3`（或 `V3_URL`）接入 IM，通过 `TRIGGER_ENGINE=v2|v3` 与 v2 切换。**怎么用见 [USER-GUIDE.md](USER-GUIDE.md)**。
+> 定位：Router/Worker/任务树/Context Service 新架构实现；**`start-all.ps1` 默认已统一切换为 Engine=v3**（`-Engine v2` 仅用于回退/对比），mock 可完整回归，真实 ACP agent 支持 opencode/codex/doubao。**怎么用见 [USER-GUIDE.md](USER-GUIDE.md)**。
 
 ## 为什么有 3.0
 
@@ -50,7 +50,7 @@ cargo test -p admin-console     # 代理与控制台
 
 ```powershell
 # 整套栈 + IM 消息走 v3（确定性 mock executor）
-pwsh scripts/start-all.ps1 -Engine v3 -Deterministic
+pwsh scripts/start-all.ps1 -Deterministic
 # 或只启动 v3 服务（默认 mock executor，确定性，无 LLM）
 pwsh scripts/start-v3.ps1
 # 打开演示台（可视化看任务树 / Context Pack / 指标）

@@ -16,10 +16,11 @@ acp-gateway -> acp-bridge -> local ACP agent process, default `opencode`).
 Additional ACP agents (dsh / codex / pi / zcode / workbuddy / claudecode ...) are registered through
 BRIDGE_AGENTS_CONFIG + ACP_AGENTS_CONFIG.
 
-  pwsh scripts/start-all.ps1                 # default: real ACP agents (opencode planner/worker)
+  pwsh scripts/start-all.ps1                 # default: Engine v3 (Router/Worker + Task Tree) + real ACP agent (opencode)
   pwsh scripts/start-all.ps1 -Fresh
   pwsh scripts/start-all.ps1 -NoBuild
-  pwsh scripts/start-all.ps1 -Deterministic  # mock ACP agent through the real gateway/bridge (no LLM calls)
+  pwsh scripts/start-all.ps1 -Engine v2      # legacy Planner + DAG stack
+  pwsh scripts/start-all.ps1 -Deterministic  # deterministic mock executor/agent (no LLM calls)
 #>
 param(
   [switch]$Fresh,
@@ -34,10 +35,10 @@ param(
   [int]$StepDelayMs = 700,
   [switch]$Deterministic,
   # Which execution architecture handles IM messages:
-  #   v2 = Planner + DAG (agent-orchestrator :8082, default)
-  #   v3 = Router/Worker + Task Tree + Context Service (agent-v3 :8092 + context-service :8091)
+  #   v3 = Router/Worker + Task Tree + Context Service (agent-v3 :8092 + context-service :8091, default)
+  #   v2 = Planner + DAG (agent-orchestrator :8082; legacy, pass -Engine v2)
   [ValidateSet("v2", "v3")]
-  [string]$Engine = "v2",
+  [string]$Engine = "v3",
   # Restore persisted data from a previous backup before starting:
   #   -RestoreBackup latest      # newest timestamped backup under .run/backups
   #   -RestoreBackup <dir>       # specific backup directory

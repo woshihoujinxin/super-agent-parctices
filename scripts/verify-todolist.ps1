@@ -41,7 +41,7 @@ if (-not $NoBuild) {
 & (Join-Path $PSScriptRoot "stop-all.ps1") -Quiet
 $code = 1
 try {
-  & (Join-Path $PSScriptRoot "start-all.ps1") -Fresh -NoBuild -StepDelayMs $StepDelayMs -DataRoot ".run/test-data/verify-todolist"
+  & (Join-Path $PSScriptRoot "start-all.ps1") -Engine v2 -Fresh -NoBuild -StepDelayMs $StepDelayMs -DataRoot ".run/test-data/verify-todolist"
   node scripts/todolist-e2e.mjs
   $code = $LASTEXITCODE
 } finally {

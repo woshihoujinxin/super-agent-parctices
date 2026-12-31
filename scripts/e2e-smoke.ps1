@@ -3,7 +3,7 @@
 End-to-end API smoke test for orchestration / deterministic ACP path.
 Run against a deterministic stack (mock ACP agent through the real
 acp-gateway -> acp-bridge -> ACP stdio path; no model calls):
-  pwsh scripts/start-all.ps1 -Fresh -Deterministic -DataRoot .run/test-data/e2e
+  pwsh scripts/start-all.ps1 -Engine v2 -Fresh -Deterministic -DataRoot .run/test-data/e2e
   pwsh scripts/e2e-smoke.ps1 -DataRoot .run/test-data/e2e
 The real opencode ACP planner + worker path is verified by scripts/verify-opencode.ps1.
 

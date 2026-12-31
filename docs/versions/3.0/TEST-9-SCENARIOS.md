@@ -8,10 +8,10 @@
 ```powershell
 # 推荐先用确定性 mock executor 跑完整回归（不调用 LLM，约 2 分钟）
 $env:V3_MOCK_DELAY_MS="2500"      # 可选：让 mock 任务慢一点，便于观察实时进度（不设=30ms）
-pwsh scripts/start-all.ps1 -Engine v3 -Deterministic
+pwsh scripts/start-all.ps1 -Deterministic
 
 # 真实模型验证（opencode 默认；切 codex/doubao 见 USER-GUIDE §8.1）
-pwsh scripts/start-all.ps1 -Engine v3
+pwsh scripts/start-all.ps1
 ```
 
 - 入口：IM `http://127.0.0.1:8081/`（私聊「超级助手」或群聊 `@超级助手`）；Admin `http://127.0.0.1:8088/` →「v3 任务与事件」；演示台 `http://127.0.0.1:8092/demo`。

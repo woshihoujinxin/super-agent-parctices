@@ -32,8 +32,8 @@ v3 是 Super Agent 的第二套执行架构：
 # 1) 构建整个工作区
 cargo build --workspace
 
-# 2) 启动完整 IM 栈并让 IM 消息走 v3（真实 ACP agent，默认 opencode）
-pwsh scripts/start-all.ps1 -Engine v3
+# 2) 启动完整栈（默认 Engine=v3，IM 消息走 v3；真实 ACP agent，默认 opencode）
+pwsh scripts/start-all.ps1
 
 # 3) 打开入口
 #    IM WebUI：      http://127.0.0.1:8081/
@@ -46,11 +46,11 @@ pwsh scripts/start-all.ps1 -Engine v3
 
 ```powershell
 # A. 确定性 mock executor（最快，不依赖 bridge）
-pwsh scripts/start-all.ps1 -Engine v3 -Deterministic
+pwsh scripts/start-all.ps1 -Deterministic
 
 # B. 真实 ACP 协议链路 + mock ACP agent（验证 bridge/ACP 路径，不调用 LLM）
 $env:V3_EXECUTOR="acp"; $env:V3_AGENT="mock"
-pwsh scripts/start-all.ps1 -Engine v3 -Deterministic
+pwsh scripts/start-all.ps1 -Deterministic
 Remove-Item Env:V3_EXECUTOR, Env:V3_AGENT   # 用完清理
 ```
 
@@ -297,8 +297,8 @@ python scripts/sa_v3.py report --status done --summary "完成" --artifact repor
 
 **能。** 完整可执行清单（每步输入、期望结果、mock/真实模型建议、已知边界）见 **[TEST-9-SCENARIOS.md](TEST-9-SCENARIOS.md)**：
 
-- 最快回归：`pwsh scripts/start-all.ps1 -Engine v3 -Deterministic`（mock executor，2 分钟跑完 M0–M6/M8；M7 用 Admin/API 直连）
-- 真实模型：`pwsh scripts/start-all.ps1 -Engine v3`（`V3_AGENT=opencode|codex|doubao`），适合验证 M3/M4 实时进度、真实产物与 M7 直连会话
+- 最快回归：`pwsh scripts/start-all.ps1 -Deterministic`（mock executor，2 分钟跑完 M0–M6/M8；M7 用 Admin/API 直连）
+- 真实模型：`pwsh scripts/start-all.ps1`（`V3_AGENT=opencode|codex|doubao`），适合验证 M3/M4 实时进度、真实产物与 M7 直连会话
 - 边界：M7 的 WS 双向接管未做（当前是 SSE + 请求/响应直连）；真实 LLM 自动拆子任务树目前由 mock 覆盖；Mattermost/飞书插件未接（用内置 IM WebUI）
 
 ## 8. 验证与测试
@@ -312,7 +312,7 @@ cargo test -p admin-console               # 代理与控制台
 python scripts/compare_v3.py              # v2 vs v3 确定性对比（需 8081–8089、8091、8092 空闲）
 ```
 
-端到端人工验证（`start-all.ps1 -Engine v3 -Deterministic` 后）：
+端到端人工验证（`start-all.ps1 -Deterministic` 后）：
 
 1. IM 私聊发 `写一份项目周报` → 收到 Work 卡；片刻后收到 Delivery 卡（含 `output.txt` 下载）。
 2. 发 `周报进度如何` → 直接文本回复进度，任务数不变。
@@ -321,7 +321,7 @@ python scripts/compare_v3.py              # v2 vs v3 确定性对比（需 8081�
 5. 通过 API 创建 `acceptance_policy=human` 任务 → Delivery 卡“待验收” → 点“驳回并返工”填原因 → 重跑后再次待验收 → 点“接受交付” → 状态完成。
 6. Admin Console「v3 任务与事件」可看到上述任务、指标与审计事件；经验库出现对应 `draft` 条目，发布后可被检索。
 7. 可选：`V3_EXECUTOR=acp V3_AGENT=mock` 走真实 acp-bridge 协议路径（mock ACP agent），验证产出文件上传与直连会话 resume。
-8. 真实模型验证：直接 `pwsh scripts/start-all.ps1 -Engine v3`（默认 `V3_EXECUTOR=acp`、`V3_AGENT=opencode`；改 `$env:V3_AGENT="codex"` 或 `"doubao"` 即可切适配器）。
+8. 真实模型验证：直接 `pwsh scripts/start-all.ps1`（默认 `V3_EXECUTOR=acp`、`V3_AGENT=opencode`；改 `$env:V3_AGENT="codex"` 或 `"doubao"` 即可切适配器）。
 
 ### 8.1 真实 LLM 实测结果（2026-12-31，当前分支代码）
 
@@ -367,8 +367,9 @@ python scripts/compare_v3.py              # v2 vs v3 确定性对比（需 8081�
 
 ## 10. 与 v2 的关系与迁移建议
 
-- 两套栈可共存（v2 用 8081–8089，v3 用 8091/8092）；`start-all.ps1 -Engine v2` 维持原有 Planner+DAG 行为，`-Engine v3` 切换 IM 触发与卡片动作到 v3。
-- 切回 v2：`pwsh scripts/start-all.ps1`（不带 `-Engine v3`）即可；v3 数据保留在各自目录。
+- **当前默认已统一为 v3**：`scripts/start-all.ps1` 默认 `-Engine v3`（IM 触发与卡片动作走 agent-v3，v2 orchestrator 仅保留服务用于兼容/对比）；`-Engine v2` 可切回原 Planner+DAG 行为。
+- 本机从 master 工作树迁移过来的生产数据（IM 会话/成员/项目/经验库/旧任务/产物）已复制到本 worktree 默认数据目录；迁移前旧 v3 数据备份在 `.run/backups/pre-unified-v3-20261231-154658/`（master 原数据未删除）。普通重启 `pwsh scripts/start-all.ps1` 会保留数据，不要带 `-Fresh`。
+- 切回 v2（仅用于对比/回退）：`pwsh scripts/start-all.ps1 -Engine v2`；`compare_v3.py`/`e2e-smoke.ps1`/`verify-*.ps1` 等 v2 回归脚本已显式传 `-Engine v2`。
 - v3 列表接口与 v2 不同（v2 RootWork 是 DAG，v3 是任务树）；Admin Console 的「任务与运行」看 v2，「v3 任务与事件」看 v3。
 - 经验库共用 experience-service：v3 采集出来的也是 draft 经验，发布后 v2/v3 都能检索。
 - 限制：暂无多数字员工互触发防循环、预算/并发队列限流；权限审批在 ACP 链路仍是“任务级报告 + 人工 approve/deny 后重跑”，不是 ACP 进程内挂起式交互审批；Mattermost/飞书宿主插件尚未接 v3（当前 v3 通过内置 IM WebUI 验证完整闭环）。

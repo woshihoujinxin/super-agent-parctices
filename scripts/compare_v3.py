@@ -76,7 +76,7 @@ def start_v2(log_path):
     env = os.environ.copy()
     proc = subprocess.Popen(
         ["pwsh", "-NoProfile", "-File", os.path.join(ROOT, "scripts", "start-all.ps1"),
-         "-Fresh", "-Deterministic", "-StepDelayMs", "30", "-DataRoot", V2_DATA],
+         "-Engine", "v2", "-Fresh", "-Deterministic", "-StepDelayMs", "30", "-DataRoot", V2_DATA],
         cwd=ROOT, stdout=open(log_path, "w", encoding="utf-8"), stderr=subprocess.STDOUT, env=env,
     )
     ok = wait_health(IM + "/health", 180, "im-service")
