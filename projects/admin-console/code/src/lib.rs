@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use axum::{
     Json, Router,
-    extract::{Path, Request, State},
+    extract::{Path, Query, Request, State},
     http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -35,6 +35,7 @@ pub struct Config {
     pub bridge_url: String,
     pub workitem_url: String,
     pub experience_url: String,
+    pub v3_url: String,
     pub admin_token: String,
 }
 
@@ -57,6 +58,7 @@ impl Config {
             bridge_url: trim("BRIDGE_URL", "http://127.0.0.1:8086"),
             workitem_url: trim("WORKITEM_URL", "http://127.0.0.1:8087"),
             experience_url: trim("EXPERIENCE_URL", "http://127.0.0.1:8089"),
+            v3_url: trim("V3_URL", "http://127.0.0.1:8092"),
             admin_token: std::env::var("ADMIN_CONSOLE_TOKEN")
                 .unwrap_or_default()
                 .trim()
@@ -74,6 +76,7 @@ impl Config {
             bridge_url: "http://127.0.0.1:1".into(),
             workitem_url: "http://127.0.0.1:1".into(),
             experience_url: "http://127.0.0.1:1".into(),
+            v3_url: "http://127.0.0.1:1".into(),
             admin_token: String::new(),
         }
     }
@@ -156,6 +159,10 @@ pub fn app(state: AppState) -> Router {
             post(proxy_experience_feedback),
         )
         .route("/api/experience/search", post(proxy_experience_search))
+        .route("/api/v3/tasks", get(proxy_v3_tasks))
+        .route("/api/v3/metrics", get(proxy_v3_metrics))
+        .route("/api/v3/audit", get(proxy_v3_audit))
+        .route("/api/v3/tasks/{id}/{action}", post(proxy_v3_task_action))
         .layer(cors);
     if !state.config.admin_token.is_empty() {
         router = router.layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
@@ -306,6 +313,70 @@ async fn proxy_experience_feedback(
         Some(body),
     )
     .await
+}
+
+
+fn v3_query_suffix(params: &std::collections::HashMap<String, String>) -> String {
+    let mut pairs: Vec<String> = params
+        .iter()
+        .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    pairs.sort();
+    if pairs.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", pairs.join("&"))
+    }
+}
+
+async fn proxy_v3_tasks(
+    State(state): State<AppState>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let url = format!(
+        "{}/api/v3/tasks{}",
+        state.config.v3_url.trim_end_matches('/'),
+        v3_query_suffix(&params)
+    );
+    forward_json(&state, reqwest::Method::GET, &url, None).await
+}
+
+async fn proxy_v3_metrics(State(state): State<AppState>) -> Response {
+    let url = format!("{}/api/v3/metrics", state.config.v3_url.trim_end_matches('/'));
+    forward_json(&state, reqwest::Method::GET, &url, None).await
+}
+
+async fn proxy_v3_audit(
+    State(state): State<AppState>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let url = format!(
+        "{}/api/v3/audit{}",
+        state.config.v3_url.trim_end_matches('/'),
+        v3_query_suffix(&params)
+    );
+    forward_json(&state, reqwest::Method::GET, &url, None).await
+}
+
+async fn proxy_v3_task_action(
+    State(state): State<AppState>,
+    Path((id, action)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !matches!(action.as_str(), "acceptance" | "control" | "permission" | "messages" | "direct") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": format!("unsupported v3 task action `{action}`")})),
+        )
+            .into_response();
+    }
+    let url = format!(
+        "{}/api/v3/tasks/{}/{action}",
+        state.config.v3_url.trim_end_matches('/'),
+        id
+    );
+    forward_json(&state, reqwest::Method::POST, &url, Some(body)).await
 }
 
 async fn proxy_experience_search(

@@ -6,6 +6,12 @@
     overview: null,
     tasks: null,
     tasksError: "",
+    v3: null,
+    v3Metrics: null,
+    v3Audit: null,
+    v3Error: "",
+    v3Filter: { q: "", state: "" },
+    v3DirectReply: "",
     page: "overview",
     membersFilter: { q: "", dept: "", kind: "", status: "" },
     teamsFilter: { q: "", kind: "", status: "" },
@@ -27,6 +33,7 @@
     overview: { title: "概览", crumb: "工作台 / 概览" },
     guide: { title: "快速上手", crumb: "工作台 / 快速上手" },
     tasks: { title: "任务与运行", crumb: "工作台 / 任务与运行" },
+    v3: { title: "v3 任务与事件", crumb: "工作台 / v3 任务与事件" },
     organization: { title: "组织架构", crumb: "组织 / 组织架构" },
     teams: { title: "协作团队", crumb: "组织 / 协作团队" },
     projects: { title: "项目与频道", crumb: "组织 / 项目与频道" },
@@ -277,6 +284,26 @@
     }
   }
 
+  async function loadV3(force) {
+    if (state.v3 && !force) return;
+    try {
+      const [tk, mt, au] = await Promise.all([
+        api("/api/v3/tasks"),
+        api("/api/v3/metrics").catch(() => null),
+        api("/api/v3/audit?limit=120").catch(() => null),
+      ]);
+      state.v3 = tk.tasks || [];
+      state.v3Metrics = mt || null;
+      state.v3Audit = au ? (au.items || []) : [];
+      state.v3Error = tk.error || "";
+    } catch (err) {
+      state.v3 = [];
+      state.v3Metrics = null;
+      state.v3Audit = [];
+      state.v3Error = err.message;
+    }
+  }
+
   function renderCurrent() {
     const view = $("view");
     if (!view) return;
@@ -299,11 +326,15 @@
     else if (page === "members") html += renderMembers();
     else if (page === "agents") html += renderAgents();
     else if (page === "tasks") html += renderTasks();
+    else if (page === "v3") html += renderV3();
     else if (page === "system") html += renderSystem();
     view.innerHTML = html;
     bindPageInputs();
     if (page === "tasks" && !state.tasks) {
       loadTasks(false).then(() => { if (state.page === "tasks") renderCurrent(); });
+    }
+    if (page === "v3" && !state.v3) {
+      loadV3(false).then(() => { if (state.page === "v3") renderCurrent(); });
     }
     if (page === "audit" && !state.audit) {
       loadAudit(false).then(() => { if (state.page === "audit") renderCurrent(); });
@@ -1261,6 +1292,120 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Super Agent v3 (Router/Worker + Task Tree + Context Service + direct lane)
+  // ---------------------------------------------------------------------------
+  const V3_STATE = {
+    queued: ["amber", "排队中"], running: ["blue", "运行中"], waiting_children: ["amber", "等子任务"],
+    waiting_input: ["amber", "等补充信息"], waiting_permission: ["amber", "等权限"], waiting_acceptance: ["violet", "待验收"],
+    done: ["green", "已完成"], failed: ["red", "失败"], cancelled: ["gray", "已取消"],
+  };
+  function v3Pill(state) {
+    const it = V3_STATE[state] || ["gray", state || "?"];
+    return `<span class="pill ${it[0]}">${esc(it[1])}</span>`;
+  }
+  function renderV3() {
+    if (!state.v3) {
+      return '<div class="loading-state"><span class="spinner"></span><span>正在加载 Super Agent v3 任务…</span></div>';
+    }
+    const f = state.v3Filter;
+    const mm = (state.v3Metrics && state.v3Metrics.metrics) || {};
+    const tt = (state.v3Metrics && state.v3Metrics.tasks) || {};
+    const all = state.v3 || [];
+    const q = f.q.trim().toLowerCase();
+    const list = all
+      .filter((t) => !f.state || t.state === f.state)
+      .filter((t) => !q || [t.id, t.title, t.request_text, t.conversation_id, t.requester_id].some((v) => String(v || "").toLowerCase().includes(q)));
+    const cards = list
+      .map((t) => {
+        const res = t.result || {};
+        const checks = res.checks || [];
+        const kids = t.children || [];
+        const inbox = t.inbox || [];
+        const perm = t.permission;
+        const actions = [];
+        if (t.state === "waiting_acceptance") {
+          actions.push(`<button class="btn sm primary" data-action="v3-accept" data-id="${esc(t.id)}">✓ 接受</button>`);
+          actions.push(`<button class="btn sm danger" data-action="v3-reject" data-id="${esc(t.id)}">✗ 驳回</button>`);
+        }
+        if (t.state === "waiting_permission") {
+          actions.push(`<button class="btn sm primary" data-action="v3-approve" data-id="${esc(t.id)}">✓ 批准</button>`);
+          actions.push(`<button class="btn sm danger" data-action="v3-deny" data-id="${esc(t.id)}">✗ 拒绝</button>`);
+        }
+        if (["queued", "running", "waiting_children", "waiting_input", "waiting_acceptance", "waiting_permission"].includes(t.state)) {
+          actions.push(`<button class="btn sm" data-action="v3-cancel" data-id="${esc(t.id)}">取消</button>`);
+        }
+        if (["failed", "cancelled"].includes(t.state)) {
+          actions.push(`<button class="btn sm" data-action="v3-retry" data-id="${esc(t.id)}">重试</button>`);
+        }
+        actions.push(`<button class="btn sm" data-action="v3-message" data-id="${esc(t.id)}">追加消息</button>`);
+        actions.push(`<button class="btn sm" data-action="v3-direct" data-id="${esc(t.id)}">直连会话</button>`);
+        const kidsHtml = kids.length
+          ? `<div class="card-sub" style="margin-top:6px">子任务：${kids.map((c) => `${v3Pill(c.state)} ${esc(c.title || c.id)}`).join(" · ")}</div>`
+          : "";
+        const checksHtml = checks.length
+          ? `<div class="card-sub" style="margin-top:6px">自检：${checks.map((c) => `${c.passed ? "✓" : "✗"} ${esc(c.name)}`).join(" · ")}</div>`
+          : "";
+        const inboxHtml = inbox.length
+          ? `<div class="card-sub" style="margin-top:6px">Inbox：${inbox.map((i) => `<span class="pill ${i.status === "consumed" ? "green" : "amber"}">${esc(i.kind)} · ${esc(i.status)}</span> ${esc(i.text)}`).join(" ｜ ")}</div>`
+          : "";
+        const permHtml = perm && perm.status === "pending"
+          ? `<div class="card-sub" style="margin-top:6px"><span class="pill amber">权限请求</span> ${esc(perm.action)} — ${esc(perm.detail || "")}</div>`
+          : "";
+        const accHtml = t.acceptance_policy && t.acceptance_policy !== "auto"
+          ? `<span class="pill ${t.acceptance_state === "accepted" ? "green" : "violet"}">验收 ${esc(t.acceptance_state || "—")}${t.rework_count ? ` · 返工 ${t.rework_count}` : ""}</span>`
+          : "";
+        const artMetas = t.artifact_metas || [];
+        const artHtml = artMetas.length
+          ? `<div class="card-sub" style="margin-top:6px">产物：${artMetas.map((a) => a.url ? `<a href="${esc(a.url)}" target="_blank" rel="noopener">${esc(a.name)}</a>` : esc(a.name)).join(" · ")}</div>`
+          : "";
+        return `<div class="card" style="padding:12px 14px;margin-bottom:10px">
+          <div class="card-head" style="margin-bottom:4px">
+            <div><div class="card-title">${esc(t.title || t.request_text || t.id)}</div>
+              <div class="card-sub mono">${esc(t.id)} · attempt ${t.attempt ?? 0}${t.duration_ms != null ? ` · ${t.duration_ms} ms` : ""} · 会话 ${esc(t.conversation_id || "—")} · 需求人 ${esc(t.requester_id || "—")}</div></div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">${v3Pill(t.state)}${accHtml}</div>
+          </div>
+          ${res.summary ? `<div class="card-sub" style="color:var(--text)">${esc(res.summary)}</div>` : ""}
+          ${kidsHtml}${checksHtml}${inboxHtml}${permHtml}${artHtml}
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:9px">${actions.join("")}</div>
+        </div>`;
+      })
+      .join("");
+    const auditRows = (state.v3Audit || [])
+      .slice(-40)
+      .reverse()
+      .map((e) => `<tr><td class="mono">${esc(e.at || "")}</td><td><span class="pill gray">${esc(e.action || "")}</span></td><td class="mono">${esc(e.task_id || "—")}</td><td>${esc(e.actor || "")}</td><td class="mono" style="word-break:break-all">${esc(JSON.stringify(e.detail || {}))}</td></tr>`)
+      .join("");
+    return `
+      <div class="grid-4" style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:14px">
+        <div class="card" style="padding:11px 13px;margin:0"><div class="card-sub">触发 / 路由</div><div style="font-size:20px;font-weight:800">${mm.triggers ?? 0}</div><div class="card-sub">dispatch ${mm.dispatches ?? 0} · 澄清 ${mm.router_clarifies ?? 0}</div></div>
+        <div class="card" style="padding:11px 13px;margin:0"><div class="card-sub">Worker 运行</div><div style="font-size:20px;font-weight:800">${mm.worker_runs ?? 0}</div><div class="card-sub">失败 ${mm.worker_failures ?? 0} · 任务 ${tt.done ?? 0}/${tt.total ?? 0} 完成</div></div>
+        <div class="card" style="padding:11px 13px;margin:0"><div class="card-sub">后续 / 状态查询</div><div style="font-size:20px;font-weight:800">${mm.followups ?? 0} / ${mm.status_queries ?? 0}</div><div class="card-sub">接受 ${mm.accepted ?? 0} · 驳回 ${mm.rejected ?? 0} · 控制 ${mm.controls ?? 0}</div></div>
+        <div class="card" style="padding:11px 13px;margin:0"><div class="card-sub">Context 调用</div><div style="font-size:20px;font-weight:800">${mm.context_calls ?? 0}</div><div class="card-sub">pack ${mm.pack_chars ?? 0} chars · 根 ${tt.root ?? 0} · 子任务 ${tt.children ?? 0}</div></div>
+      </div>
+      <div class="card" style="padding:12px 14px">
+        <div class="toolbar">
+          <input id="v3-search" class="input search" placeholder="搜索 v3 任务：标题 / 任务 ID / 会话 / 需求人" value="${esc(f.q)}" />
+          <select id="v3-state" class="input">
+            <option value="">全部状态</option>
+            ${Object.keys(V3_STATE).map((st) => `<option value="${st}"${f.state === st ? " selected" : ""}>${esc(V3_STATE[st][1])}</option>`).join("")}
+          </select>
+          <div class="spacer"></div>
+          <button class="btn sm" data-action="v3-refresh">↻ 刷新</button>
+        </div>
+        <div class="card-sub">共 ${all.length} 个 v3 任务${state.v3Error ? ` · <span style="color:var(--red)">${esc(state.v3Error)}</span>` : ""} · 数据源：agent-v3 :8092（Router/Worker/任务树/Inbox/验收/直连）</div>
+      </div>
+      ${state.v3DirectReply ? `<div class="card" style="padding:11px 14px"><div class="card-sub">直连会话最近回复</div><pre class="mono" style="white-space:pre-wrap;margin:6px 0 0">${esc(state.v3DirectReply)}</pre></div>` : ""}
+      <div class="section-gap">${cards || '<div class="empty">暂无匹配的 v3 任务：在 IM/WebUI 里 @数字员工 发送消息，或用 /demo 触发。</div>'}</div>
+      <section class="card section-gap">
+        <div class="card-head"><div><div class="card-title">v3 审计事件</div><div class="card-sub">最近 40 条：绑定/路由、分发、Inbox、验收、权限、取消、直连、经验采集</div></div></div>
+        <div class="table-wrap"><table class="data">
+          <thead><tr><th>时间</th><th>动作</th><th>任务</th><th>操作者</th><th>详情</th></tr></thead>
+          <tbody>${auditRows || '<tr><td colspan="5" class="cell-sub">暂无事件</td></tr>'}</tbody>
+        </table></div>
+      </section>`;
+  }
+
+  // ---------------------------------------------------------------------------
   // System
   // ---------------------------------------------------------------------------
   function renderSystem() {
@@ -1351,6 +1496,19 @@
       projectsSearch.oninput = update;
       const statusSel = $("projects-status");
       if (statusSel) statusSel.onchange = update;
+    }
+    const v3Search = $("v3-search");
+    if (v3Search) {
+      const apply = () => {
+        state.v3Filter.q = v3Search.value;
+        state.v3Filter.state = ($("v3-state") || {}).value || "";
+        renderCurrent();
+      };
+      v3Search.oninput = () => { state.v3Filter.q = v3Search.value; };
+      v3Search.onchange = apply;
+      v3Search.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); apply(); } };
+      const sel = $("v3-state");
+      if (sel) sel.onchange = apply;
     }
     const expSearchInput = $("exp-search-input");
     if (expSearchInput) {
@@ -1944,6 +2102,31 @@
     else if (action === "refresh-tasks") {
       try { await loadTasks(true); if (state.page === "tasks") renderCurrent(); toast("任务列表已刷新", "success"); } catch (err) { toast(err.message, "error"); }
     }
+    else if (action === "v3-refresh") {
+      try { await loadV3(true); renderCurrent(); toast("v3 任务已刷新", "success"); } catch (err) { toast(err.message, "error"); }
+    }
+    else if (action === "v3-accept") v3Action(id, "acceptance", { action: "accept", actor: "admin" });
+    else if (action === "v3-reject") {
+      const reason = window.prompt("驳回原因（会写入任务 Inbox 触发返工）：", "请补充更具体的结论与风险说明");
+      if (reason && reason.trim()) v3Action(id, "acceptance", { action: "reject", reason: reason.trim(), actor: "admin" });
+    }
+    else if (action === "v3-cancel") {
+      if (window.confirm("确定取消这个 v3 任务吗？在途 Worker 结果会被忽略。")) v3Action(id, "control", { action: "cancel" });
+    }
+    else if (action === "v3-retry") v3Action(id, "control", { action: "retry" });
+    else if (action === "v3-approve") v3Action(id, "permission", { decision: "approve" });
+    else if (action === "v3-deny") {
+      const detail = window.prompt("拒绝说明（可选）：", "高风险操作");
+      if (detail !== null) v3Action(id, "permission", { decision: "deny", detail });
+    }
+    else if (action === "v3-message") {
+      const text = window.prompt("追加到该任务 Inbox 的消息（进度/修改要求/回答）：", "");
+      if (text && text.trim()) v3Action(id, "messages", { text: text.trim(), message_id: "admin_" + Date.now() });
+    }
+    else if (action === "v3-direct") {
+      const message = window.prompt("直连该任务的持久 ACP 会话（可选直连 lane，不经过 Router/Inbox）：", "");
+      if (message && message.trim()) v3Direct(id, message.trim());
+    }
   });
 
   document.addEventListener("submit", async (event) => {
@@ -1981,12 +2164,37 @@
     updateChrome();
     renderCurrent();
     if (state.page === "tasks" && state.tasks) renderCurrent();
+    if (state.page === "v3") loadV3(false).then(() => { if (state.page === "v3") renderCurrent(); });
+  }
+
+  async function v3Action(id, endpoint, body) {
+    try {
+      const r = await api(`/api/v3/tasks/${encodeURIComponent(id)}/${endpoint}`, { method: "POST", body: JSON.stringify(body) });
+      toast(r.reply || r.message || "操作成功", "success");
+      await loadV3(true);
+      renderCurrent();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  async function v3Direct(id, message) {
+    try {
+      const r = await api(`/api/v3/tasks/${encodeURIComponent(id)}/direct`, { method: "POST", body: JSON.stringify({ message }) });
+      state.v3DirectReply = `[${id}] ${r.reply || ""}`;
+      toast("直连会话已回复", "success");
+      await loadV3(true);
+      renderCurrent();
+    } catch (err) {
+      toast(err.message, "error");
+    }
   }
 
   function bindChrome() {
     $("btn-refresh").onclick = async () => {
       await loadOverview(true);
       if (state.page === "tasks") await loadTasks(true);
+      if (state.page === "v3") await loadV3(true);
       if (state.page === "audit") await loadAudit(true);
       if (state.page === "experience") await loadExperience(true);
       renderCurrent();
@@ -2010,6 +2218,7 @@
     setInterval(() => {
       if (document.hidden || state.modal) return;
       if (["overview", "tasks", "agents", "system"].includes(state.page)) loadOverview(true);
+      if (state.page === "v3") loadV3(true).then(() => { if (state.page === "v3") renderCurrent(); });
     }, 15000);
   }
 

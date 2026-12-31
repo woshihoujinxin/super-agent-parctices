@@ -86,3 +86,8 @@ pwsh scripts/open-admin.ps1
 - 真实登录用户写入审计 `actor`（当前固定 `admin`）；
 - 从 Admin Console 一键跳转 Mattermost DM；
 - 单聊/项目绑定与 Mattermost 插件 RHS 的联动。
+
+
+## v3 路由（本分支新增）
+
+- `V3_URL`（默认 `http://127.0.0.1:8092`）：新增 `/api/v3/tasks|metrics|audit` 与 `/api/v3/tasks/{id}/{acceptance|control|permission|messages|direct}` 代理；SPA 新增「v3 任务与事件」页（指标、任务树/Inbox/验收/权限、操作、追加消息、直连会话、审计）。

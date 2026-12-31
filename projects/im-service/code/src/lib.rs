@@ -43,14 +43,26 @@ use tower_http::cors::{Any, CorsLayer};
 #[derive(Debug, Clone)]
 pub struct Config {
     pub orchestrator_url: String,
+    /// When set, triggers and task actions are routed to Super Agent v3 (Router/Worker/Task Tree)
+    /// instead of the v2 orchestrator (Planner/DAG).
+    pub v3_url: Option<String>,
     pub trigger_timeout_ms: u64,
 }
 
 impl Config {
     pub fn from_env() -> Self {
+        let engine_v3 = std::env::var("TRIGGER_ENGINE")
+            .map(|v| v.trim().eq_ignore_ascii_case("v3"))
+            .unwrap_or(false);
+        let v3_url = std::env::var("V3_URL")
+            .ok()
+            .map(|v| v.trim().trim_end_matches('/').to_string())
+            .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("off"))
+            .or_else(|| engine_v3.then(|| "http://127.0.0.1:8092".to_string()));
         Self {
             orchestrator_url: std::env::var("ORCHESTRATOR_URL")
                 .unwrap_or_else(|_| "http://127.0.0.1:8082".into()),
+            v3_url,
             trigger_timeout_ms: std::env::var("IM_TRIGGER_TIMEOUT_MS")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -61,6 +73,7 @@ impl Config {
     pub fn for_tests() -> Self {
         Self {
             orchestrator_url: "http://127.0.0.1:1".into(),
+            v3_url: None,
             trigger_timeout_ms: 500,
         }
     }
@@ -3118,17 +3131,37 @@ pub fn trigger_targets_for(
 }
 
 async fn dispatch_trigger(state: AppState, trigger: AgentTrigger) {
-    let url = format!(
-        "{}/api/triggers",
-        state.config.orchestrator_url.trim_end_matches('/')
-    );
+    let v3_mode = state.config.v3_url.is_some();
+    let (url, payload) = if let Some(v3) = state.config.v3_url.as_deref() {
+        (
+            format!("{}/api/v3/triggers", v3.trim_end_matches('/')),
+            json!({
+                "text": trigger.text,
+                "conversation_id": trigger.conversation_id,
+                "requester_id": trigger.requester_id,
+                "requester_name": trigger.requester_name,
+                "member_id": trigger.requester_id,
+                "message_id": trigger.message_id,
+                "source": "im",
+                "agent_user_id": trigger.agent_user_id,
+            }),
+        )
+    } else {
+        (
+            format!(
+                "{}/api/triggers",
+                state.config.orchestrator_url.trim_end_matches('/')
+            ),
+            serde_json::to_value(&trigger).unwrap_or(json!({})),
+        )
+    };
     let result = state
         .http
         .post(&url)
         .timeout(Duration::from_millis(
             state.config.trigger_timeout_ms.max(500),
         ))
-        .json(&trigger)
+        .json(&payload)
         .send()
         .await;
     let error = match result {
@@ -3136,9 +3169,15 @@ async fn dispatch_trigger(state: AppState, trigger: AgentTrigger) {
         Ok(resp) => {
             let status = resp.status();
             let detail = resp.text().await.unwrap_or_default();
-            Some(format!("orchestrator returned HTTP {status}: {detail}"))
+            Some(format!(
+                "{} returned HTTP {status}: {detail}",
+                if v3_mode { "agent-v3" } else { "orchestrator" }
+            ))
         }
-        Err(err) => Some(format!("orchestrator unreachable: {err}")),
+        Err(err) => Some(format!(
+            "{} unreachable: {err}",
+            if v3_mode { "agent-v3" } else { "orchestrator" }
+        )),
     };
     if let Some(reason) = error {
         eprintln!(
@@ -3232,7 +3271,79 @@ async fn deliver_feedback(state: &AppState, feedback: AgentFeedback) -> Result<S
     Ok(ack_id)
 }
 
+async fn v3_task_action(state: &AppState, action: &AgentAction) -> Response {
+    let Some(v3) = state.config.v3_url.as_deref() else {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": "agent-v3 is not enabled (V3_URL / TRIGGER_ENGINE=v3)"})),
+        )
+            .into_response();
+    };
+    let base = format!("{}/api/v3/tasks/{}", v3.trim_end_matches('/'), action.root_work_item_id);
+    let (path, body) = match action.action.as_str() {
+        "accept" | "reject" => (
+            format!("{base}/acceptance"),
+            json!({
+                "action": action.action,
+                "reason": action.text,
+                "actor": action.user_name,
+            }),
+        ),
+        "cancel" => (format!("{base}/control"), json!({"action": "cancel"})),
+        "approve" | "deny" => (
+            format!("{base}/permission"),
+            json!({
+                "decision": if action.action == "approve" { "approve" } else { "deny" },
+                "detail": action.text,
+            }),
+        ),
+        other => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok": false, "message": format!("unknown action `{other}`")})),
+            )
+                .into_response();
+        }
+    };
+    match state.http.post(&path).json(&body).send().await {
+        Ok(resp) => {
+            let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let value: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+            if status.is_success() {
+                let message = value
+                    .get("reply")
+                    .and_then(Value::as_str)
+                    .unwrap_or("操作已受理")
+                    .to_string();
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": value.get("changed").and_then(Value::as_bool).unwrap_or(true),
+                        "message": message,
+                    })),
+                )
+                    .into_response()
+            } else {
+                let message = value
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("agent-v3 action failed")
+                    .to_string();
+                (status, Json(json!({"ok": false, "message": message}))).into_response()
+            }
+        }
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"ok": false, "message": format!("agent-v3 unreachable: {err}")})),
+        )
+            .into_response(),
+    }
+}
+
 async fn agent_action(State(state): State<AppState>, Json(action): Json<AgentAction>) -> Response {
+    if action.root_work_item_id.starts_with("v3t_") {
+        return v3_task_action(&state, &action).await;
+    }
     let url = format!(
         "{}/api/actions",
         state.config.orchestrator_url.trim_end_matches('/')
@@ -4705,5 +4816,88 @@ mod tests {
         let router2 = app(reloaded);
         let (_, audit2) = request_json(&router2, "GET", "/api/audit?limit=50", None).await;
         assert!(audit2["events"].as_array().unwrap().iter().any(|e| e["action"] == "project.created"));
+    }
+
+    #[tokio::test]
+    async fn v3_engine_routes_triggers_and_card_actions_to_agent_v3() {
+        use std::sync::{Arc, Mutex as StdMutex};
+        let captured: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let actions: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let (cap, act) = (captured.clone(), actions.clone());
+        let mock = Router::new()
+            .route("/api/v3/triggers", post(move |Json(body): Json<Value>| {
+                let cap = cap.clone();
+                async move {
+                    cap.lock().unwrap().push(body);
+                    Json(json!({"decision": "dispatch", "task_id": "v3t_demo", "reply": "已创建任务"}))
+                }
+            }))
+            .route("/api/v3/tasks/{id}/acceptance", post(move |Path(id): Path<String>, Json(body): Json<Value>| {
+                let act = act.clone();
+                async move {
+                    act.lock().unwrap().push(json!({"endpoint": "acceptance", "id": id, "body": body}));
+                    Json(json!({"changed": true, "reply": "已验收通过任务"}))
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { let _ = axum::serve(listener, mock).await; });
+        let mut cfg = Config::for_tests();
+        cfg.v3_url = Some(format!("http://{addr}"));
+        let state = AppState::build(
+            cfg,
+            std::env::temp_dir().join(format!("im-test-v3-{}", new_id("t"))),
+            PersistedState::seeded(),
+        );
+
+        let trigger = AgentTrigger {
+            trigger_id: new_id("tg"),
+            source: "im".into(),
+            conversation_id: "c_agent".into(),
+            conversation_kind: ConversationKind::Direct,
+            message_id: "m_v3_1".into(),
+            requester_id: "u_me".into(),
+            requester_name: "你".into(),
+            text: "写一份项目周报".into(),
+            created_at: now_iso(),
+            history: vec![],
+            agent: None,
+            agent_user_id: Some("u_agent".into()),
+            agent_instructions: None,
+            attachments: vec![],
+        };
+        dispatch_trigger(state.clone(), trigger).await;
+        let sent = captured.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["text"], "写一份项目周报");
+        assert_eq!(sent[0]["conversation_id"], "c_agent");
+        assert_eq!(sent[0]["message_id"], "m_v3_1");
+        assert_eq!(sent[0]["requester_id"], "u_me");
+        assert_eq!(sent[0]["agent_user_id"], "u_agent");
+        assert_eq!(sent[0]["source"], "im");
+
+        let router = app(state);
+        let (status, resp) = request_json(
+            &router,
+            "POST",
+            "/api/agent/actions",
+            Some(json!({
+                "root_work_item_id": "v3t_demo",
+                "action": "accept",
+                "user_id": "u_me",
+                "user_name": "你",
+                "text": null
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "resp={resp}");
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["message"], "已验收通过任务");
+        let logged = actions.lock().unwrap().clone();
+        assert_eq!(logged.len(), 1);
+        assert_eq!(logged[0]["endpoint"], "acceptance");
+        assert_eq!(logged[0]["id"], "v3t_demo");
+        assert_eq!(logged[0]["body"]["action"], "accept");
+        assert_eq!(logged[0]["body"]["actor"], "你");
     }
 }

@@ -1,7 +1,7 @@
 # Super Agent 3.0 实验版：Router / Worker / Context Service（无 DAG）
 
 > 分支：`feat/router-worker-context-v3`（worktree 开发，基于 `master` 的 2.0 文档/代码）
-> 定位：验证新架构的**独立垂直切片**，与 v2 并存、可对比；尚未替换生产 IM/Admin 接入。
+> 定位：Router/Worker/任务树/Context Service 新架构实现，默认 mock 可完整回归；通过 `start-all.ps1 -Engine v3`（或 `V3_URL`）接入 IM，通过 `TRIGGER_ENGINE=v2|v3` 与 v2 切换。**怎么用见 [USER-GUIDE.md](USER-GUIDE.md)**。
 
 ## 为什么有 3.0
 
@@ -27,23 +27,31 @@
 | 组件 | 端口 | 说明 |
 |---|---|---|
 | `projects/context-service` | `:8091` | 上下文服务：`POST /api/context/pack|read|search|write`、`GET /api/context/node|metrics`；资源森林 + 任务工作记忆（journal+snapshot）；只读投影 im/agent-v3/experience/orchestrator |
-| `projects/agent-v3` | `:8092` | Router/Worker/Task Tree：`/api/v3/triggers`、`/api/v3/tasks`、`/api/v3/tasks/{id}`、`/spawn`、`/report`、`/api/v3/metrics`；`mock` 或 `acp` executor；无 planner/DAG |
+| `projects/agent-v3` | `:8092` | Router/Worker/Task Tree：`/api/v3/triggers`、`/tasks`、`/status`、`/messages`、`/control`、`/acceptance`、`/permission`、`/direct`、`/spawn`、`/report`、`/events`(SSE)、`/audit`、`/metrics`；确定性绑定 + Inbox + Status Responder + 验收/返工/权限 + 直连 lane；`mock` 或 `acp` executor；IM 反馈/产物上传/经验采集可选接入 |
 | `scripts/sa_v3.py` | — | 供 ACP Worker 通过 shell 调用上下文/任务工具的 CLI（与未来 MCP 工具同参） |
 | `skills/superagent-context/SKILL.md` | — | 配套 Skill：黄金规则、场景→最短调用、预算、写回/etag、不可做 |
-| `scripts/start-v3.ps1` / `stop-v3.ps1` | — | 启动/停止 v3 两个服务（可与 v2 栈 8081..8089 共存） |
+| `scripts/start-v3.ps1` / `stop-v3.ps1` | — | 启动/停止 v3 两个服务（可与 v2 栈 8081..8089 共存）；`start-all.ps1 -Engine v3` 可整套启动并让 IM 走 v3 |
+| `im-service`（本分支） | `:8081` | 新增 `V3_URL` / `TRIGGER_ENGINE=v3`：消息触发转发到 v3，卡片 accept/reject/cancel 动作转发到 v3 对应接口 |
+| `admin-console`（本分支） | `:8088` | 新增「v3 任务与事件」页：任务/子任务/Inbox/验收/权限/产物、指标、审计、操作按钮、追加消息、直连会话；`/api/v3/*` 代理 |
 | `scripts/compare_v3.py` | — | 自动起 v2 确定性栈 + v3 服务，跑同一组场景，输出对比结果 |
 
 ### 测试
 
 ```powershell
-cargo test -p context-service   # 3 passed：pack 最短路径、read/write/etag/persistence/search、只读拒绝
-cargo test -p agent-v3          # 2 passed：router reply/clarify + research 任务树（1 根+3 子、5 次 worker run）；spawn/report+持久化
+cargo test -p context-service   # 3 passed：pack（含 active_tasks/inbox）、read/write/etag/persistence/search、只读拒绝
+cargo test -p agent-v3          # 11 passed：任务树、绑定/Inbox/状态、澄清、needs_input、验收返工、多任务消歧/扇出、取消竞态/确认重开、权限、IM 反馈/产物/经验/直连/SSE/审计
+cargo test -p im-service        # 17 passed：含 v3 触发转发与卡片动作转发测试
+cargo test -p admin-console     # 代理与控制台
 ```
 
 ## 运行
 
+完整启动与使用方法见 **[USER-GUIDE.md](USER-GUIDE.md)**。最短路径：
+
 ```powershell
-# 启动 v3 服务（默认 mock executor，确定性，无 LLM）
+# 整套栈 + IM 消息走 v3（确定性 mock executor）
+pwsh scripts/start-all.ps1 -Engine v3 -Deterministic
+# 或只启动 v3 服务（默认 mock executor，确定性，无 LLM）
 pwsh scripts/start-v3.ps1
 # 打开演示台（可视化看任务树 / Context Pack / 指标）
 # http://127.0.0.1:8092/demo
@@ -89,11 +97,14 @@ python scripts/compare_v3.py
 ## 当前边界（诚实说明）
 
 - 对比默认使用确定性 mock 执行器（v2 的 `-Deterministic` mock agent 与 v3 的 mock router/worker），**证明的是架构行为差异与可运行性**，不代表真实 LLM 下的成功率/耗时。
-- `agent-v3` 的 `V3_EXECUTOR=acp` 已实现桥接调用（`/api/acp/runs`、新会话）、Worker prompt 和 JSON 报告解析，但尚未做真实模型实机验证。
-- v3 尚未接入 im-service 触发/卡片、Mattermost 插件、Admin Console 页面、经验自动采集；`agent-v3`/`context-service` 独立运行。
-- 权限 token、作用域细粒度校验、artifact provider、跨项目子任务扩权限制尚未实现；当前服务只绑定 `127.0.0.1`。
+- `V3_EXECUTOR=acp` 已通过真实 acp-bridge + `scripts/mock-acp-agent.mjs` 协议链路验证（Worker 产出文件、上传 artifact、经验采集、直连持久会话 resume）；**尚未用真实 LLM agent（需要本机 opencode/codex/doubao 等）做质量/时延评测**。
+- 已接入：im-service 触发与卡片动作转发（WebUI 私聊/群 @）、Admin Console v3 页面、artifact 上传、experience draft 采集、SSE 事件流、审计日志。**未接** Mattermost/飞书宿主插件；Mattermost 需要宿主侧转发到 im-service/agent-v3。
+- 权限：任务级 `needs_permission` + 人工 approve/deny 重跑已实现；ACP 进程内挂起式交互审批未改 bridge（直连 ACP lane 默认不自动批准权限）。
+- 未做：多数字员工互触发防循环、预算/并发队列限流、细粒度权限 token/作用域；v3 默认只绑定 `127.0.0.1`。
 - v2 代码路径保留在分支内未删（用于对比与回退）。
 
 **交互设计全集（合并版，单文件自包含）**：见 [INTERACTION-FULL.md](INTERACTION-FULL.md)（9 个模型 + 决策变量/建议默认 + 任务绑定与直连 + 场景全景表 + Q1–Q90 问题库）。
 
-**实现现状核查（对照 9 个交互模型/Q1–Q90 的缺口矩阵）**：见 [IMPLEMENTATION-STATUS.md](IMPLEMENTATION-STATUS.md)。
+**使用指南（启动/IM/Admin/API/配置/排错）**：见 [USER-GUIDE.md](USER-GUIDE.md)。
+
+**实现现状核查（对照 9 个交互模型/Q1–Q90 的支持矩阵与仍未完成项）**：见 [IMPLEMENTATION-STATUS.md](IMPLEMENTATION-STATUS.md)。

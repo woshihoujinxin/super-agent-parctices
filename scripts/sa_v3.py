@@ -12,7 +12,7 @@ Commands:
   search --query TEXT [--types experience,memory] [--limit N]
   write  --uri URI --content TEXT [--mode append|put] [--etag ETAG]
   spawn  --goal TEXT [--title T] [--acceptance A]
-  report --status done|needs_input|blocked|waiting_children|failed --summary TEXT [--artifact PATH ...]
+  report --status done|needs_input|needs_permission|blocked|waiting_children|failed --summary TEXT [--permission-action ACTION] [--artifact PATH ...]
 """
 import argparse, json, os, sys, urllib.request, urllib.error
 
@@ -56,7 +56,7 @@ def main():
 
     ssp = sub.add_parser("spawn"); ssp.add_argument("--goal", required=True); ssp.add_argument("--title"); ssp.add_argument("--acceptance"); ssp.add_argument("--task", default=TASK)
 
-    srep = sub.add_parser("report"); srep.add_argument("--status", required=True); srep.add_argument("--summary", default=""); srep.add_argument("--artifact", action="append", default=[]); srep.add_argument("--task", default=TASK); srep.add_argument("--question")
+    srep = sub.add_parser("report"); srep.add_argument("--status", required=True); srep.add_argument("--summary", default=""); srep.add_argument("--permission-action", default=None); srep.add_argument("--artifact", action="append", default=[]); srep.add_argument("--task", default=TASK); srep.add_argument("--question")
 
     a = p.parse_args()
     if a.cmd == "pack":
@@ -85,7 +85,7 @@ def main():
         emit(*call("POST", f"{V3}/api/v3/tasks/{a.task}/spawn", body))
     elif a.cmd == "report":
         if not a.task: emit(400, {"error": "--task or SA_TASK_ID is required"})
-        body = {"status": a.status, "summary": a.summary, "artifacts": a.artifact}
+        body = {"status": a.status, "summary": a.summary, "artifacts": a.artifact, "permission_action": a.permission_action}
         if a.question: body["question"] = a.question
         emit(*call("POST", f"{V3}/api/v3/tasks/{a.task}/report", body))
 

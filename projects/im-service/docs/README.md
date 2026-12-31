@@ -63,3 +63,8 @@ cargo test -p im-service
 ```
 
 9 个单测：bootstrap 种子数据 + `/` 返回 SPA；内置触发规则；Feedback 新建与原地更新；单聊去重；卡片详情 history 渲染；持久化/备份回退/删除快照后 `journal.jsonl` 重放恢复消息；注册人类/Agent + 群成员增删 + 自定义 Agent 反馈归属；多 Agent mention 解析/路由与 `@` 人类不触发；Agent 人设 PATCH + CSV 批量导入（跳过重复/无效行）。
+
+
+## v3 路由（本分支新增）
+
+- `V3_URL`（或 `TRIGGER_ENGINE=v3`，默认 `http://127.0.0.1:8092`）：设置后消息触发转发到 agent-v3 `/api/v3/triggers`（带 `message_id/conversation_id/requester/agent_user_id/source`）；`/api/agent/actions` 中 `v3t_` 任务 id 的 accept/reject/cancel/approve/deny 转发到 agent-v3 对应接口。不设置时保持 v2 orchestrator 行为。

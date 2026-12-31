@@ -17,6 +17,8 @@ param(
   [string]$Executor = "mock",
   [string]$Agent = "opencode",
   [int]$MockDelayMs = 30,
+  # Optional: push IM replies/cards back to im-service :8081 (requires im-service TRIGGER_ENGINE=v3 / V3_URL)
+  [string]$ImUrl = "",
   [switch]$NoBuild
 )
 $ErrorActionPreference = "Stop"
@@ -62,6 +64,9 @@ $services = @(
       V3_EXECUTOR = $Executor
       V3_AGENT = $Agent
       V3_MOCK_DELAY_MS = "$MockDelayMs"
+      ARTIFACT_URL = "http://127.0.0.1:8084"
+      EXPERIENCE_URL = "http://127.0.0.1:8089"
+      IM_URL = $ImUrl
     }
   }
 )

@@ -22,6 +22,9 @@
 | `POST /api/v3/tasks/{id}/control` | `{action: cancel\|retry\|steer\|pause, text?, message_id?}` |
 | `POST /api/v3/tasks/{id}/acceptance` | `{action: accept\|reject, reason?, actor?}`；reject 必填 reason，写入 Inbox 返工（上限 5） |
 | `POST /api/v3/tasks/{id}/permission` | `{decision: approve\|deny, detail?}` |
+| `POST /api/v3/tasks/{id}/direct` | `{message, auto_approve_permissions?}` 可选直连 lane：`acp` 复用/恢复任务持久 ACP 会话，`mock` 确定性回复 |
+| `GET /api/v3/events?task_id=&conversation_id=` | SSE 事件流（任务状态、审计、反馈；`text/event-stream`） |
+| `GET /api/v3/audit?task_id=&action=&limit=` | 审计事件（`audit.jsonl` 持久化 + 启动回放） |
 | `POST /api/v3/tasks/{id}/spawn` | Worker 工具：`{goal, title?, acceptance?, constraints?}` → 新建子任务（返回 `child_task_id`；受深度 4 与 `V3_MAX_CHILDREN` 限制） |
 | `POST /api/v3/tasks/{id}/report` | Worker 工具：`{status: done\|needs_input\|needs_permission\|blocked\|waiting_children\|failed, summary?, artifacts?, checks?, question?, permission_action?}` |
 | `GET /api/v3/metrics` | 调用计数（triggers/router_replies/router_clarifies/dispatches/followups/status_queries/controls/worker_runs/worker_failures/children_spawned/context_calls/prompt_chars/pack_chars/total_latency_ms/accepted/rejected）与任务统计 |
@@ -33,7 +36,14 @@
 
 ## 配置
 
-`V3_BIND`(127.0.0.1:8092)、`V3_DATA_DIR`、`V3_WORKSPACE_ROOT`、`CONTEXT_URL`(http://127.0.0.1:8091)、`BRIDGE_URL`(http://127.0.0.1:8086)、`V3_EXECUTOR`(mock|acp)、`V3_AGENT`(opencode)、`V3_MAX_ATTEMPTS`(2)、`V3_MOCK_DELAY_MS`(30)、`V3_RETRY_DELAY_MS`(120)、`V3_STICKY_TTL_MS`(20min)、`V3_PENDING_TTL_MS`(10min)、`V3_RECENT_TASK_MS`(30min)、`V3_MAX_CHILDREN`(8)。
+`V3_BIND`(127.0.0.1:8092)、`V3_DATA_DIR`、`V3_WORKSPACE_ROOT`、`CONTEXT_URL`(http://127.0.0.1:8091)、`BRIDGE_URL`(http://127.0.0.1:8086)、`V3_EXECUTOR`(mock|acp)、`V3_AGENT`(opencode)、`V3_MAX_ATTEMPTS`(2)、`V3_MOCK_DELAY_MS`(30)、`V3_RETRY_DELAY_MS`(120)、`V3_STICKY_TTL_MS`(20min)、`V3_PENDING_TTL_MS`(10min)、`V3_RECENT_TASK_MS`(30min)、`V3_MAX_CHILDREN`(8)、`IM_URL`(空=不推 IM)、`ARTIFACT_URL`(空=不上传产物)、`EXPERIENCE_URL`(空=不采集经验)、`V3_DIRECT_AUTO_APPROVE`(false)。
+
+## 外部集成（配置对应环境变量后生效）
+
+- `IM_URL`：把 reply/clarify/followup/status_query/control 以及 Work 卡、Delivery 卡（pending/待验收/accepted）、Confirm 卡（澄清/needs_input/权限/确认重开）推送到 im-service `/internal/agent/events`，发送者用 `agent_user_id`。
+- `ARTIFACT_URL`：任务完成/待验收时上传 `result.artifacts`（工作区文件或 mock 摘要）到 artifact-service，元数据存 `Task.artifact_metas` 并显示在 Delivery 卡；`GET /tasks/{id}` 可读。
+- `EXPERIENCE_URL`：根任务终态（done/failed/cancelled）自动 POST `/api/experience/capture`（v2 兼容 root 结构 → draft 经验，走发布门禁）。
+- 审计：`audit.jsonl` + `/api/v3/audit`；SSE：`/api/v3/events`；直连：`/direct`（见 `docs/versions/3.0/USER-GUIDE.md`）。
 
 ## 交互语义（mock 已验证）
 
@@ -45,7 +55,7 @@
 ## 运行/测试
 
 ```powershell
-cargo test -p agent-v3                # 10 tests：任务树/spawn/report、followup/status/thread/sticky/幂等/Inbox、运行中追加续跑、澄清回答、needs_input、human 验收返工、多任务消歧与扇出、取消竞态与确认重开、权限请求
+cargo test -p agent-v3                # 11 tests：任务树/spawn/report、followup/status/thread/sticky/幂等/Inbox、运行中追加续跑、澄清回答、needs_input、human 验收返工、多任务消歧与扇出、取消竞态与确认重开、权限请求、IM反馈/产物/经验/直连/SSE/审计
 pwsh scripts/start-v3.ps1             # 启动 context-service:8091 + agent-v3:8092（与 v2 栈 8081..8089 共存）
 python scripts/compare_v3.py          # 需要 8081..8089/8091/8092 空闲；对比 v2 vs v3 并生成报告
 ```

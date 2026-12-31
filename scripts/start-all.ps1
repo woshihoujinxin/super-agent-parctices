@@ -33,6 +33,11 @@ param(
   [switch]$NoBuild,
   [int]$StepDelayMs = 700,
   [switch]$Deterministic,
+  # Which execution architecture handles IM messages:
+  #   v2 = Planner + DAG (agent-orchestrator :8082, default)
+  #   v3 = Router/Worker + Task Tree + Context Service (agent-v3 :8092 + context-service :8091)
+  [ValidateSet("v2", "v3")]
+  [string]$Engine = "v2",
   # Restore persisted data from a previous backup before starting:
   #   -RestoreBackup latest      # newest timestamped backup under .run/backups
   #   -RestoreBackup <dir>       # specific backup directory
@@ -53,7 +58,10 @@ $defaultDataDirs = @(
   "projects/experience-service/artifacts/data",
   "projects/acp-bridge/artifacts/data",
   "projects/acp-gateway/artifacts/data",
-  "projects/acp-gateway/artifacts/workspaces"
+  "projects/acp-gateway/artifacts/workspaces",
+  "projects/context-service/artifacts/data",
+  "projects/agent-v3/artifacts/data",
+  "projects/agent-v3/artifacts/workspaces"
 )
 $dataBase = if ($DataRoot) {
   if ([System.IO.Path]::IsPathRooted($DataRoot)) { $DataRoot } else { Join-Path $root $DataRoot }
@@ -255,6 +263,9 @@ $dWorkspaces = Get-DataPath "projects/acp-gateway/artifacts/workspaces"
 $dOrch = Get-DataPath "projects/agent-orchestrator/artifacts/data"
 $dIm = Get-DataPath "projects/im-service/artifacts/data"
 $dExperience = Get-DataPath "projects/experience-service/artifacts/data"
+$dCtx = Get-DataPath "projects/context-service/artifacts/data"
+$dV3 = Get-DataPath "projects/agent-v3/artifacts/data"
+$dV3Ws = Get-DataPath "projects/agent-v3/artifacts/workspaces"
 if ($DataRoot) { Write-Host "[start-all] isolated data root: $dataBase (production data untouched)" }
 $services = @(
   @{
@@ -320,6 +331,8 @@ $services = @(
       IM_DATA_DIR = $dIm
       ORCHESTRATOR_URL = "http://127.0.0.1:8082"
       IM_TRIGGER_TIMEOUT_MS = "180000"
+      V3_URL = if ($Engine -eq "v3") { "http://127.0.0.1:8092" } else { "" }
+      TRIGGER_ENGINE = $Engine
     }
   },
   @{
@@ -334,10 +347,46 @@ $services = @(
       BRIDGE_URL = "http://127.0.0.1:8086"
       WORKITEM_URL = "http://127.0.0.1:8087"
       EXPERIENCE_URL = "http://127.0.0.1:8089"
+      V3_URL = "http://127.0.0.1:8092"
       ADMIN_CONSOLE_TOKEN = if ($env:ADMIN_CONSOLE_TOKEN) { $env:ADMIN_CONSOLE_TOKEN } else { "" }
     }
   }
 )
+if ($Engine -eq "v3") {
+  $v3Executor = if ($env:V3_EXECUTOR) { $env:V3_EXECUTOR } elseif ($Deterministic) { "mock" } else { "acp" }
+  $v3Agent = if ($env:V3_AGENT) { $env:V3_AGENT } elseif ($Deterministic) { "mock" } else { "opencode" }
+  $services += @(
+    @{
+      Name = "context-service"
+      Health = "http://127.0.0.1:8091/health"
+      Env = @{
+        CONTEXT_BIND = "127.0.0.1:8091"
+        CONTEXT_DATA_DIR = $dCtx
+        IM_SERVICE_URL = "http://127.0.0.1:8081"
+        TASK_SERVICE_URL = "http://127.0.0.1:8092"
+        ORCHESTRATOR_URL = "http://127.0.0.1:8082"
+        EXPERIENCE_URL = "http://127.0.0.1:8089"
+      }
+    },
+    @{
+      Name = "agent-v3"
+      Health = "http://127.0.0.1:8092/health"
+      Env = @{
+        V3_BIND = "127.0.0.1:8092"
+        V3_DATA_DIR = $dV3
+        V3_WORKSPACE_ROOT = $dV3Ws
+        CONTEXT_URL = "http://127.0.0.1:8091"
+        BRIDGE_URL = "http://127.0.0.1:8086"
+        IM_URL = "http://127.0.0.1:8081"
+        ARTIFACT_URL = "http://127.0.0.1:8084"
+        EXPERIENCE_URL = "http://127.0.0.1:8089"
+        V3_EXECUTOR = $v3Executor
+        V3_AGENT = $v3Agent
+        V3_MOCK_DELAY_MS = "30"
+      }
+    }
+  )
+}
 
 $started = @()
 foreach ($svc in $services) {
