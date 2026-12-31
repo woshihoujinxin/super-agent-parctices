@@ -1,115 +1,102 @@
 # 3.0 实现现状核查（对照 9 个交互模型 / Q1–Q90）
 
-> 核查日期：2026-12-31；对象：分支 `feat/router-worker-context-v3` 的 `projects/agent-v3`、`projects/context-service`、`scripts/sa_v3.py`、`skills/superagent-context/SKILL.md`、演示台 `/demo`。
-> 结论先行：**v3 目前仍是一个可运行的垂直切片 demo / 原型，不是完整实现。** 它把“Router 只路由、Worker 无状态自拆任务树、Context Service 最短路径、任务树替代 DAG”的**主干骨架**跑通了（mock 执行器 + 确定性场景），但交互模型 M4/M5/M6/M7 基本没实现，M0/M1/M2/M8 只有局部能力，也尚未接入 IM / Mattermost / Admin / 经验采集。
+> 更新日期：2026-12-31（第二轮补齐后）；对象：分支 `feat/router-worker-context-v3` 的 `projects/agent-v3`、`projects/context-service`、`scripts/sa_v3.py`、`skills/superagent-context/SKILL.md`、演示台 `/demo`。
+> 结论先行：**交互闭环（M0 的 API 入口幂等、M1–M6、M8 的取消/重开/并发）已在 mock executor 下补齐并通过单测 + 隔离实测；** v3 仍**未接入** im-service/Mattermost/Admin/artifact-service/经验采集，ACP executor 未做真实模型验证，M7 直连交互尚未实现。
 
 ---
 
 ## 1. 直接结论（Supported / Partial / Missing）
 
-| 交互模型 | 状态 | 已支持（真实存在） | 缺失（对照设计） |
+| 交互模型 | 状态 | 已支持（真实存在，已验证） | 仍缺失（对照设计） |
 |---|---|---|---|
-| **M0 入口守卫** | ❌ 大部分缺失 | 仅 `POST /api/v3/triggers` API 直入；`text` 非空校验 | 未接 im-service/Mattermost/飞书；无群聊 @ 过滤/未 @ 忽略；无 `message_id` 幂等；无停用/权限校验；无多 @/多数字员工；无数字员工互触发防循环；无附件/编辑撤回；无 thread 标识 |
-| **M1 直达应答** | 🟡 demo 局部 | mock Router 对固定问候/含糊短语返回 reply/clarify；ACP Router prompt 支持 `reply|clarify|dispatch` | 只覆盖极少数固定短语（如“你好”）；无身份/帮助/系统状态/越权拒绝；无快捷入口；未经真实 LLM 验证；未接 IM 回复 |
-| **M2 澄清填空** | 🟡 demo 局部 | mock 对固定含糊短语（“帮我处理一下”）返回 `clarify` 文本；Router ACP prompt 要求输出 clarify | 无 pending 存储/TTL；下一句回答不会被当作澄清答案合并进 dispatch；无建议选项/按钮；无多 pending/超时；无澄清放弃/改口处理 |
-| **M3 派发与任务树** | 🟡 核心原型通（mock） | `dispatch` 创建任务；`worker.start/continue` Pack；无状态每次新 run；Worker `task_spawn` 生成子任务、`waiting_children`、子任务终态自动唤醒父任务；`report`/`spawn` API；任务 JSON+journal 持久化；失败自动重试（仅显式 Failed）；最大深度 4；`task_view` 含 children；演示台任务树/Context Pack 预览 | 默认 mock executor（固定脚本：调研类固定拆 3 个子任务）；`V3_EXECUTOR=acp` 已写但**未实机验证**；无预算/超时/子任务数量/并发/成本上限（只有 depth=4）；无 acceptance 策略/交付合格判定；无 workitem 工单同步；无 artifact 上传/产物服务；无经验采集；无手动重试 API |
-| **M4 任务绑定与后续** | ❌ 未实现 | 无 | 无 `thread_root_id`/回复/引用绑定；无 sticky `last_task`；无 active_tasks；无 Router `followup/status_query/control` 决策；无 Task Inbox；无 Status Responder；无 cancel/steer/pause/retry 控制；无 done 后 reopen；无 failed/cancelled 后追加；无 `POST /api/v3/tasks/{id}/messages` |
-| **M5 人工介入与验收** | ❌ 基本未实现 | Task/Report 结构里有 `waiting_input` 状态与 `Report{status:needs_input}` 赋值；`question` 字段可存问题 | 无“回答并恢复任务”的 API/流程（waiting_input 任务会卡住）；无 `waiting_permission`/权限请求审批；无 acceptance auto/rule/human/accept/reject/rework；无返工上限/意见记录；无产物验收/预览/下载 |
-| **M6 多任务/多角色消歧** | ❌ 未实现 | 无 | Router Pack 不含 active_tasks；无任务消歧按钮 `[A][B][两个都加]`；无关键词/标题匹配绑定；无按用户隔离 sticky；无线程隔离；无多数字员工/多 bot 协作或扇出；无私聊/群权限隔离 |
-| **M7 直连交互** | ❌ 未实现 | 无（当前仅演示台 1.5s 轮询任务 API，不是直连/流式） | 无 Interactive Session Actor；无 bridge 持久 ACP 会话/WS/SSE；无 `session/prompt` 双向交互；无人工权限转发；无接管/退出交回/断线恢复；无并发限制与审计 |
-| **M8 异常/恢复/并发** | 🟡 部分基础 | 任务 JSON+journal+`.bak` 持久化，重启回放；`active` 集合防同一任务重入；失败重试（max_attempts）；Context 调用超时静默降级（pack 失败 worker 仍跑）；无法连接时返回错误；`/health`、`/api/v3/metrics` | 无 message_id/trigger 幂等；无取消/完成竞态处理；无 steer/取消；无权限 token/作用域（服务仅本机绑定）；无审计日志；无并发/队列/限流/超限反馈；无预算/费用；指标仅内存计数（重启清零）；无 Context 重试/缓存策略；无产物归属；无经验归因 |
+| **M0 入口守卫** | 🟡 API 层已支持，IM 层未接 | `POST /api/v3/triggers` 接受 `message_id`（同会话幂等，重复请求返回 `deduplicated:true` 与原响应）、`conversation_id`、`requester_id/member_id`、`thread_root_id`、`choice/choice_task_id`、`confirm_reopen`、`acceptance_policy`；任务绑定/路由前先做 pending 解析 | 未接 im-service/Mattermost/飞书；无群聊 @ 过滤/未 @ 忽略；无停用/权限校验；无多 @/多数字员工；无数字员工互触发防循环；无附件/编辑撤回；无统一入口回执发回 IM |
+| **M1 直达应答** | 🟡 mock 规则 + ACP prompt 路径 | Router 只做 `reply|clarify|dispatch`；问候/普通问题直达 reply；`router.route` Pack 带 `active_tasks`；ACP Router prompt 保持只路由 | mock 规则仍只覆盖固定短语；身份/帮助/越权拒绝等话术未完善；未经真实 LLM 验证 |
+| **M2 澄清填空** | ✅ mock 验证 | 需求澄清 `pending` 持久化（TTL `V3_PENDING_TTL_MS`）+ journal/Meta 回放；下一句回答合并进 dispatch（`clarified.from_pending`）；“算了/取消”放弃；新任务标记会丢弃旧 pending；重问刷新 TTL | 多 pending 并行、澄清超时提醒、建议选项仅对任务消歧提供；未接真实 LLM 澄清质量评估 |
+| **M3 派发与任务树** | 🟡 核心原型通（mock） | 无状态 `worker.start/continue` Pack；Worker `spawn/report` 工具；`waiting_children` + 子任务终态自动唤醒父任务；最大深度 4、`V3_MAX_CHILDREN` 子任务数上限；失败重试 `V3_MAX_ATTEMPTS`；任务 `inbox`、`acceptance_*`、`permission` 持久化；`acceptance_policy=auto|rule|human`（rule 检查失败按失败处理）；`GET /api/v3/tasks?conversation_id=&active=1` | mock executor 固定脚本；`V3_EXECUTOR=acp` 未实机验证；无预算/超时/费用上限；无 workitem 工单同步；无 artifact 上传；无经验采集；无并发队列上限 |
+| **M4 任务绑定与后续** | ✅ mock 验证 | 确定性 binder：显式 `v3t_…` > `thread_root_id`（含回复线程）> 标题/关键词唯一匹配 > 同用户 sticky（`V3_STICKY_TTL_MS`）> 唯一候选 > 多候选 clarify > Router。`status_query` 由 Status Responder 直接读任务树/进度/子任务/阻断项回答（不调 Worker）；`followup` 写入 Task Inbox（`queued`→`delivered`→`consumed`）；运行中追加不打断当前 run，结束后自动 `worker.continue` 消费；done 后同任务 reopen；`POST /api/v3/tasks/{id}/messages`、`GET /api/v3/tasks/{id}/status`、`POST /api/v3/tasks/{id}/control`（cancel/retry/steer/pause 提示）；failed/cancelled 后追加需确认重开 | 绑定依据未写入独立审计日志；sticky 仅同 sender、未按角色/线程分桶；`pause` 仅提示暂不支持；未接 IM 按钮/线程元数据透传 |
+| **M5 人工介入与验收** | 🟡 mock 验证，权限未接真实 ACP | `waiting_input`（`report status=needs_input` 或 mock 触发）→ 回答作为 `answer` 写入 Inbox 并立即恢复；`waiting_permission`（`report status=needs_permission` + `permission_action`）→ `POST /api/v3/tasks/{id}/permission`（approve/deny）恢复并写回指令；`acceptance_policy=human` → `waiting_acceptance`；`POST /api/v3/tasks/{id}/acceptance` accept/reject（必填原因，写入 Inbox 返工，返工上限 5，`rework_count` 记录）；验收/驳回计入指标 | 未接 acp-bridge 真实权限请求挂起/转发（ACP executor 仍自动批准）；无验收超时提醒；无产物预览/下载链接（mock 仅文件名）；无 Admin/IM 审批卡片 |
+| **M6 多任务/多角色消歧** | ✅ mock 验证 | `router.route` Pack 注入 `active_tasks`；多候选不猜，返回 `clarify kind=target` + 选项按钮（候选任务、`两个都加/都处理`、`都不是/新任务`）；`choice_task_id`/`choice=both|none` 确定性处理；`both` 扇出到候选任务并逐个写 Inbox；`none` 取消或按新任务处理；文本序号/标题关键词/“两个都…”也可解析 | 仅单数字员工；多数字员工/多 bot 协作与扇出、私聊/群跨频道权限隔离未做 |
+| **M7 直连交互** | ❌ 未实现 | 无（当前仅演示台 1.5s 轮询任务 API，不是直连/流式） | 无 Interactive Session Actor；无 bridge 持久 ACP 会话/WS/SSE；无 `session/prompt` 双向交互；无人工权限转发；无接管/退出交回/断线恢复 |
+| **M8 异常/恢复/并发** | 🟡 已补关键项 | 任务 JSON+journal+`.bak` 持久化（Task + Meta：sticky/pending/idempotency）；`active` 集合防同任务重入；取消后忽略在途 Worker outcome；取消时 best-effort 调用 bridge cancel；失败重试；`message_id` 幂等；`GET /api/v3/metrics` 增加 accepted/rejected/followups/status_queries/controls | 无权限 token/作用域（仅本机绑定）；无独立审计日志；指标仅内存（重启清零）；无显式限流/并发上限/预算；无 context 重试/缓存策略；重启后 running 任务不自动恢复调度 |
 
 ---
 
-## 2. 实测证据
+## 2. 新增/变更 API（本轮）
 
-### 2.1 代码扫描（agent-v3）
+| 方法/路径 | 说明 |
+|---|---|
+| `POST /api/v3/triggers` | 扩展 body：`message_id`、`thread_root_id`、`choice_task_id`、`choice`（`both|none|cancel`）、`confirm_reopen`、`acceptance_policy`（`auto|rule|human`）；返回 `decision` ∈ `reply|clarify|dispatch|status_query|followup|control|task_action` |
+| `GET /api/v3/tasks?conversation_id=&active=1` | 按会话/活跃状态过滤任务 |
+| `GET /api/v3/tasks/{id}/status` | Status Responder：`progress_pct`、`progress_summary`、`children{total,done,failed}`、`checks`、`artifacts`、`queued_inbox`、`blocking{kind,question}`、`next_actions`、任务树 |
+| `POST /api/v3/tasks/{id}/messages` | 直接向任务追加消息（`kind` 默认 `waiting_input→answer`，否则 `instruction`；支持 `message_id` 幂等、`confirm_reopen`） |
+| `POST /api/v3/tasks/{id}/control` | `cancel` / `retry` / `steer`（写 Inbox）/ `pause`（提示不支持） |
+| `POST /api/v3/tasks/{id}/acceptance` | `accept` / `reject`（`reason` 必填；返工上限 5） |
+| `POST /api/v3/tasks/{id}/permission` | `approve` / `deny`（可带 `detail`） |
+| `POST /api/v3/tasks/{id}/report` | 新增 `status=needs_permission` 与 `permission_action` |
 
-```
-routes: / | /demo | /health | /api/v3/triggers | /api/v3/tasks | /api/v3/tasks/{id}
-        | /api/v3/tasks/{id}/spawn | /api/v3/tasks/{id}/report | /api/v3/metrics
-关键字计数：followup=0 status_query=0 inbox=0 thread=0 sticky=0 active_tasks=0
-            waiting_permission=0 waiting_acceptance=0 rework=0 reject=0 steer=0 control=0
-            pending=1 acceptance=9（仅契约文本，无验收状态） im_url=0 IM_SERVICE=0 experience=0 capture=0
-```
+Context Service：`router.route` Pack 新增 `ctx://thread/{conversation_id}/active-tasks`（调 agent-v3 `/api/v3/tasks?conversation_id=` 投影任务列表与状态）；`worker.*` Pack 与 `read` 新增 `ctx://task/{id}/inbox`（只注入 `queued|delivered` 条目，不注入已 `consumed` 的旧条目）。
 
-`context-service`：已实现 `pack/read/search/write/node/metrics` 与工作记忆持久化；但**没有** `active_tasks`、`inbox`、任务线程消息、检索任务/线程（只 search 已发布经验 + 本地工作记忆）、权限 token/作用域、SSE/事件流。
+## 3. 实测证据
 
-### 2.2 隔离实测（临时端口 18091/18092，独立数据目录）
+### 3.1 单元/集成测试
 
-依次发送 5 条消息：
+- `cargo test -p agent-v3`：**10 tests 全部通过**（`0.69s`）
+  - 原有：Router reply/clarify + research 任务树（1 根 + 3 子、5 次 worker run）；spawn/report + 持久化。
+  - 新增 8 个：
+    - `followup_during_running_worker_is_queued_then_consumed_in_continue_run`：运行中追加 → Inbox `queued`、状态仍 `running` → 结束后自动 `worker.continue`（attempt=2）处理并 `consumed`；
+    - `followup_status_thread_sticky_idempotency_and_inbox`：`message_id` 幂等、Status Responder（不增加 worker_runs、不建任务）、线程绑定追加并 reopen、Inbox 消费、sticky 绑定；
+    - `clarification_answer_and_pending_requirement_flow`：pending 澄清回答合并进 dispatch、“算了”取消；
+    - `needs_input_flow_resumes_after_answer`：waiting_input → status blocking → 回答 immediate 恢复 → done；
+    - `human_acceptance_reject_rework_accept`：human 验收 → 驳回（缺 reason 400）→ rework_count=1 → accept → done；
+    - `multi_task_disambiguation_buttons_and_fanout`：两任务同会话、第三用户模糊追加 → clarify target 选项 [任务A][任务B][两个都加][都不是]；`choice_task_id` 只绑定选中任务；`choice=both` 扇出到两任务并消费；`none` 取消；
+    - `cancel_inflight_ignores_outcome_and_followup_requires_reopen_confirmation`：运行中取消后等待 450ms 状态仍 cancelled；对 cancelled 任务追加先返回 `confirm_reopen` 澄清，确认后同任务重开；`/messages`、`/status`、`/retry` 幂等；
+    - `permission_request_flow_via_report_endpoint`：report needs_permission → waiting_permission → deny → 继续执行并写回拒绝指令。
+- `cargo test -p context-service`：**3 tests 全部通过**（新增 `active_tasks` 注入与 inbox 只注入未消费条目、`ctx://task/{id}/inbox` 读取断言）。
 
-| 输入 | 当前实际结果 | 设计期望 |
-|---|---|---|
-| 帮我写个周报 | `dispatch` → 新任务 A | 新任务 A |
-| 帮我写个PPT | `dispatch` → 新任务 B | 新任务 B |
-| 周报进度如何 | **`dispatch` → 新任务 C（错误）** | `status_query(A)` 直接回进度，不建任务 |
-| 加一个风险章节 | **`dispatch` → 新任务 D（错误）** | `clarify` 按钮 [周报][PPT][两个都加] 或按 sticky 绑定 A |
-| 在周报里加一个风险章节 | **`dispatch` → 新任务 E（错误）** | `followup(A, instruction)` 写入 Inbox |
-| 结果 | 5 个独立根任务，无绑定/无 Inbox/无进度回答 | 2 个任务 + status/followup |
+### 3.2 隔离实测（临时端口 18091/18092 + 独立数据目录 `.run/live-v3-check/`）
 
-详细日志：本轮核查临时目录 `.run/check-v3/`（已隔离，不影响演示数据）。
+按原先失败的同类场景发送消息（会话 `c_live`）：
 
-### 2.3 已有测试/对比覆盖
+| 输入 | 实际结果 |
+|---|---|
+| 写一份项目周报 | `dispatch` → 任务 A（done） |
+| 写一个 PPT 大纲 | `dispatch` → 新任务 B（done，显式新任务标记） |
+| 周报进度如何 | `status_query` → 绑定 A，直接回进度，**不建任务、不调 Worker** |
+| 在周报里加一个风险章节 | `followup` → 绑定 A（reopen），Inbox `instruction` → `consumed`，结果包含追加内容 |
+| 在PPT里加一个结论页 | `followup` → 关键词匹配绑定 B，同一任务 |
+| 加一个总结（第三人 u9） | `clarify kind=target`，选项：[写一份项目周报][写一个 PPT 大纲][两个都加 / 都处理][都不是 / 新任务] |
+| 点击 `choice=both` | `followup fanout=true` 扇出到 A、B 两任务 |
+| 结果 | 会话内仍只有 **2 个任务**（此前 5 条消息变 5 个独立任务） |
+| 验收（human）| `waiting_acceptance` → reject(缺少风险章节) → 返工 `rework_count=1` → accept → `done/accepted` |
+| 待确认（needs_input）| “先确认格式再写一份新周报” → `waiting_input` → 回答“用 Markdown 两节即可” → `followup effective=immediate` → done（结果含回答） |
+| 实时 Context Pack | `router.route` entries kinds 含 `active_tasks`；`worker.continue` Pack 正常返回 |
 
-- `cargo test -p agent-v3`：2 tests（router reply/clarify + research 任务树；spawn/report + 持久化）——只覆盖 mock 主路径。
-- `cargo test -p context-service`：3 tests（pack 最短路径、memory write/etag/persistence/search、只读拒绝）。
-- `python scripts/compare_v3.py`：4 个确定性场景（reply/clarify/research/act）v2 vs v3 均通过；仅 mock，不验证真实 LLM。
-- 演示台 `/demo`：可触发固定按钮、看任务树和 worker.continue Pack、看指标；未覆盖任何 followup/clarify 回答/取消/验收/权限/直连交互。
+日志：`.run/live-v3-check/`（隔离目录，不影响演示/生产数据）。
 
----
+### 3.3 演示台
 
-## 3. 与生产集成现状
+`/demo` 已升级：任意消息输入框 + 发送；澄清/消歧选项按钮（`choice`/`choice_task_id`）；任务卡显示验收状态、权限请求、Inbox；按钮支持 接受/驳回/批准权限/拒绝权限/取消任务/重试；消息带 `message_id` 幂等；状态标签含 `waiting_permission` / `waiting_acceptance`。
+
+## 4. 仍未完成 / 与生产集成现状
 
 | 能力 | 状态 |
 |---|---|
-| im-service / Mattermost / 飞书 / H5 接入 | ❌ 未接：v3 是独立服务（8091/8092），im-service 仍只触发 v2 orchestrator（8082）；`start-all.ps1` 不启动 v3（需 `start-v3.ps1`） |
-| Admin Console 页面 | ❌ 未接：v3 只有内嵌 `/demo` 演示台，不在 Admin Console |
-| 经验库采集（experience-service） | ❌ 未接：experience sweeper 只采集 v2 `RootWork`；v3 任务终态不会进入经验库（context-service 只读检索已发布经验） |
-| artifact-service / 产物 | ❌ 未接：mock 只返回文件名；ACP 模式下 workspace 文件未上传 artifact-service，也无下载链接 |
-| workitem-service 工单/审计 | ❌ 未接 |
-| 验证/发布 | ⚠️ 仅 mock 确定性场景；ACP executor 未用真实模型验证；不能把演示效果当作生产效果 |
+| im-service / Mattermost / 飞书 / H5 接入（回执、按钮回调、thread/message_id 透传） | ❌ 未接：v3 是独立服务（8091/8092），im-service 仍只触发 v2 orchestrator（8082）；`start-all.ps1` 不启动 v3 |
+| ACP executor 实机验证（真实模型 + `sa_v3.py` 工具 + 报告解析 + 权限挂起） | ❌ 未验证：本轮全部证据来自 mock executor |
+| Admin Console 页面（v3 任务/Inbox/审批/验收/直连） | ❌ 未接：只有 `/demo` |
+| 经验库采集（v3 终态任务 → experience-service capture） | ❌ 未接：context-service 只读检索已发布经验 |
+| artifact-service 产物上传/下载 | ❌ 未接：mock 只返回文件名 |
+| workitem-service 工单/审计、独立审计日志、持久化指标 | ❌ 未接/未做 |
+| M7 直连交互 | ❌ 未实现（需要 bridge 持久 ACP 会话 + WS/SSE + Interactive Session Actor） |
+| 多数字员工/多 bot 协作、群权限隔离、预算/限流/并发队列 | ❌ 未做 |
 
----
+## 5. 建议下一步（按优先级）
 
-## 4. 这算 demo 还是可用版本？
-
-**目前是 demo / 技术原型**，可以证明：
-
-1. Router 只做 `reply/clarify/dispatch`（mock 规则 + ACP prompt 方案）可行；
-2. Worker 无状态（每次从 Context Pack 起步、工作记忆持久化）可行；
-3. Worker 自拆任务树 + `waiting_children` + 父任务 `worker.continue` 唤醒可行；
-4. Context Service 的 `pack/read/search/write` 资源森林 + 工作记忆可行；
-5. CLI + Skill + 演示台可观察结构，v2 vs v3 对比框架能跑。
-
-但它**还不能承接真实日常交互**：最关键的“后续消息绑定/进度查询/追加/消歧/验收/权限/IM 集成”基本未实现；默认 mock 执行器固定脚本；直连/交互模式完全没有。
-
----
-
-## 5. 补齐到“交互模型可用”的优先级清单
-
-### P0（不补就不能上线/不能替代 v2）
-
-1. **IM 入口与回执**：im-service 触发接入 v3（或 v3 兼容 `/api/triggers`），透传 `message_id`、`conversation_id`、`thread_root_id/reply_to`、sender、mention 列表、数字员工身份；幂等 + 停用/权限检查；回执发回原会话/卡片。
-2. **任务绑定与后续（M4/M6）**：`active_tasks` 注册表进 `router.route` Pack；确定性 binder（thread/显式/pending/sticky/唯一候选）；`POST /api/v3/tasks/{id}/messages` + Inbox（queued/consumed/幂等）；Status Responder（不调 Worker）；Router 扩展决策 `followup/status_query/control`；多候选澄清按钮与“两个都加”；cancel/steer/retry 控制。
-3. **人工介入/验收（M5）**：`waiting_input` 回答恢复 API；`waiting_permission` + 审批动作（对接 bridge 权限请求，不自动批准高风险）；acceptance auto/rule/human + accept/reject/rework（revision_note、返工上限、验收超时）。
-4. **澄清状态（M2）**：pending clarification 持久化/TTL/答案解析；需求澄清与任务消歧两类的 pending 区分（避免互串）。
-5. **真实执行与集成**：验证 `V3_EXECUTOR=acp`（open code/codex/doubao 等至少 1 个真实适配器，含工具调用 `sa_v3.py`、JSON 报告解析、工作区/产物上传 artifact-service）；v3 终态任务接 experience capture；任务/Workitem/审计写入。
-
-### P1（完整交互与可运营）
-
-6. 群聊/多数字员工/权限：多 @、数字员工互触发防循环、私聊/群/跨频道可见性、按用户 sticky、线程隔离。
-7. 健壮性：message_id 幂等、取消/完成竞态、并发/排队/限流、预算（时间/token/费用）、子任务节点/并发上限、Context 失败降级与重试、重启恢复测试。
-8. 可观测/审计/评测：审计日志（原始消息、绑定理由、Router 决策、Inbox 消费、审批/取消、接管）；持久化指标；E2E 测试矩阵覆盖 Q1–Q90 主路径；真实 LLM 灰度对比。
-9. 演示台升级或并入 Admin Console：显示 active tasks、Inbox、澄清按钮、错误/重试、Context 检索测试等。
-
-### P2（可选）
-
-10. **M7 直连交互**：bridge 持久 ACP 会话（`sessions` API、`session/cancel`、权限挂起、WS/SSE 事件流）+ Interactive Session Actor（接管/退出/交回/断线恢复/审计/并发限制）。
-11. 预算/多租户/细粒度策略等产物化能力。
-
----
+1. **接 IM 入口与回执**：im-service 触发转发/兼容 v3，透传 `message_id/thread_root_id/sender/mentions`，把 `reply/clarify` 选项与 `task` 状态渲染成 IM 卡片/按钮并回发原会话；加群 @ 守卫、停用/权限校验、数字员工互触发防循环。
+2. **真实 ACP 验证与集成**：跑通 `V3_EXECUTOR=acp` 至少 1 个适配器（工具 `sa_v3.py`、JSON 报告、`needs_input/needs_permission` 解析），并把 bridge 权限请求挂起转发到 `/permission`；后续接 artifact-service 上传与经验采集 capture。
+3. **可运营化**：审计日志（原始消息、绑定理由、Router 决策、Inbox 消费、审批/取消）、持久化指标、重启恢复 running 任务、并发/队列/预算上限、限流与上下文重试。
+4. **M7 直连（可选 lane）**：bridge 持久 ACP 会话 + `session/cancel` + 权限挂起 + WS/SSE 事件流；Interactive Session Actor（接管/退出/交回/断线恢复/并发限制/审计），默认不开放。
 
 ## 6. 一句话回答
 
-**没有。** v3 目前只实现了“Router/Worker/任务树/Context Service”的**主干原型**（M3 核心 + M1/M2 的 demo 片段 + M8 的基础持久化/重试），**交互设计里的 M4（绑定/后续/状态/控制）、M5（人工介入/验收）、M6（消歧/扇出）、M7（直连）基本都还没实现**，也尚未接入 IM/Admin/经验库。它是验证架构方向的可运行 demo，不是完整可用的 v3 产品；上面 P0/P1 是把它变成可用版本的最小补齐清单。
+**交互设计的主干（M1–M6 的绑定、Inbox、Status Responder、消歧/扇出、人工回答/验收/返工、取消/重开/幂等，以及 Context 的 `active_tasks`/`inbox`）已在 mock executor 下补齐并用 10+3 个测试与隔离实测验证；** 但 v3 还不是生产可替换版本：IM/Admin/经验/产物集成、ACP 实机验证和 M7 直连仍未完成，不能把 mock 通过当作真实模型或生产接入的证明。

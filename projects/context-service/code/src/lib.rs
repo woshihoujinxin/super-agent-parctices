@@ -438,6 +438,49 @@ async fn router_pack(state: &AppState, body: &PackBody) -> Result<Value, (Status
         ));
     }
 
+    // Active/recent tasks of this conversation (for Router context and deterministic binding hints).
+    if let Some(conv_id) = body.conversation_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(list) = state
+            .get_json(&format!(
+                "{}/api/v3/tasks?conversation_id={}",
+                state.config.task_url, conv_id
+            ))
+            .await
+        {
+            let tasks = list.get("tasks").and_then(Value::as_array).cloned().unwrap_or_default();
+            let active: Vec<&Value> = tasks
+                .iter()
+                .filter(|t| {
+                    matches!(
+                        t.get("state").and_then(Value::as_str).unwrap_or(""),
+                        "queued" | "running" | "waiting_children" | "waiting_input" | "waiting_permission" | "waiting_acceptance"
+                    )
+                })
+                .collect();
+            let mut lines = Vec::new();
+            for t in tasks.iter().take(8) {
+                let id = t.get("id").and_then(Value::as_str).unwrap_or("");
+                let title = t.get("title").and_then(Value::as_str).unwrap_or("");
+                let st = t.get("state").and_then(Value::as_str).unwrap_or("");
+                let summary = t
+                    .get("result")
+                    .and_then(|r| r.get("summary"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                lines.push(format!("- [{st}] {title} ({id}){}", if summary.is_empty() { String::new() } else { format!("：{}", truncate(summary, 80)) }));
+            }
+            if !lines.is_empty() {
+                entries.push(entry(
+                    &format!("ctx://thread/{conv_id}/active-tasks"),
+                    "active_tasks",
+                    &format!("本会话的任务（活跃 {} / 最近 {}）", active.len(), tasks.len()),
+                    &lines.join("\n"),
+                    "状态查询/追加/取消时优先按任务标题或线程绑定；多候选不明确时应澄清，不要猜",
+                ));
+            }
+        }
+    }
+
     if let Some(project_id) = body.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(proj) = load_project(state, project_id).await {
             entries.push(entry(
@@ -594,6 +637,33 @@ async fn worker_pack(
             &lines.join("\n"),
             "waiting_children 唤醒后先看哪些子任务完成/失败",
         ));
+    }
+
+    // Task inbox: queued/delivered follow-up instructions or answers for this run.
+    if let Some(inbox) = task.get("inbox").and_then(Value::as_array) {
+        let pending: Vec<&Value> = inbox
+            .iter()
+            .filter(|i| matches!(i.get("status").and_then(Value::as_str).unwrap_or(""), "queued" | "delivered"))
+            .collect();
+        if !pending.is_empty() {
+            let lines: Vec<String> = pending
+                .iter()
+                .map(|i| {
+                    format!(
+                        "- [{}] {}",
+                        i.get("kind").and_then(Value::as_str).unwrap_or("instruction"),
+                        truncate(i.get("text").and_then(Value::as_str).unwrap_or(""), 220)
+                    )
+                })
+                .collect();
+            entries.push(entry(
+                &format!("ctx://task/{task_id}/inbox"),
+                "inbox",
+                &format!("任务收件箱（{} 条待处理追加/回答）", pending.len()),
+                &lines.join("\n"),
+                "先逐条处理这些追加要求/回答，再完成本轮任务；处理后在 progress/evidence 写回结果",
+            ));
+        }
     }
 
     let thread_id = opt(&task, "conversation_id");
@@ -872,6 +942,7 @@ async fn read_task_node(
         json!({"uri": format!("{base}/notes"), "kind": "notes", "title": "笔记（可写）", "hint": "草稿/发现", "tokens": 120}),
         json!({"uri": format!("{base}/evidence"), "kind": "evidence", "title": "证据/验证（可写）", "hint": "检查结果/命令证据", "tokens": 120}),
         json!({"uri": format!("{base}/subtasks"), "kind": "subtasks", "title": "子任务", "hint": "任务树", "tokens": 160}),
+        json!({"uri": format!("{base}/inbox"), "kind": "inbox", "title": "任务收件箱", "hint": "待处理追加/回答", "tokens": 120}),
     ];
     match sub {
         "" => {
@@ -944,6 +1015,25 @@ async fn read_task_node(
                 &summary,
                 Some(json!({"children": kids})),
                 items,
+                vec![],
+                "trusted",
+            ));
+        }
+        "inbox" => {
+            let items = task.get("inbox").cloned().unwrap_or(json!([]));
+            let list = items.as_array().cloned().unwrap_or_default();
+            let pending = list
+                .iter()
+                .filter(|i| matches!(i.get("status").and_then(Value::as_str).unwrap_or(""), "queued" | "delivered"))
+                .count();
+            let summary = format!("共 {} 条，待处理 {} 条", list.len(), pending);
+            return Ok(node(
+                &format!("{base}/inbox"),
+                "inbox",
+                "任务收件箱",
+                &summary,
+                Some(json!({"items": items})),
+                vec![],
                 vec![],
                 "trusted",
             ));
@@ -1420,9 +1510,19 @@ mod tests {
             .route("/api/channel-bindings", get(|| async {
                 Json(json!({"channel_bindings": [{"id": "bind_1", "project_id": "proj_1", "provider": "mattermost", "external_channel_id": "chan_1", "label": "#sa"}]}))
             }))
+            .route("/api/v3/tasks", get(|| async {
+                Json(json!({"tasks": [
+                    {"id": "wi_test", "title": "调研 Rust Web 框架", "state": "running", "result": {"summary": "已拆分子任务"}},
+                    {"id": "wi_done", "title": "写周报", "state": "done", "result": {"summary": "周报已生成"}}
+                ]}))
+            }))
             .route("/api/v3/tasks/wi_test", get(|| async {
                 Json(json!({"task": {
                     "id": "wi_test",
+                    "inbox": [
+                        {"id": "inbox_1", "kind": "instruction", "text": "增加风险章节", "status": "queued", "created_at": "2026-01-01T00:00:00Z"},
+                        {"id": "inbox_0", "kind": "instruction", "text": "旧要求", "status": "consumed", "created_at": "2026-01-01T00:00:00Z"}
+                    ],
                     "title": "调研 Rust Web 框架",
                     "request_text": "帮我调研 Rust Web 框架并输出对比报告",
                     "conversation_id": "c_1",
@@ -1484,6 +1584,10 @@ mod tests {
         assert!(entries.iter().any(|e| e["uri"] == "ctx://org/org_default/members/u_me"));
         assert!(entries.iter().any(|e| e["uri"] == "ctx://agent/registry"));
         assert!(entries.iter().any(|e| e["uri"] == "ctx://system/policy"));
+        let active = entries.iter().find(|e| e["uri"] == "ctx://thread/c_1/active-tasks").expect("active_tasks entry");
+        assert_eq!(active["kind"], "active_tasks");
+        assert!(active["summary"].as_str().unwrap().contains("调研 Rust Web 框架"));
+        assert!(active["summary"].as_str().unwrap().contains("writing") == false);
         assert!(pack["write_scopes"].as_array().unwrap().is_empty());
         assert!(pack["token_estimate"].as_u64().unwrap() < 3000);
 
@@ -1501,6 +1605,10 @@ mod tests {
         assert!(uris.contains(&"ctx://task/wi_test/contract"));
         assert!(uris.contains(&"ctx://task/wi_test/progress"));
         assert!(uris.contains(&"ctx://task/wi_test/subtasks"));
+        assert!(uris.contains(&"ctx://task/wi_test/inbox"));
+        let inbox_entry = entries.iter().find(|e| e["uri"] == "ctx://task/wi_test/inbox").unwrap();
+        assert!(inbox_entry["summary"].as_str().unwrap().contains("增加风险章节"));
+        assert!(!inbox_entry["summary"].as_str().unwrap().contains("旧要求"), "consumed inbox items must not be injected");
         assert!(uris.contains(&"ctx://project/proj_1"));
         assert!(uris.contains(&"ctx://knowledge/experience/exp_1"));
         assert!(uris.contains(&"ctx://system/tools"));
@@ -1534,6 +1642,11 @@ mod tests {
         let children = task_node["children"].as_array().unwrap();
         assert!(children.iter().any(|c| c["uri"] == "ctx://task/wi_test/contract"));
         assert!(children.iter().any(|c| c["uri"] == "ctx://task/wi_test/progress"));
+        assert!(children.iter().any(|c| c["uri"] == "ctx://task/wi_test/inbox"));
+        let (status, inbox_node) = call(&router, "POST", "/api/context/read", Some(json!({"uri": "ctx://task/wi_test/inbox", "mode": "content"}))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(inbox_node["summary"].as_str().unwrap().contains("共 2 条，待处理 1 条"));
+        assert_eq!(inbox_node["content"]["items"].as_array().unwrap().len(), 2);
 
         // contract content
         let (_, contract) = call(&router, "POST", "/api/context/read", Some(json!({"uri": "ctx://task/wi_test/contract", "mode": "content"}))).await;

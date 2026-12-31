@@ -23,7 +23,7 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     routing::{get, post},
 };
@@ -34,6 +34,23 @@ use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use tower_http::cors::{Any, CorsLayer};
 
 const DEMO_HTML: &str = include_str!("../web/demo.html");
+
+fn sticky_key(conv: &str, sender: &str) -> String {
+    format!("{conv}|{sender}")
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn parse_iso_ms(iso: &str) -> u64 {
+    chrono::DateTime::parse_from_rfc3339(iso)
+        .map(|dt| dt.timestamp_millis().max(0) as u64)
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -48,6 +65,15 @@ pub struct Config {
     pub max_attempts: u32,
     pub mock_delay_ms: u64,
     pub retry_delay_ms: u64,
+    /// per (conversation, sender) last-addressed task TTL
+    pub sticky_ttl_ms: u64,
+    /// pending clarification TTL
+    pub pending_ttl_ms: u64,
+    /// recently finished tasks still considered follow-up candidates
+    pub recent_task_ms: u64,
+    pub max_children: usize,
+    /// optional experience-service base URL (terminal root capture)
+    pub experience_url: Option<String>,
 }
 
 impl Config {
@@ -82,6 +108,14 @@ impl Config {
             max_attempts: parse("V3_MAX_ATTEMPTS", 2).clamp(1, 5) as u32,
             mock_delay_ms: parse("V3_MOCK_DELAY_MS", 30),
             retry_delay_ms: parse("V3_RETRY_DELAY_MS", 120),
+            sticky_ttl_ms: parse("V3_STICKY_TTL_MS", 20 * 60 * 1000).clamp(10_000, 24 * 3600 * 1000),
+            pending_ttl_ms: parse("V3_PENDING_TTL_MS", 10 * 60 * 1000).clamp(10_000, 24 * 3600 * 1000),
+            recent_task_ms: parse("V3_RECENT_TASK_MS", 30 * 60 * 1000).clamp(10_000, 24 * 3600 * 1000),
+            max_children: parse("V3_MAX_CHILDREN", 8).clamp(1, 32) as usize,
+            experience_url: std::env::var("EXPERIENCE_URL")
+                .ok()
+                .map(|v| v.trim().trim_end_matches('/').to_string())
+                .filter(|v| !v.is_empty()),
         }
     }
 
@@ -97,6 +131,11 @@ impl Config {
             max_attempts: 2,
             mock_delay_ms: 0,
             retry_delay_ms: 10,
+            sticky_ttl_ms: 20 * 60 * 1000,
+            pending_ttl_ms: 10 * 60 * 1000,
+            recent_task_ms: 30 * 60 * 1000,
+            max_children: 8,
+            experience_url: None,
         }
     }
 }
@@ -130,6 +169,65 @@ pub struct TaskResult {
     pub artifacts: Vec<String>,
     #[serde(default)]
     pub checks: Vec<WorkerCheck>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct InboxItem {
+    pub id: String,
+    #[serde(default)]
+    pub message_id: Option<String>,
+    /// instruction | info | answer
+    pub kind: String,
+    pub text: String,
+    /// queued | delivered | consumed
+    #[serde(default = "default_inbox_queued")]
+    pub status: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub consumed_at: Option<String>,
+}
+
+fn default_inbox_queued() -> String {
+    "queued".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PermRequest {
+    pub id: String,
+    pub action: String,
+    #[serde(default)]
+    pub detail: String,
+    /// pending | approved | denied
+    pub status: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub decided_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StickyBinding {
+    pub task_id: String,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingClarify {
+    pub id: String,
+    /// requirement | target | confirm_reopen
+    pub kind: String,
+    pub conversation_id: String,
+    pub sender_id: String,
+    pub text: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub candidates: Vec<String>,
+    pub created_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+fn default_acceptance_policy() -> String {
+    "auto".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,6 +272,24 @@ pub struct Task {
     pub finished_at: Option<String>,
     #[serde(default)]
     pub duration_ms: Option<u64>,
+    /// IM thread/reply root associated with this task (for deterministic follow-up binding).
+    #[serde(default)]
+    pub thread_root_id: Option<String>,
+    /// Follow-up messages / answers waiting to be consumed by the next Worker run.
+    #[serde(default)]
+    pub inbox: Vec<InboxItem>,
+    /// auto | rule | human
+    #[serde(default = "default_acceptance_policy")]
+    pub acceptance_policy: String,
+    /// not_required | pending | accepted | rejected
+    #[serde(default)]
+    pub acceptance_state: String,
+    #[serde(default)]
+    pub rejection_reason: Option<String>,
+    #[serde(default)]
+    pub rework_count: u32,
+    #[serde(default)]
+    pub permission: Option<PermRequest>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -182,12 +298,24 @@ struct Persisted {
     tasks: HashMap<String, Task>,
     #[serde(default)]
     order: Vec<String>,
+    #[serde(default)]
+    stickies: HashMap<String, StickyBinding>,
+    #[serde(default)]
+    pendings: HashMap<String, PendingClarify>,
+    #[serde(default)]
+    idempotency: HashMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum JournalEvent {
     Task { task: Task },
+    Meta {
+        stickies: HashMap<String, StickyBinding>,
+        pendings: HashMap<String, PendingClarify>,
+        idempotency: HashMap<String, Value>,
+        order: Vec<String>,
+    },
 }
 
 #[derive(Debug, Default, Clone, Serialize)]
@@ -203,6 +331,11 @@ struct V3Metrics {
     prompt_chars: u64,
     pack_chars: u64,
     total_latency_ms: u64,
+    accepted: u64,
+    rejected: u64,
+    followups: u64,
+    status_queries: u64,
+    controls: u64,
 }
 
 #[derive(Clone)]
@@ -230,11 +363,20 @@ impl AppState {
         }
         if let Ok(text) = tokio::fs::read_to_string(data_dir.join("journal.jsonl")).await {
             for line in text.lines() {
-                if let Ok(JournalEvent::Task { task }) = serde_json::from_str::<JournalEvent>(line) {
-                    if !persisted.order.iter().any(|id| id == &task.id) {
-                        persisted.order.push(task.id.clone());
+                match serde_json::from_str::<JournalEvent>(line) {
+                    Ok(JournalEvent::Task { task }) => {
+                        if !persisted.order.iter().any(|id| id == &task.id) {
+                            persisted.order.push(task.id.clone());
+                        }
+                        persisted.tasks.insert(task.id.clone(), task);
                     }
-                    persisted.tasks.insert(task.id.clone(), task);
+                    Ok(JournalEvent::Meta { stickies, pendings, idempotency, order }) => {
+                        persisted.stickies = stickies;
+                        persisted.pendings = pendings;
+                        persisted.idempotency = idempotency;
+                        persisted.order = order;
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -307,6 +449,144 @@ impl AppState {
         };
         self.save_task(updated.clone()).await;
         Some(updated)
+    }
+
+    async fn save_meta(&self) {
+        let snapshot = {
+            let mut inner = self.inner.write().await;
+            // bound idempotency cache to last 500 keys (insertion order via a simple clone of keys)
+            if inner.idempotency.len() > 500 {
+                if let Some(first) = inner.idempotency.keys().next().cloned() {
+                    inner.idempotency.remove(&first);
+                }
+            }
+            inner.clone()
+        };
+        let _guard = self.persist_lock.lock().await;
+        let dir = &self.config.data_dir;
+        let _ = tokio::fs::create_dir_all(dir).await;
+        let event = JournalEvent::Meta {
+            stickies: snapshot.stickies.clone(),
+            pendings: snapshot.pendings.clone(),
+            idempotency: snapshot.idempotency.clone(),
+            order: snapshot.order.clone(),
+        };
+        if let Ok(line) = serde_json::to_string(&event) {
+            if let Ok(mut file) = tokio::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("journal.jsonl"))
+                .await
+            {
+                use tokio::io::AsyncWriteExt;
+                let mut bytes = line.into_bytes();
+                bytes.push(b'\n');
+                let _ = file.write_all(&bytes).await;
+                let _ = file.sync_data().await;
+            }
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&snapshot) {
+            let path = dir.join("state.json");
+            let tmp = dir.join("state.json.tmp");
+            if tokio::fs::write(&tmp, json).await.is_ok() {
+                let _ = tokio::fs::copy(&path, dir.join("state.json.bak")).await;
+                let _ = tokio::fs::rename(&tmp, &path).await;
+            }
+        }
+    }
+
+    async fn set_sticky(&self, conv: &str, sender: &str, task_id: &str) {
+        {
+            let mut inner = self.inner.write().await;
+            inner.stickies.insert(
+                sticky_key(conv, sender),
+                StickyBinding { task_id: task_id.to_string(), updated_at_ms: now_ms() },
+            );
+        }
+        self.save_meta().await;
+    }
+
+    async fn get_sticky_task(&self, conv: &str, sender: &str) -> Option<Task> {
+        let task_id = {
+            let inner = self.inner.read().await;
+            let binding = inner.stickies.get(&sticky_key(conv, sender))?.clone();
+            if now_ms().saturating_sub(binding.updated_at_ms) > self.config.sticky_ttl_ms {
+                return None;
+            }
+            binding.task_id
+        };
+        self.get_task(&task_id).await
+    }
+
+    async fn set_pending(&self, key: &str, pending: PendingClarify) {
+        {
+            let mut inner = self.inner.write().await;
+            inner.pendings.insert(key.to_string(), pending);
+        }
+        self.save_meta().await;
+    }
+
+    async fn get_pending(&self, key: &str) -> Option<PendingClarify> {
+        let inner = self.inner.read().await;
+        let p = inner.pendings.get(key)?.clone();
+        if now_ms() > p.expires_at_ms {
+            return None;
+        }
+        Some(p)
+    }
+
+    async fn clear_pending(&self, key: &str) -> Option<PendingClarify> {
+        let removed = {
+            let mut inner = self.inner.write().await;
+            inner.pendings.remove(key)
+        };
+        if removed.is_some() {
+            self.save_meta().await;
+        }
+        removed
+    }
+
+    async fn idempotent_get(&self, key: &str) -> Option<Value> {
+        self.inner.read().await.idempotency.get(key).cloned()
+    }
+
+    async fn idempotent_put(&self, key: String, value: Value) {
+        {
+            let mut inner = self.inner.write().await;
+            inner.idempotency.insert(key, value);
+        }
+        self.save_meta().await;
+    }
+
+    /// Active + recently finished tasks for a conversation (candidate set for binding/disambiguation).
+    async fn candidate_tasks(&self, conv: &str) -> Vec<Task> {
+        let now = now_ms();
+        let inner = self.inner.read().await;
+        let mut list: Vec<Task> = inner
+            .tasks
+            .values()
+            .filter(|t| t.conversation_id == conv)
+            .filter(|t| {
+                if is_active_state(&t.state) {
+                    return true;
+                }
+                let updated = parse_iso_ms(&t.updated_at);
+                now.saturating_sub(updated) <= self.config.recent_task_ms
+            })
+            .cloned()
+            .collect();
+        list.sort_by(|a, b| {
+            let a_active = is_active_state(&a.state) as u8;
+            let b_active = is_active_state(&b.state) as u8;
+            b_active
+                .cmp(&a_active)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        list
+    }
+
+    async fn active_tasks(&self, conv: &str) -> Vec<Task> {
+        self.candidate_tasks(conv).await.into_iter().filter(|t| is_active_state(&t.state)).collect()
     }
 
     fn schedule_task(&self, id: String) {
@@ -410,6 +690,11 @@ pub fn app(state: AppState) -> Router {
         .route("/api/v3/tasks/{id}", get(get_task_handler))
         .route("/api/v3/tasks/{id}/spawn", post(spawn_child_handler))
         .route("/api/v3/tasks/{id}/report", post(report_handler))
+        .route("/api/v3/tasks/{id}/messages", post(task_message_handler))
+        .route("/api/v3/tasks/{id}/status", get(task_status_handler))
+        .route("/api/v3/tasks/{id}/control", post(task_control_handler))
+        .route("/api/v3/tasks/{id}/acceptance", post(task_acceptance_handler))
+        .route("/api/v3/tasks/{id}/permission", post(task_permission_handler))
         .route("/api/v3/metrics", get(metrics_handler))
         .layer(cors)
         .with_state(state)
@@ -438,7 +723,7 @@ async fn metrics_handler(State(state): State<AppState>) -> Json<Value> {
     let failed = tasks.clone().filter(|t| t.state == "failed").count();
     let children = tasks.clone().filter(|t| t.parent_id.is_some()).count();
     let waiting = tasks
-        .filter(|t| matches!(t.state.as_str(), "queued" | "running" | "waiting_children" | "waiting_input"))
+        .filter(|t| is_active_state(t.state.as_str()))
         .count();
     Json(json!({
         "metrics": m,
@@ -447,15 +732,31 @@ async fn metrics_handler(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
-async fn list_tasks(State(state): State<AppState>) -> Json<Value> {
+async fn list_tasks(
+    State(state): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Json<Value> {
     let order = state.inner.read().await.order.clone();
+    let conversation = params.get("conversation_id").cloned().unwrap_or_default();
+    let active_only = params.get("active").map(|v| v == "1" || v == "true").unwrap_or(false);
     let mut tasks = Vec::new();
     for id in order.iter().rev() {
         if let Some(view) = state.task_view(id).await {
-            tasks.push(view["task"].clone());
+            let task = &view["task"];
+            if !conversation.is_empty() && task["conversation_id"].as_str() != Some(conversation.as_str()) {
+                continue;
+            }
+            if active_only && !is_active_state(task["state"].as_str().unwrap_or("")) {
+                continue;
+            }
+            tasks.push(task.clone());
         }
     }
     Json(json!({"tasks": tasks}))
+}
+
+fn is_active_state(state: &str) -> bool {
+    matches!(state, "queued" | "running" | "waiting_children" | "waiting_input" | "waiting_permission" | "waiting_acceptance")
 }
 
 async fn get_task_handler(
@@ -490,8 +791,9 @@ fn truncate(s: &str, max: usize) -> String {
 // Trigger -> Router (stateless, no decomposition) -> Task
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Clone)]
 struct TriggerBody {
+    #[serde(default)]
     text: String,
     #[serde(default)]
     conversation_id: Option<String>,
@@ -503,6 +805,24 @@ struct TriggerBody {
     project_id: Option<String>,
     #[serde(default)]
     member_id: Option<String>,
+    /// IM thread/reply root (deterministic task binding).
+    #[serde(default)]
+    thread_root_id: Option<String>,
+    /// IM message id (idempotency key + default thread root for new tasks).
+    #[serde(default)]
+    message_id: Option<String>,
+    /// Button/deterministic selection of a candidate task for a pending clarification.
+    #[serde(default)]
+    choice_task_id: Option<String>,
+    /// "both" | "none" | "cancel" for clarification buttons.
+    #[serde(default)]
+    choice: Option<String>,
+    /// Confirm reopening a failed/cancelled task for a follow-up.
+    #[serde(default)]
+    confirm_reopen: Option<bool>,
+    /// auto | rule | human
+    #[serde(default)]
+    acceptance_policy: Option<String>,
 }
 
 fn looks_like_greeting(text: &str) -> bool {
@@ -518,6 +838,301 @@ fn looks_vague(text: &str) -> bool {
         || t.chars().count() < 6
 }
 
+fn looks_status_query(text: &str) -> bool {
+    let t = text.trim();
+    ["进度", "状态", "怎么样了", "如何了", "完成了吗", "到哪了", "结果如何", "做好了没", "好了没", "进展如何", "进展怎么样", "目前进展", "现在进展", "项目进展", "汇报进展", "多久", "什么时候好", "什么情况"]
+        .iter()
+        .any(|k| t.contains(k))
+}
+
+fn looks_new_task(text: &str) -> bool {
+    let t = text.trim().to_lowercase();
+    ["再帮我", "再写", "再做", "另写", "另做", "另做一", "重新做一份", "重新做一版", "新做", "新任务", "另一个", "另一份", "再来一", "帮我写", "帮我做", "帮我调研", "帮我分析", "帮我查", "帮我整理", "帮我设计", "帮我实现", "帮我修复", "帮我生成", "帮我创建", "写个", "做个", "写一份", "写一个", "生成一", "生成一份", "新建", "创建", "设计一个", "实现一个", "整理一份", "调研", "开发"]
+        .iter()
+        .any(|k| t.contains(k))
+}
+
+fn control_action(text: &str) -> Option<&'static str> {
+    let t = text.trim();
+    if ["取消", "停止", "停掉", "别做了", "不用做了", "终止"].iter().any(|k| t.contains(k)) {
+        return Some("cancel");
+    }
+    if ["重试", "重新跑", "再试一次", "重跑"].iter().any(|k| t.contains(k)) {
+        return Some("retry");
+    }
+    if t.contains("暂停") {
+        return Some("pause");
+    }
+    if ["先别", "先不要", "改成先", "改方向", "优先做"].iter().any(|k| t.contains(k)) {
+        return Some("steer");
+    }
+    None
+}
+
+fn looks_followup_like(text: &str) -> bool {
+    let t = text.trim();
+    ["加", "改", "补", "删", "更新", "增加", "换成", "调整", "把", "顺便", "另外", "再给", "帮我", "先别", "重试", "取消", "停止"]
+        .iter()
+        .any(|k| t.contains(k))
+}
+
+/// Extract CJK bigrams + lowercase ASCII words for lightweight matching.
+fn match_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut ascii = String::new();
+    let mut cjk: Vec<char> = Vec::new();
+    let is_cjk = |c: char| matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF);
+    let flush_ascii = |buf: &mut String, out: &mut Vec<String>| {
+        if buf.len() >= 2 {
+            let w = buf.to_ascii_lowercase();
+            if !out.contains(&w) {
+                out.push(w);
+            }
+        }
+        buf.clear();
+    };
+    let flush_cjk = |buf: &mut Vec<char>, out: &mut Vec<String>| {
+        if buf.len() == 1 {
+            let s = buf[0].to_string();
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        } else {
+            for pair in buf.windows(2) {
+                let s: String = pair.iter().collect();
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+        buf.clear();
+    };
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() {
+            flush_cjk(&mut cjk, &mut out);
+            ascii.push(c);
+        } else if is_cjk(c) {
+            flush_ascii(&mut ascii, &mut out);
+            cjk.push(c);
+        } else {
+            flush_ascii(&mut ascii, &mut out);
+            flush_cjk(&mut cjk, &mut out);
+        }
+    }
+    flush_ascii(&mut ascii, &mut out);
+    flush_cjk(&mut cjk, &mut out);
+    out
+}
+
+fn score_task_match(text: &str, task: &Task) -> u32 {
+    let msg_tokens = match_tokens(text);
+    let title_tokens = match_tokens(&format!("{} {}", task.title, task.request_text));
+    let mut score = 0u32;
+    for tok in &msg_tokens {
+        if title_tokens.contains(tok) {
+            // CJK bigram or ascii word overlap; ignore very generic tokens
+            let generic = ["帮我", "一个", "一份", "这个", "那个", "进度", "如何", "怎么", "可以", "一下", "风险", "章节", "我写", "写个", "帮我写", "帮我做", "做个", "做一", "写一", "个周", "任务", "工作", "什么", "现在", "哪里", "多久", "结果", "状态", "预算", "结论"];
+            if !generic.contains(&tok.as_str()) {
+                score += if tok.is_ascii() { 2 } else { 1 };
+            }
+        }
+    }
+    score
+}
+
+fn extract_task_id(text: &str) -> Option<String> {
+    let idx = text.find("v3t_")?;
+    let rest = &text[idx..];
+    let id: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if id.len() > 4 && id.len() <= 40 { Some(id) } else { None }
+}
+
+async fn find_task_by_thread(state: &AppState, conv: &str, thread: &str) -> Option<Task> {
+    let inner = state.inner.read().await;
+    let mut matches: Vec<&Task> = inner
+        .tasks
+        .values()
+        .filter(|t| {
+            (t.conversation_id == conv || conv.is_empty())
+                && (t.id == thread || t.thread_root_id.as_deref() == Some(thread))
+        })
+        .collect();
+    matches.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    matches.into_iter().next().cloned()
+}
+
+fn simple_reply(text: &str) -> Value {
+    json!({"decision": "reply", "reply": text, "task": null})
+}
+
+fn task_status_json(task: &Task, all: &[Task]) -> Value {
+    let children: Vec<&Task> = all.iter().filter(|t| t.parent_id.as_deref() == Some(task.id.as_str())).collect();
+    let children_total = children.len();
+    let children_done = children.iter().filter(|t| t.state == "done").count();
+    let children_failed = children.iter().filter(|t| t.state == "failed" || t.state == "cancelled").count();
+    let result = task.result.as_ref();
+    let artifacts = result.map(|r| r.artifacts.clone()).unwrap_or_default();
+    let checks_total = result.map(|r| r.checks.len()).unwrap_or(0);
+    let checks_passed = result.map(|r| r.checks.iter().filter(|c| c.passed).count()).unwrap_or(0);
+    let queued_inbox = task.inbox.iter().filter(|i| i.status != "consumed").count();
+    let blocking = match task.state.as_str() {
+        "waiting_input" => json!({"kind": "needs_input", "question": result.map(|r| r.summary.clone()).unwrap_or_default()}),
+        "waiting_permission" => json!({"kind": "needs_permission", "question": task.permission.as_ref().map(|p| p.detail.clone()).unwrap_or_default()}),
+        "waiting_acceptance" => json!({"kind": "acceptance", "question": "等待验收：可接受或驳回并给出原因"}),
+        "waiting_children" => json!({"kind": "waiting_children", "question": format!("等待子任务完成 {children_done}/{children_total}")}),
+        _ => Value::Null,
+    };
+    let progress_pct = match task.state.as_str() {
+        "queued" => 5,
+        "done" => 100,
+        "failed" | "cancelled" => 100,
+        "waiting_acceptance" => 90,
+        "waiting_input" | "waiting_permission" => 60,
+        "waiting_children" => {
+            if children_total == 0 { 40 } else { 30 + (children_done * 50 / children_total.max(1)) as i64 }
+        }
+        "running" => 40,
+        _ => 0,
+    };
+    let next_actions = match task.state.as_str() {
+        "waiting_acceptance" => vec!["accept", "reject"],
+        "waiting_input" => vec!["answer"],
+        "waiting_permission" => vec!["approve", "deny"],
+        "failed" | "cancelled" => vec!["retry", "followup"],
+        "done" => vec!["followup", "reopen"],
+        _ => vec!["status", "cancel", "followup"],
+    };
+    json!({
+        "task_id": task.id,
+        "title": task.title,
+        "state": task.state,
+        "attempt": task.attempt,
+        "duration_ms": task.duration_ms,
+        "progress_pct": progress_pct,
+        "progress_summary": result.map(|r| r.summary.clone()).unwrap_or_default(),
+        "children": {"total": children_total, "done": children_done, "failed": children_failed},
+        "checks": {"passed": checks_passed, "total": checks_total},
+        "artifacts": artifacts,
+        "queued_inbox": queued_inbox,
+        "blocking": blocking,
+        "acceptance_policy": task.acceptance_policy,
+        "acceptance_state": task.acceptance_state,
+        "updated_at": task.updated_at,
+        "next_actions": next_actions,
+    })
+}
+
+fn status_reply_text(task: &Task, status: &Value) -> String {
+    let state_cn = match task.state.as_str() {
+        "queued" => "排队中",
+        "running" => "运行中",
+        "waiting_children" => "等待子任务",
+        "waiting_input" => "等待你补充信息",
+        "waiting_permission" => "等待权限审批",
+        "waiting_acceptance" => "等待验收",
+        "done" => "已完成",
+        "failed" => "失败",
+        "cancelled" => "已取消",
+        other => other,
+    };
+    let mut lines = vec![format!("「{}」当前{}（{}%，尝试 {} 次）", task.title, state_cn, status["progress_pct"], task.attempt)];
+    if let Some(r) = &task.result {
+        if !r.summary.is_empty() {
+            lines.push(format!("最新进展：{}", truncate(&r.summary, 180)));
+        }
+    }
+    let children = &status["children"];
+    if children["total"].as_u64().unwrap_or(0) > 0 {
+        lines.push(format!(
+            "子任务：{}/{} 完成{}",
+            children["done"], children["total"],
+            if children["failed"].as_u64().unwrap_or(0) > 0 { format!("，{} 个失败/取消", children["failed"]) } else { String::new() }
+        ));
+    }
+    if let Some(b) = status.get("blocking").filter(|b| !b.is_null()) {
+        lines.push(format!("需要你处理：{}", b["question"].as_str().unwrap_or("")));
+    }
+    if let Some(err) = &task.error {
+        if task.state == "failed" {
+            lines.push(format!("失败原因：{}", truncate(err, 160)));
+        }
+    }
+    let artifacts = status["artifacts"].as_array().cloned().unwrap_or_default();
+    if !artifacts.is_empty() {
+        lines.push(format!("产物：{}", artifacts.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("、")));
+    }
+    if task.state == "waiting_acceptance" {
+        lines.push("可回复「接受」或「驳回：原因」".into());
+    }
+    lines.join("；")
+}
+
+async fn clarify_response(state: &AppState, pending: &PendingClarify, started: Instant) -> Value {
+    let mut options: Vec<Value> = Vec::new();
+    let mut question = "请补充具体目标和期望的交付物是什么？".to_string();
+    let mut kind = pending.kind.clone();
+    let mut task_id: Option<String> = None;
+    match pending.kind.as_str() {
+        "target" => {
+            let mut lines = Vec::new();
+            for cid in &pending.candidates {
+                if let Some(t) = state.get_task(cid).await {
+                    let status = task_status_json(&t, &[]);
+                    options.push(json!({"task_id": t.id, "title": t.title, "state": t.state, "progress_pct": status["progress_pct"]}));
+                    lines.push(format!("{}（{}，{}）", t.title, t.id, t.state));
+                }
+            }
+            options.push(json!({"choice": "both", "title": "两个都加 / 都处理"}));
+            options.push(json!({"choice": "none", "title": "都不是 / 新任务"}));
+            question = format!("你指的是哪个任务？{}", lines.join("；"));
+            kind = "target".into();
+        }
+        "confirm_reopen" => {
+            task_id = pending.task_id.clone();
+            if let Some(t) = &task_id {
+                if let Some(task) = state.get_task(t).await {
+                    options.push(json!({"task_id": task.id, "title": format!("重跑原任务：{}", task.title)}));
+                    question = format!("任务「{}」当前是 {}，是否基于原任务重跑并加入这条修改？", task.title, task.state);
+                }
+            }
+            options.push(json!({"choice": "none", "title": "取消"}));
+            kind = "confirm_reopen".into();
+        }
+        _ => {
+            kind = "requirement".into();
+        }
+    }
+    json!({
+        "decision": "clarify",
+        "kind": kind,
+        "clarify_id": pending.id,
+        "question": question,
+        "options": options,
+        "pending_text": pending.text,
+        "task_id": task_id,
+        "task": null,
+        "router": {"latency_ms": started.elapsed().as_millis() as u64}
+    })
+}
+
+fn quick_clarify(question: &str, pending: &PendingClarify, started: Instant) -> Value {
+    json!({
+        "decision": "clarify",
+        "kind": pending.kind,
+        "clarify_id": pending.id,
+        "question": question,
+        "options": [],
+        "pending_text": pending.text,
+        "task": null,
+        "router": {"latency_ms": started.elapsed().as_millis() as u64}
+    })
+}
+
+/// Router (mock deterministic rules; optional ACP prompt path). Only decides
+/// reply / clarify / dispatch (deterministic binder handles task-bound messages).
 async fn router_decide(state: &AppState, body: &TriggerBody, pack: &Option<Value>) -> Value {
     if state.config.executor == "acp" {
         if let Some(decision) = router_acp(state, &body.text, pack).await {
@@ -559,7 +1174,7 @@ async fn router_acp(state: &AppState, text: &str, pack: &Option<Value>) -> Optio
         })
         .unwrap_or_default();
     let prompt = format!(
-        "你是 Router（只路由，不拆任务、不写计划、不做技术方案）。\n用户消息：{text}\n\n上下文摘要：\n{pack_text}\n\n只输出 JSON：{{\"decision\":\"reply|clarify|dispatch\",\"reply\":\"...\",\"question\":\"...\"}}。闲聊或可直接回答用 reply；信息不足用 clarify（一个问题）；需要实际干活用 dispatch。"
+        "你是 Router（只路由，不拆任务、不写计划、不做技术方案）。\n用户消息：{text}\n\n上下文摘要：\n{pack_text}\n\n只输出 JSON：{{\"decision\":\"reply|clarify|dispatch\",\"reply\":\"...\",\"question\":\"...\"}}。闲聊或可直接回答用 reply；信息不足用 clarify（一个问题）；需要实际干活用 dispatch。任务进度/追加/取消等由确定性绑定处理，你不需要猜任务。"
     );
     state.bump(|m| m.prompt_chars += prompt.chars().count() as u64);
     let body = json!({
@@ -593,6 +1208,623 @@ async fn router_acp(state: &AppState, text: &str, pack: &Option<Value>) -> Optio
     Some(parsed)
 }
 
+async fn create_task_and_respond(
+    state: &AppState,
+    body: &TriggerBody,
+    text: String,
+    title_hint: String,
+    extra: Option<Value>,
+    started: Instant,
+) -> Result<Value, (StatusCode, Json<Value>)> {
+    state.bump(|m| m.dispatches += 1);
+    let id = new_id("v3t");
+    let now = now_iso();
+    let title = truncate(&title_hint, 42);
+    let conv = body.conversation_id.clone().unwrap_or_default();
+    let sender = body.member_id.clone().or_else(|| body.requester_id.clone()).unwrap_or_else(|| "u_member".into());
+    let thread_root = body.thread_root_id.clone().or_else(|| body.message_id.clone()).or_else(|| Some(id.clone()));
+    let policy = body
+        .acceptance_policy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| matches!(*s, "auto" | "rule" | "human"))
+        .unwrap_or("auto")
+        .to_string();
+    let task = Task {
+        id: id.clone(),
+        title,
+        request_text: text.clone(),
+        conversation_id: conv.clone(),
+        requester_id: body.requester_id.clone().unwrap_or_else(|| "u_me".into()),
+        requester_name: body.requester_name.clone().unwrap_or_else(|| "你".into()),
+        project_id: body.project_id.clone(),
+        member_id: body.member_id.clone(),
+        parent_id: None,
+        children: vec![],
+        state: "queued".into(),
+        attempt: 0,
+        max_attempts: state.config.max_attempts,
+        depth: 0,
+        contract: TaskContract {
+            goal: text.clone(),
+            acceptance: "交付物完成且 checks 通过".into(),
+            constraints: vec!["只在当前任务工作区内操作".into(), "上下文通过 context-service 获取/写回".into()],
+        },
+        result: None,
+        error: None,
+        created_at: now.clone(),
+        updated_at: now,
+        started_at: None,
+        finished_at: None,
+        duration_ms: None,
+        thread_root_id: thread_root,
+        inbox: vec![],
+        acceptance_policy: policy,
+        acceptance_state: "not_required".into(),
+        rejection_reason: None,
+        rework_count: 0,
+        permission: None,
+    };
+    state.save_task(task).await;
+    if !conv.is_empty() {
+        state.set_sticky(&conv, &sender, &id).await;
+    }
+    state.schedule_task(id.clone());
+    let task_view = state.task_view(&id).await.unwrap_or(Value::Null);
+    let mut resp = json!({
+        "decision": "dispatch",
+        "task_id": id,
+        "task": task_view["task"],
+        "task_state": "queued",
+        "reply": format!("已创建任务「{}」，开始处理。", truncate(&text, 40)),
+        "router": {"latency_ms": started.elapsed().as_millis() as u64}
+    });
+    if let Some(ex) = extra {
+        if let Some(obj) = resp.as_object_mut() {
+            obj.insert("clarified".into(), ex);
+        }
+    }
+    Ok(resp)
+}
+
+async fn enqueue_followup(
+    state: &AppState,
+    task_id: &str,
+    text: &str,
+    kind: &str,
+    message_id: Option<&str>,
+    confirm_reopen: bool,
+    conv: &str,
+    sender: &str,
+    started: Instant,
+) -> Result<Value, (StatusCode, Json<Value>)> {
+    let Some(task) = state.get_task(task_id).await else {
+        return Err(not_found("task not found"));
+    };
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        return Err(bad("text is required"));
+    }
+    if task.state == "failed" || task.state == "cancelled" {
+        if !confirm_reopen {
+            let key = sticky_key(conv, sender);
+            let pending = PendingClarify {
+                id: new_id("clarify"),
+                kind: "confirm_reopen".into(),
+                conversation_id: conv.to_string(),
+                sender_id: sender.to_string(),
+                text: text.clone(),
+                task_id: Some(task_id.to_string()),
+                candidates: vec![task_id.to_string()],
+                created_at_ms: now_ms(),
+                expires_at_ms: now_ms() + state.config.pending_ttl_ms,
+            };
+            state.set_pending(&key, pending.clone()).await;
+            return Ok(clarify_response(state, &pending, started).await);
+        }
+    }
+    // Dedupe by message_id within task inbox.
+    let existing = match message_id {
+        Some(mid) => task
+            .inbox
+            .iter()
+            .find(|i| i.message_id.as_deref() == Some(mid) && i.kind == kind)
+            .map(|i| i.id.clone()),
+        None => None,
+    };
+    let inbox_id = existing.clone().unwrap_or_else(|| new_id("inbox"));
+    let now = now_iso();
+    let effective;
+    let new_state: String;
+    let mut should_schedule = false;
+    match task.state.as_str() {
+        "done" => {
+            effective = "reopen";
+            new_state = "queued".to_string();
+            should_schedule = true;
+        }
+        "failed" | "cancelled" => {
+            effective = "reopen";
+            new_state = "queued".to_string();
+            should_schedule = true;
+        }
+        "waiting_input" => {
+            effective = "immediate";
+            new_state = "queued".to_string();
+            should_schedule = true;
+        }
+        "waiting_acceptance" => {
+            effective = "rework";
+            new_state = "queued".to_string();
+            should_schedule = true;
+        }
+        "waiting_children" => {
+            effective = "next_run";
+            new_state = "waiting_children".to_string();
+        }
+        "running" => {
+            effective = "next_run";
+            new_state = "running".to_string();
+        }
+        "queued" => {
+            effective = "queued";
+            new_state = "queued".to_string();
+        }
+        _ => {
+            effective = "next_run";
+            new_state = task.state.clone();
+        }
+    }
+    let prev_state = task.state.clone();
+    let updated = state
+        .update_task(task_id, |t| {
+            if existing.is_none() {
+                t.inbox.push(InboxItem {
+                    id: inbox_id.clone(),
+                    message_id: message_id.map(str::to_string),
+                    kind: if kind == "answer" && t.state == "waiting_input" { "answer".into() } else { kind.to_string() },
+                    text: text.clone(),
+                    status: "queued".into(),
+                    created_at: now.clone(),
+                    consumed_at: None,
+                });
+            } else if let Some(item) = t.inbox.iter_mut().find(|i| i.id == inbox_id) {
+                item.text = text.clone();
+                item.status = "queued".into();
+            }
+            if new_state == "queued" {
+                t.state = "queued".into();
+                t.error = None;
+                t.finished_at = None;
+                if prev_state == "done" || prev_state == "waiting_acceptance" {
+                    t.acceptance_state = "pending".into();
+                }
+            }
+        })
+        .await
+        .unwrap_or(task.clone());
+    let _ = updated;
+    if !conv.is_empty() {
+        state.set_sticky(conv, sender, task_id).await;
+    }
+    if should_schedule {
+        state.schedule_task(task_id.to_string());
+    }
+    let current_state = state.get_task(task_id).await.map(|t| t.state).unwrap_or_else(|| new_state.clone());
+    let reply = match effective {
+        "reopen" => format!("已重新打开任务并加入修改，会立即继续处理。"),
+        "rework" => "已收到修改意见，将在当前验收基础上返工。".to_string(),
+        "immediate" => "已收到你的回答，继续处理任务。".to_string(),
+        "queued" => "已记下要求，任务排队中会一并处理。".to_string(),
+        _ => "已收到，会在当前步骤结束后纳入本次任务（不会打断正在运行的 Worker）。".to_string(),
+    };
+    state.bump(|m| m.followups += 1);
+    Ok(json!({
+        "decision": "followup",
+        "task_id": task_id,
+        "inbox_item_id": inbox_id,
+        "effective": effective,
+        "task_state": current_state,
+        "reply": reply,
+        "task": state.task_view(task_id).await.unwrap_or(Value::Null)["task"],
+        "router": {"latency_ms": started.elapsed().as_millis() as u64}
+    }))
+}
+
+async fn cancel_task(state: &AppState, task: &Task, actor: &str) -> Value {
+    state.bump(|m| m.controls += 1);
+    if matches!(task.state.as_str(), "done" | "failed" | "cancelled") {
+        return json!({
+            "decision": "control", "action": "cancel", "task_id": task.id,
+            "reply": format!("任务「{}」已经是 {} 状态，无需取消。", task.title, task.state),
+            "changed": false, "task_state": task.state
+        });
+    }
+    let _ = state
+        .update_task(&task.id, |t| {
+            t.state = "cancelled".into();
+            t.finished_at = Some(now_iso());
+            t.acceptance_state = "not_required".into();
+        })
+        .await;
+    // Best-effort cancel active ACP run if this is a real ACP execution in flight.
+    if state.config.executor == "acp" && task.attempt > 0 && task.state == "running" {
+        let run_id = format!("v3_{}_{}", task.id, task.attempt);
+        let _ = state
+            .http
+            .post(format!("{}/api/acp/runs/{}/cancel", state.config.bridge_url.trim_end_matches('/'), run_id))
+            .timeout(Duration::from_millis(800))
+            .send()
+            .await;
+    }
+    let _ = actor;
+    json!({
+        "decision": "control", "action": "cancel", "task_id": task.id,
+        "reply": format!("已取消任务「{}」。", task.title),
+        "changed": true, "task_state": "cancelled", "task": Value::Null
+    })
+}
+
+async fn handle_control(state: &AppState, task: &Task, body: &TriggerBody, conv: &str, sender: &str, started: Instant) -> Result<Value, (StatusCode, Json<Value>)> {
+    let text = body.text.trim();
+    let action = control_action(text).unwrap_or("cancel");
+    match action {
+        "cancel" => {
+            let mut resp = cancel_task(state, task, sender).await;
+            if resp.get("task").map(|t| t.is_null()).unwrap_or(true) {
+                resp["task"] = state.task_view(&task.id).await.unwrap_or(Value::Null)["task"].clone();
+            }
+            Ok(resp)
+        }
+        "retry" => {
+            if !matches!(task.state.as_str(), "failed" | "cancelled") {
+                return Ok(json!({"decision": "control", "action": "retry", "task_id": task.id, "changed": false, "task_state": task.state, "reply": format!("任务「{}」当前是 {}，不需要重试；若要补充修改可直接说要求。", task.title, task.state)}));
+            }
+            let _ = state
+                .update_task(&task.id, |t| {
+                    t.state = "queued".into();
+                    t.error = None;
+                    t.finished_at = None;
+                })
+                .await;
+            state.schedule_task(task.id.clone());
+            if !conv.is_empty() {
+                state.set_sticky(conv, sender, &task.id).await;
+            }
+            Ok(json!({"decision": "control", "action": "retry", "task_id": task.id, "changed": true, "task_state": "queued", "reply": format!("已重新排队重试任务「{}」。", task.title), "router": {"latency_ms": started.elapsed().as_millis() as u64}}))
+        }
+        "steer" => {
+            // Treat as instruction queued for next run (no forced kill in mock; ACP cancel deferred).
+            let resp = enqueue_followup(state, &task.id, text, "instruction", body.message_id.as_deref(), true, conv, sender, started).await?;
+            Ok(resp)
+        }
+        "pause" => Ok(json!({"decision": "control", "action": "pause", "task_id": task.id, "changed": false, "task_state": task.state, "reply": "当前版本暂不支持暂停；可以说「取消」或直接补充修改要求。"})),
+        _ => Ok(json!({"decision": "reply", "reply": "未识别的控制指令。", "task": null})),
+    }
+}
+
+async fn handle_bound_message(
+    state: &AppState,
+    task_id: &str,
+    body: &TriggerBody,
+    conv: &str,
+    sender: &str,
+    started: Instant,
+) -> Result<Value, (StatusCode, Json<Value>)> {
+    let Some(task) = state.get_task(task_id).await else {
+        return Err(not_found(format!("task not found: {task_id}")));
+    };
+    let text = body.text.trim().to_string();
+    // While waiting for input, a free-form answer wins over status heuristics unless it explicitly asks for status.
+    if !(task.state == "waiting_input" && !text.is_empty() && !looks_status_query(&text))
+        && (looks_status_query(&text) || (text.is_empty() && body.choice_task_id.is_some()))
+    {
+        let all: Vec<Task> = { state.inner.read().await.tasks.values().cloned().collect() };
+        let status = task_status_json(&task, &all);
+        let reply = status_reply_text(&task, &status);
+        if !conv.is_empty() && !sender.is_empty() {
+            state.set_sticky(conv, sender, &task.id).await;
+        }
+        state.bump(|m| m.status_queries += 1);
+        return Ok(json!({
+            "decision": "status_query",
+            "task_id": task.id,
+            "reply": reply,
+            "status": status,
+            "task": null,
+            "router": {"latency_ms": started.elapsed().as_millis() as u64}
+        }));
+    }
+    if control_action(&text).is_some() {
+        if !conv.is_empty() && !sender.is_empty() {
+            state.set_sticky(conv, sender, &task.id).await;
+        }
+        return handle_control(state, &task, body, conv, sender, started).await;
+    }
+    let kind = if task.state == "waiting_input" { "answer" } else { "instruction" };
+    enqueue_followup(state, &task.id, &text, kind, body.message_id.as_deref(), body.confirm_reopen.unwrap_or(false), conv, sender, started).await
+}
+
+async fn fanout_followup(
+    state: &AppState,
+    targets: &[Task],
+    body: &TriggerBody,
+    conv: &str,
+    sender: &str,
+    started: Instant,
+) -> Result<Value, (StatusCode, Json<Value>)> {
+    let text = body.text.trim().to_string();
+    let is_control = control_action(&text).is_some();
+    let mut results = Vec::new();
+    for task in targets {
+        if is_control {
+            let action = control_action(&text).unwrap_or("cancel");
+            if action == "cancel" {
+                results.push(cancel_task(state, task, sender).await);
+            } else {
+                let mut b = body.clone();
+                b.text = text.clone();
+                match handle_control(state, task, &b, conv, sender, started).await {
+                    Ok(v) => results.push(v),
+                    Err(e) => results.push(json!({"task_id": task.id, "error": e.1["error"]})),
+                }
+            }
+        } else {
+            match enqueue_followup(state, &task.id, &text, "instruction", body.message_id.as_deref(), true, conv, sender, started).await {
+                Ok(v) => results.push(v),
+                Err(e) => results.push(json!({"task_id": task.id, "error": e.1["error"]})),
+            }
+        }
+    }
+    let ids: Vec<String> = targets.iter().map(|t| t.id.clone()).collect();
+    let reply = if is_control && control_action(&text) == Some("cancel") {
+        format!("已取消 {} 个任务：{}", ids.len(), ids.join("、"))
+    } else {
+        format!("已把这条要求加入 {} 个任务：{}", ids.len(), ids.join("、"))
+    };
+    Ok(json!({
+        "decision": if is_control { "control" } else { "followup" },
+        "fanout": true,
+        "task_ids": ids,
+        "results": results,
+        "reply": reply,
+        "router": {"latency_ms": started.elapsed().as_millis() as u64}
+    }))
+}
+
+async fn resolve_pending(
+    state: &AppState,
+    body: &TriggerBody,
+    pending: &PendingClarify,
+    conv: &str,
+    sender: &str,
+    started: Instant,
+) -> Result<Option<Value>, (StatusCode, Json<Value>)> {
+    let key = sticky_key(conv, sender);
+    let text = body.text.trim().to_string();
+    let choice = body.choice.as_deref().map(str::trim).unwrap_or("");
+    match pending.kind.as_str() {
+        "requirement" => {
+            if text.is_empty() { return Ok(None); }
+            if ["算了", "不做了", "取消", "不用了", "不想做了"].iter().any(|k| text.contains(k)) {
+                state.clear_pending(&key).await;
+                return Ok(Some(simple_reply("好的，已取消。")));
+            }
+            state.clear_pending(&key).await;
+            let combined = format!("{}（补充：{}）", pending.text, text);
+            let resp = create_task_and_respond(state, body, combined.clone(), combined, Some(json!({"from_pending": pending.id})), started).await?;
+            return Ok(Some(resp));
+        }
+        "confirm_reopen" => {
+            let tid = pending.task_id.clone().unwrap_or_default();
+            if choice == "none" || choice == "cancel" || ["取消", "算了", "不用", "不重跑"].iter().any(|k| text.contains(k)) {
+                state.clear_pending(&key).await;
+                return Ok(Some(simple_reply("好的，已取消，任务保持原状态。")));
+            }
+            if body.confirm_reopen.unwrap_or(false)
+                || body.choice_task_id.as_deref() == Some(tid.as_str())
+                || ["确认", "重跑", "好的", "继续", "是"].iter().any(|k| text.contains(k))
+                || text.eq_ignore_ascii_case("yes")
+            {
+                state.clear_pending(&key).await;
+                if state.get_task(&tid).await.is_some() {
+                    let resp = enqueue_followup(state, &tid, &pending.text, "instruction", None, true, conv, sender, started).await?;
+                    return Ok(Some(resp));
+                }
+                return Ok(Some(simple_reply("原任务不存在，已取消。")));
+            }
+            Ok(None)
+        }
+        _ => {
+            // target disambiguation
+            let candidates: Vec<Task> = {
+                let mut out = Vec::new();
+                for cid in &pending.candidates {
+                    if let Some(t) = state.get_task(cid).await {
+                        if is_active_state(&t.state) || parse_iso_ms(&t.updated_at) > 0 {
+                            out.push(t);
+                        }
+                    }
+                }
+                out
+            };
+            if choice == "both" || text.contains("两个都") || text.contains("都加") || text.contains("都改") || text.contains("都取消") || text.contains("都处理") || text.contains("都要") {
+                state.clear_pending(&key).await;
+                let mut b = body.clone();
+                b.text = if text.is_empty() || text.chars().count() <= 6 { pending.text.clone() } else { text.clone() };
+                let fkey = sticky_key(conv, sender);
+                let _ = fkey;
+                let resp = fanout_followup(state, &candidates, &b, conv, sender, started).await?;
+                return Ok(Some(resp));
+            }
+            if choice == "none" || choice == "cancel" || text.contains("都不是") || text.contains("新任务") || text.contains("不用了") {
+                state.clear_pending(&key).await;
+                if choice == "none" || choice == "cancel" || text.contains("不用了") {
+                    return Ok(Some(simple_reply("好的，已取消，请重新说明需求。")));
+                }
+                // "新任务"/"都不是": fall through as a fresh message
+                let mut b = body.clone();
+                if b.text.trim().is_empty() { b.text = pending.text.clone(); }
+                let resp = route_message(state, &b, conv, sender, sender, started).await?;
+                return Ok(Some(resp));
+            }
+            if let Some(tid) = body.choice_task_id.as_deref().filter(|s| !s.is_empty()) {
+                if candidates.iter().any(|t| t.id == tid) {
+                    state.clear_pending(&key).await;
+                    let mut b = body.clone();
+                    if b.text.trim().is_empty() || b.text.chars().count() <= 6 {
+                        b.text = pending.text.clone();
+                    }
+                    return Ok(Some(handle_bound_message(state, tid, &b, conv, sender, started).await?));
+                }
+            }
+            if !text.is_empty() {
+                // index / letter / title keyword match
+                let mut chosen: Option<Task> = None;
+                let t = text.trim();
+                if ["第一个", "1", "a", "A", "前者"].iter().any(|k| t.eq_ignore_ascii_case(k)) {
+                    chosen = candidates.get(0).cloned();
+                } else if ["第二个", "2", "b", "B", "后者"].iter().any(|k| t.eq_ignore_ascii_case(k)) {
+                    chosen = candidates.get(1).cloned();
+                } else {
+                    let mut scored: Vec<(Task, u32)> = candidates
+                        .iter()
+                        .filter_map(|task| {
+                            let sc = score_task_match(t, task);
+                            (sc > 0).then(|| (task.clone(), sc))
+                        })
+                        .collect();
+                    scored.sort_by(|a, b| b.1.cmp(&a.1));
+                    if let Some((task, sc)) = scored.first() {
+                        if scored.len() == 1 || sc > &scored[1].1 {
+                            chosen = Some(task.clone());
+                        }
+                    }
+                }
+                if let Some(task) = chosen {
+                    state.clear_pending(&key).await;
+                    let mut b = body.clone();
+                    if b.text.trim().is_empty() || b.text.trim().chars().count() <= 6 {
+                        b.text = pending.text.clone();
+                    }
+                    return Ok(Some(handle_bound_message(state, &task.id, &b, conv, sender, started).await?));
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
+async fn route_message(
+    state: &AppState,
+    body: &TriggerBody,
+    conv: &str,
+    sender: &str,
+    sender_name: &str,
+    started: Instant,
+) -> Result<Value, (StatusCode, Json<Value>)> {
+    let text = body.text.trim().to_string();
+    // 1. explicit task id in text
+    if let Some(tid) = extract_task_id(&text) {
+        if state.get_task(&tid).await.is_some() {
+            return handle_bound_message(state, &tid, body, conv, sender, started).await;
+        }
+    }
+    // 2. thread / reply binding
+    if let Some(tr) = body.thread_root_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(task) = find_task_by_thread(state, conv, tr).await {
+            return handle_bound_message(state, &task.id, body, conv, sender, started).await;
+        }
+    }
+    // 3. explicit title/keyword match among active + recent tasks (new-task markers skip)
+    let candidates = state.candidate_tasks(conv).await;
+    if !looks_new_task(&text) {
+        let mut scored: Vec<(Task, u32)> = candidates
+            .iter()
+            .filter_map(|task| {
+                let sc = score_task_match(&text, task);
+                (sc > 0).then(|| (task.clone(), sc))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.updated_at.cmp(&a.0.updated_at)));
+        if let Some((task, sc)) = scored.first().cloned() {
+            if scored.len() == 1 || sc > scored[1].1 {
+                return handle_bound_message(state, &task.id, body, conv, sender, started).await;
+            }
+        }
+    }
+    // 4. sticky last_task per (conv, sender) for non-new-task messages
+    if !looks_new_task(&text) && !text.is_empty() {
+        if let Some(task) = state.get_sticky_task(conv, sender).await {
+            return handle_bound_message(state, &task.id, body, conv, sender, started).await;
+        }
+    }
+    // 5. ambiguous follow-up/status/control across multiple candidate tasks
+    let wants_task_action = looks_status_query(&text)
+        || control_action(&text).is_some()
+        || (looks_followup_like(&text) && !looks_new_task(&text));
+    if !candidates.is_empty() && wants_task_action && !looks_new_task(&text) {
+        let cand_ids: Vec<String> = candidates.iter().take(6).map(|t| t.id.clone()).collect();
+        let pending = PendingClarify {
+            id: new_id("clarify"),
+            kind: "target".into(),
+            conversation_id: conv.to_string(),
+            sender_id: sender.to_string(),
+            text: text.clone(),
+            task_id: None,
+            candidates: cand_ids,
+            created_at_ms: now_ms(),
+            expires_at_ms: now_ms() + state.config.pending_ttl_ms,
+        };
+        state.set_pending(&sticky_key(conv, sender), pending.clone()).await;
+        state.bump(|m| m.router_clarifies += 1);
+        return Ok(clarify_response(state, &pending, started).await);
+    }
+    // 6. fallback to Router (reply / clarify / dispatch)
+    let pack_body = json!({
+        "purpose": "router.route",
+        "conversation_id": conv,
+        "member_id": body.member_id.clone().or_else(|| body.requester_id.clone()),
+        "project_id": body.project_id.clone(),
+    });
+    let pack = state.context_pack("router.route", None, pack_body).await;
+    let decision = router_decide(state, body, &pack).await;
+    let kind = decision.get("decision").and_then(Value::as_str).unwrap_or("dispatch");
+    let pack_chars = pack.as_ref().map(|p| p.to_string().chars().count() as u64).unwrap_or(0);
+    match kind {
+        "reply" => {
+            state.bump(|m| m.router_replies += 1);
+            Ok(json!({
+                "decision": "reply",
+                "reply": format!("{}", decision.get("reply").and_then(Value::as_str).unwrap_or("").replace("{name}", sender_name)),
+                "task": null,
+                "router": {"pack_chars": pack_chars, "latency_ms": started.elapsed().as_millis() as u64}
+            }))
+        }
+        "clarify" => {
+            state.bump(|m| m.router_clarifies += 1);
+            let question = decision.get("question").and_then(Value::as_str).unwrap_or("请补充需求信息。").to_string();
+            let pending = PendingClarify {
+                id: new_id("clarify"),
+                kind: "requirement".into(),
+                conversation_id: conv.to_string(),
+                sender_id: sender.to_string(),
+                text: text.clone(),
+                task_id: None,
+                candidates: vec![],
+                created_at_ms: now_ms(),
+                expires_at_ms: now_ms() + state.config.pending_ttl_ms,
+            };
+            state.set_pending(&sticky_key(conv, sender), pending.clone()).await;
+            Ok(quick_clarify(&question, &pending, started))
+        }
+        _ => {
+            let title = if text.is_empty() { text.clone() } else { text.clone() };
+            create_task_and_respond(state, body, text.clone(), title, None, started).await
+        }
+    }
+}
+
 async fn trigger(
     State(state): State<AppState>,
     Json(body): Json<TriggerBody>,
@@ -600,83 +1832,86 @@ async fn trigger(
     let started = Instant::now();
     state.bump(|m| m.triggers += 1);
     let text = body.text.trim().to_string();
-    if text.is_empty() {
+    let has_choice = body.choice_task_id.is_some() || body.choice.as_deref().map(str::trim).map(|s| !s.is_empty()).unwrap_or(false);
+    if text.is_empty() && !has_choice {
         return Err(bad("text is required"));
     }
-    let pack_body = json!({
-        "purpose": "router.route",
-        "conversation_id": body.conversation_id,
-        "member_id": body.member_id.clone().or_else(|| body.requester_id.clone()),
-        "project_id": body.project_id,
-    });
-    let pack = state.context_pack("router.route", None, pack_body).await;
-    let decision = router_decide(&state, &body, &pack).await;
-    let kind = decision.get("decision").and_then(Value::as_str).unwrap_or("dispatch");
-    let pack_chars = pack.as_ref().map(|p| p.to_string().chars().count() as u64).unwrap_or(0);
-    match kind {
-        "reply" => {
-            state.bump(|m| m.router_replies += 1);
-            Ok(Json(json!({
-                "decision": "reply",
-                "reply": decision.get("reply").and_then(Value::as_str).unwrap_or(""),
-                "task": null,
-                "router": {"pack_chars": pack_chars, "latency_ms": started.elapsed().as_millis() as u64}
-            })))
-        }
-        "clarify" => {
-            state.bump(|m| m.router_clarifies += 1);
-            Ok(Json(json!({
-                "decision": "clarify",
-                "question": decision.get("question").and_then(Value::as_str).unwrap_or("请补充需求信息。"),
-                "task": null,
-                "router": {"pack_chars": pack_chars, "latency_ms": started.elapsed().as_millis() as u64}
-            })))
-        }
-        _ => {
-            state.bump(|m| m.dispatches += 1);
-            let id = new_id("v3t");
-            let now = now_iso();
-            let title = truncate(&text, 42);
-            let task = Task {
-                id: id.clone(),
-                title,
-                request_text: text.clone(),
-                conversation_id: body.conversation_id.unwrap_or_default(),
-                requester_id: body.requester_id.clone().unwrap_or_else(|| "u_me".into()),
-                requester_name: body.requester_name.clone().unwrap_or_else(|| "你".into()),
-                project_id: body.project_id.clone(),
-                member_id: body.member_id.clone(),
-                parent_id: None,
-                children: vec![],
-                state: "queued".into(),
-                attempt: 0,
-                max_attempts: state.config.max_attempts,
-                depth: 0,
-                contract: TaskContract {
-                    goal: text.clone(),
-                    acceptance: "交付物完成且 checks 通过".into(),
-                    constraints: vec!["只在当前任务工作区内操作".into(), "上下文通过 context-service 获取/写回".into()],
-                },
-                result: None,
-                error: None,
-                created_at: now.clone(),
-                updated_at: now,
-                started_at: None,
-                finished_at: None,
-                duration_ms: None,
-            };
-            state.save_task(task).await;
-            state.schedule_task(id.clone());
-            let task_view = state.task_view(&id).await.unwrap_or(Value::Null);
-            Ok(Json(json!({
-                "decision": "dispatch",
-                "task_id": id,
-                "task": task_view["task"],
-                "task_state": "queued",
-                "router": {"pack_chars": pack_chars, "latency_ms": started.elapsed().as_millis() as u64}
-            })))
+    let conv = body.conversation_id.clone().unwrap_or_default();
+    let sender = body
+        .member_id
+        .clone()
+        .or_else(|| body.requester_id.clone())
+        .unwrap_or_else(|| "u_member".into());
+    let sender_name = body.requester_name.clone().unwrap_or_else(|| "你".into());
+
+    let idem_key = body
+        .message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(|m| format!("msg|{conv}|{m}"));
+    if let Some(k) = &idem_key {
+        if let Some(prev) = state.idempotent_get(k).await {
+            let mut out = prev;
+            out["deduplicated"] = json!(true);
+            return Ok(Json(out));
         }
     }
+
+    let key = sticky_key(&conv, &sender);
+    let mut result: Option<Value> = None;
+
+    // 1. pending clarification answers
+    if let Some(pending) = state.get_pending(&key).await {
+        if let Some(resp) = resolve_pending(&state, &body, &pending, &conv, &sender, started).await? {
+            result = Some(resp);
+        } else if !text.is_empty() && looks_new_task(&text) {
+            state.clear_pending(&key).await;
+        } else {
+            // re-ask (refresh TTL) unless user sent an unrelated new task
+            let mut p = pending.clone();
+            p.expires_at_ms = now_ms() + state.config.pending_ttl_ms;
+            state.set_pending(&key, p.clone()).await;
+            result = Some(clarify_response(&state, &p, started).await);
+        }
+    }
+
+    // 2. direct button choices (no pending or pending wasn't resolvable)
+    if result.is_none() {
+        if let Some(choice) = body.choice.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if choice == "both" || choice == "all" {
+                let targets = {
+                    let active = state.active_tasks(&conv).await;
+                    if !active.is_empty() { active } else { state.candidate_tasks(&conv).await.into_iter().take(2).collect() }
+                };
+                state.clear_pending(&key).await;
+                result = Some(fanout_followup(&state, &targets, &body, &conv, &sender, started).await?);
+            } else if choice == "none" || choice == "cancel" {
+                state.clear_pending(&key).await;
+                result = Some(simple_reply("好的，已取消，请重新说明需求。"));
+            }
+        } else if let Some(cid) = body.choice_task_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            state.clear_pending(&key).await;
+            result = Some(handle_bound_message(&state, cid, &body, &conv, &sender, started).await?);
+        }
+    }
+
+    // 3. normal routing / binding
+    if result.is_none() {
+        result = Some(route_message(&state, &body, &conv, &sender, &sender_name, started).await?);
+    }
+
+    let mut resp = result.unwrap();
+    if !resp.get("router").map(|r| r.is_object()).unwrap_or(false) {
+        resp["router"] = json!({});
+    }
+    if let Some(obj) = resp.get_mut("router").and_then(Value::as_object_mut) {
+        obj.entry("latency_ms".to_string()).or_insert_with(|| json!(started.elapsed().as_millis() as u64));
+    }
+    if let Some(k) = idem_key {
+        state.idempotent_put(k, resp.clone()).await;
+    }
+    Ok(Json(resp))
 }
 
 // ---------------------------------------------------------------------------
@@ -708,6 +1943,12 @@ async fn spawn_child_handler(
     }
     if parent.depth >= 4 {
         return Err(bad("max task tree depth (4) reached"));
+    }
+    if parent.children.len() >= state.config.max_children {
+        return Err(bad(format!(
+            "max children per task ({}) reached",
+            state.config.max_children
+        )));
     }
     let child_id = new_id("v3t");
     let now = now_iso();
@@ -747,6 +1988,13 @@ async fn spawn_child_handler(
         started_at: None,
         finished_at: None,
         duration_ms: None,
+        thread_root_id: None,
+        inbox: vec![],
+        acceptance_policy: "auto".into(),
+        acceptance_state: "not_required".into(),
+        rejection_reason: None,
+        rework_count: 0,
+        permission: None,
     };
     state.save_task(child).await;
     let _ = state
@@ -772,6 +2020,8 @@ struct ReportBody {
     checks: Vec<WorkerCheck>,
     #[serde(default)]
     question: Option<String>,
+    #[serde(default)]
+    permission_action: Option<String>,
 }
 
 async fn report_handler(
@@ -782,10 +2032,10 @@ async fn report_handler(
     let status = body.status.trim().to_lowercase();
     if !matches!(
         status.as_str(),
-        "done" | "needs_input" | "blocked" | "waiting_children" | "failed"
+        "done" | "needs_input" | "needs_permission" | "blocked" | "waiting_children" | "failed"
     ) {
         return Err(bad(
-            "status must be done|needs_input|blocked|waiting_children|failed",
+            "status must be done|needs_input|needs_permission|blocked|waiting_children|failed",
         ));
     }
     if state.get_task(&id).await.is_none() {
@@ -799,10 +2049,282 @@ async fn report_handler(
             .unwrap_or_default(),
         artifacts: body.artifacts,
         checks: body.checks,
+        permission_action: body.permission_action,
     };
     apply_outcome(&state, &id, outcome, false).await;
     let task = state.task_view(&id).await.unwrap_or(Value::Null);
     Ok(Json(json!({"ok": true, "task_id": id, "task": task["task"]})))
+}
+
+
+#[derive(Debug, Default, Deserialize)]
+struct MessageBody {
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    message_id: Option<String>,
+    #[serde(default)]
+    sender_id: Option<String>,
+    #[serde(default)]
+    confirm_reopen: Option<bool>,
+}
+
+async fn task_message_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<MessageBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Some(task) = state.get_task(&id).await else {
+        return Err(not_found("task not found"));
+    };
+    let kind = body.kind.as_deref().unwrap_or(if task.state == "waiting_input" { "answer" } else { "instruction" });
+    let conv = task.conversation_id.clone();
+    let sender = body.sender_id.clone().unwrap_or_else(|| task.requester_id.clone());
+    let resp = enqueue_followup(
+        &state,
+        &id,
+        &body.text,
+        kind,
+        body.message_id.as_deref(),
+        body.confirm_reopen.unwrap_or(false),
+        &conv,
+        &sender,
+        Instant::now(),
+    )
+    .await?;
+    Ok(Json(resp))
+}
+
+async fn task_status_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Some(task) = state.get_task(&id).await else {
+        return Err(not_found("task not found"));
+    };
+    let all: Vec<Task> = state.inner.read().await.tasks.values().cloned().collect();
+    let status = task_status_json(&task, &all);
+    let reply = status_reply_text(&task, &status);
+    Ok(Json(json!({
+        "task_id": id,
+        "reply": reply,
+        "status": status,
+        "task": state.task_view(&id).await.unwrap_or(Value::Null)["task"]
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ControlBody {
+    action: String,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    message_id: Option<String>,
+}
+
+async fn task_control_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ControlBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Some(task) = state.get_task(&id).await else {
+        return Err(not_found("task not found"));
+    };
+    let action = body.action.trim().to_lowercase();
+    let started = Instant::now();
+    match action.as_str() {
+        "cancel" => {
+            let mut resp = cancel_task(&state, &task, "api").await;
+            resp["task"] = state.task_view(&id).await.unwrap_or(Value::Null)["task"].clone();
+            Ok(Json(resp))
+        }
+        "retry" => {
+            if !matches!(task.state.as_str(), "failed" | "cancelled") {
+                return Ok(Json(json!({
+                    "decision": "control", "action": "retry", "task_id": id, "changed": false,
+                    "task_state": task.state,
+                    "reply": format!("任务「{}」当前是 {}，不需要重试；可直接补充修改要求。", task.title, task.state)
+                })));
+            }
+            let updated = state
+                .update_task(&id, |t| {
+                    t.state = "queued".into();
+                    t.error = None;
+                    t.finished_at = None;
+                })
+                .await;
+            state.schedule_task(id.clone());
+            Ok(Json(json!({
+                "decision": "control", "action": "retry", "task_id": id, "changed": true,
+                "task_state": "queued",
+                "reply": format!("已重新排队重试任务「{}」。", task.title),
+                "task": updated.and_then(|_| Some(Value::Null)).unwrap_or(Value::Null)
+            })))
+        }
+        "steer" => {
+            let text = body.text.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                .ok_or_else(|| bad("text is required for steer"))?;
+            let conv = task.conversation_id.clone();
+            let sender = task.requester_id.clone();
+            let resp = enqueue_followup(&state, &id, text, "instruction", body.message_id.as_deref(), true, &conv, &sender, started).await?;
+            Ok(Json(resp))
+        }
+        "pause" => Ok(Json(json!({
+            "decision": "control", "action": "pause", "task_id": id, "changed": false,
+            "task_state": task.state,
+            "reply": "当前版本暂不支持暂停；可以「取消」任务或直接补充修改要求。"
+        }))),
+        other => Err(bad(format!("unknown control action `{other}` (expected cancel|retry|steer|pause)"))),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AcceptanceBody {
+    action: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    actor: Option<String>,
+}
+
+async fn task_acceptance_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<AcceptanceBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Some(task) = state.get_task(&id).await else {
+        return Err(not_found("task not found"));
+    };
+    let action = body.action.trim().to_lowercase();
+    let actor = body.actor.unwrap_or_else(|| "user".into());
+    match action.as_str() {
+        "accept" => {
+            if task.state == "done" {
+                return Ok(Json(json!({"decision": "task_action", "action": "accept", "task_id": id, "changed": false, "task_state": "done", "reply": "任务已经验收通过。", "task": state.task_view(&id).await.unwrap_or(Value::Null)["task"]})));
+            }
+            if task.state != "waiting_acceptance" {
+                return Err(bad(format!("task is in state `{}`, not waiting_acceptance", task.state)));
+            }
+            let _ = state
+                .update_task(&id, |t| {
+                    t.state = "done".into();
+                    t.acceptance_state = "accepted".into();
+                    t.finished_at = Some(now_iso());
+                    if let Some(r) = &mut t.result {
+                        r.status = "done".into();
+                    }
+                })
+                .await;
+            notify_parent(&state, &id).await;
+            state.bump(|m| m.accepted += 1);
+            Ok(Json(json!({
+                "decision": "task_action", "action": "accept", "task_id": id, "changed": true,
+                "task_state": "done", "actor": actor,
+                "reply": format!("已验收通过任务「{}」。", task.title),
+                "task": state.task_view(&id).await.unwrap_or(Value::Null)["task"]
+            })))
+        }
+        "reject" => {
+            let reason = body.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("").to_string();
+            if reason.is_empty() {
+                return Err(bad("reject requires a non-empty reason"));
+            }
+            if task.state != "waiting_acceptance" {
+                return Err(bad(format!("task is in state `{}`, not waiting_acceptance", task.state)));
+            }
+            if task.rework_count >= 5 {
+                return Err(bad("rework limit reached (5)"));
+            }
+            let inbox_id = new_id("inbox");
+            let now = now_iso();
+            let _ = state
+                .update_task(&id, |t| {
+                    t.rework_count += 1;
+                    t.acceptance_state = "pending".into();
+                    t.rejection_reason = Some(reason.clone());
+                    t.state = "queued".into();
+                    t.finished_at = None;
+                    t.error = None;
+                    t.inbox.push(InboxItem {
+                        id: inbox_id.clone(),
+                        message_id: None,
+                        kind: "instruction".into(),
+                        text: format!("验收驳回意见：{reason}"),
+                        status: "queued".into(),
+                        created_at: now.clone(),
+                        consumed_at: None,
+                    });
+                })
+                .await;
+            state.schedule_task(id.clone());
+            state.bump(|m| m.rejected += 1);
+            Ok(Json(json!({
+                "decision": "task_action", "action": "reject", "task_id": id, "changed": true,
+                "task_state": "queued", "rework_count": task.rework_count + 1, "actor": actor,
+                "reply": format!("已驳回任务「{}」，将按意见返工：{}", task.title, truncate(&reason, 120)),
+                "task": state.task_view(&id).await.unwrap_or(Value::Null)["task"]
+            })))
+        }
+        other => Err(bad(format!("unknown acceptance action `{other}` (expected accept|reject)"))),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PermissionBody {
+    decision: String,
+    #[serde(default)]
+    detail: Option<String>,
+}
+
+async fn task_permission_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<PermissionBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Some(task) = state.get_task(&id).await else {
+        return Err(not_found("task not found"));
+    };
+    if task.state != "waiting_permission" {
+        return Err(bad(format!("task is in state `{}`, not waiting_permission", task.state)));
+    }
+    let decision = body.decision.trim().to_lowercase();
+    if !matches!(decision.as_str(), "approve" | "deny") {
+        return Err(bad("decision must be approve or deny"));
+    }
+    let inbox_id = new_id("inbox");
+    let now = now_iso();
+    let _ = state
+        .update_task(&id, |t| {
+            if let Some(p) = &mut t.permission {
+                p.status = if decision == "approve" { "approved".into() } else { "denied".into() };
+                p.decided_at = Some(now.clone());
+            }
+            t.inbox.push(InboxItem {
+                id: inbox_id.clone(),
+                message_id: None,
+                kind: "instruction".into(),
+                text: if decision == "approve" {
+                    "权限已批准，可继续执行该操作。".into()
+                } else {
+                    format!("权限被拒绝{}，请改用不需要该权限的方案或报告阻塞。", body.detail.as_deref().map(|d| format!("（{d}）")).unwrap_or_default())
+                },
+                status: "queued".into(),
+                created_at: now.clone(),
+                consumed_at: None,
+            });
+            t.state = "queued".into();
+            t.finished_at = None;
+        })
+        .await;
+    state.schedule_task(id.clone());
+    Ok(Json(json!({
+        "decision": "task_action", "action": "permission", "task_id": id, "changed": true,
+        "task_state": "queued", "permission": decision,
+        "reply": if decision == "approve" { "已批准权限，任务继续执行。" } else { "已拒绝权限请求，任务将尝试替代方案。" },
+        "task": state.task_view(&id).await.unwrap_or(Value::Null)["task"]
+    })))
 }
 
 // ---------------------------------------------------------------------------
@@ -830,60 +2352,92 @@ enum WorkerOutcome {
         summary: String,
         artifacts: Vec<String>,
         checks: Vec<WorkerCheck>,
+        permission_action: Option<String>,
     },
 }
 
 async fn drive_task(state: &AppState, id: &str) {
-    let Some(task) = state.get_task(id).await else {
-        return;
-    };
-    if matches!(task.state.as_str(), "done" | "failed" | "cancelled" | "waiting_input") {
+    // Stateless runs may chain (e.g. follow-up queued during a run -> next worker.continue).
+    for _loop_guard in 0..12 {
+        let Some(task) = state.get_task(id).await else {
+            return;
+        };
+        if matches!(
+            task.state.as_str(),
+            "done" | "failed" | "cancelled" | "waiting_input" | "waiting_permission" | "waiting_acceptance"
+        ) {
+            return;
+        }
+        let started = Instant::now();
+        let attempt = task.attempt + 1;
+        let purpose = if task.attempt == 0 && task.children.is_empty() {
+            "worker.start"
+        } else {
+            "worker.continue"
+        };
+        let Some(task) = state
+            .update_task(id, |t| {
+                t.attempt = attempt;
+                t.state = "running".into();
+                t.error = None;
+                if t.started_at.is_none() {
+                    t.started_at = Some(now_iso());
+                }
+            })
+            .await
+        else {
+            return;
+        };
+
+        // Stateless: every run fetches a fresh context pack.
+        let pack = state
+            .context_pack(purpose, Some(id), json!({"purpose": purpose, "task_id": id}))
+            .await;
+        let pack_chars = pack
+            .as_ref()
+            .map(|p| p.to_string().chars().count() as u64)
+            .unwrap_or(0);
+
+        // Mark queued inbox items delivered for this run (pack already includes them).
+        let task = state
+            .update_task(id, |t| {
+                for item in &mut t.inbox {
+                    if item.status == "queued" {
+                        item.status = "delivered".into();
+                    }
+                }
+            })
+            .await
+            .unwrap_or(task);
+
+        state.bump(|m| {
+            m.worker_runs += 1;
+            m.prompt_chars += pack_chars;
+        });
+
+        let outcome = if state.config.executor == "acp" {
+            execute_worker_acp(state, &task, pack.as_ref()).await
+        } else {
+            execute_worker_mock(state, &task, purpose).await
+        };
+
+        // Cancelled while running: ignore outcome.
+        if let Some(cur) = state.get_task(id).await {
+            if cur.state == "cancelled" {
+                return;
+            }
+        }
+        apply_outcome_with_timing(state, id, outcome, started).await;
+
+        // Another run needed (inbox follow-up arrived during this run, or reopen/retry).
+        let Some(cur) = state.get_task(id).await else {
+            return;
+        };
+        if cur.state == "queued" && cur.error.is_none() {
+            continue;
+        }
         return;
     }
-    let started = Instant::now();
-    let attempt = task.attempt + 1;
-    let Some(task) = state
-        .update_task(id, |t| {
-            t.attempt = attempt;
-            t.state = "running".into();
-            if t.started_at.is_none() {
-                t.started_at = Some(now_iso());
-            }
-        })
-        .await
-    else {
-        return;
-    };
-
-    // Stateless: every run fetches a fresh context pack.
-    let purpose = if attempt <= 1 && task.children.is_empty() {
-        "worker.start"
-    } else {
-        "worker.continue"
-    };
-    let pack = state
-        .context_pack(
-            purpose,
-            Some(id),
-            json!({"purpose": purpose, "task_id": id}),
-        )
-        .await;
-    let pack_chars = pack
-        .as_ref()
-        .map(|p| p.to_string().chars().count() as u64)
-        .unwrap_or(0);
-
-    state.bump(|m| {
-        m.worker_runs += 1;
-        m.prompt_chars += pack_chars;
-    });
-
-    let outcome = if state.config.executor == "acp" {
-        execute_worker_acp(state, &task, pack.as_ref()).await
-    } else {
-        execute_worker_mock(state, &task, purpose).await
-    };
-    apply_outcome_with_timing(state, id, outcome, started).await;
 }
 
 async fn execute_worker_mock(state: &AppState, task: &Task, purpose: &str) -> WorkerOutcome {
@@ -896,6 +2450,48 @@ async fn execute_worker_mock(state: &AppState, task: &Task, purpose: &str) -> Wo
         task.contract.goal.clone()
     };
     let lower = goal.to_lowercase();
+
+    // Follow-up / answer / rejection instructions delivered for this run.
+    let pending_inbox: Vec<&InboxItem> = task
+        .inbox
+        .iter()
+        .filter(|i| i.status == "delivered" || i.status == "queued")
+        .collect();
+    if !pending_inbox.is_empty() {
+        let mut notes: Vec<String> = Vec::new();
+        for item in &pending_inbox {
+            let line = format!("已处理{}：{}", if item.kind == "answer" { "回答" } else { "追加要求" }, truncate(&item.text, 160));
+            state.context_write(&task.id, "progress", &line).await;
+            state
+                .context_write(&task.id, "evidence", &format!("{}（已验证）", truncate(&item.text, 120)))
+                .await;
+            notes.push(item.text.clone());
+        }
+        let joined = truncate(&notes.join("；"), 140);
+        return WorkerOutcome::Done {
+            summary: format!("已完成：{}（已处理追加/回答：{}）", truncate(&goal, 50), truncate(&joined, 70)),
+            artifacts: vec!["output.txt".into()],
+            checks: vec![
+                WorkerCheck {
+                    name: "追加要求/回答已处理".into(),
+                    passed: true,
+                    detail: joined,
+                },
+                WorkerCheck {
+                    name: "任务结果已更新".into(),
+                    passed: true,
+                    detail: "output.txt".into(),
+                },
+            ],
+        };
+    }
+
+    // Mock branch: a task that asks for a confirmation (exercises waiting_input flow).
+    if lower.contains("先确认格式") || lower.contains("需要确认") {
+        return WorkerOutcome::NeedsInput {
+            question: "请确认期望的输出格式：Markdown 还是表格？".into(),
+        };
+    }
     let is_research = (lower.contains("调研") || lower.contains("研究") || lower.contains("research"))
         && (lower.contains("报告")
             || lower.contains("对比")
@@ -1122,6 +2718,15 @@ async fn execute_worker_acp(
         if status == "needs_input" {
             return WorkerOutcome::NeedsInput { question: summary };
         }
+        if status == "needs_permission" {
+            return WorkerOutcome::Report {
+                status: "needs_permission".into(),
+                summary,
+                artifacts,
+                checks,
+                permission_action: parsed.get("permission_action").and_then(Value::as_str).map(str::to_string),
+            };
+        }
         return WorkerOutcome::Report {
             status: if status == "waiting_children" {
                 "waiting_children".into()
@@ -1131,6 +2736,10 @@ async fn execute_worker_acp(
             summary,
             artifacts,
             checks,
+            permission_action: parsed
+                .get("permission_action")
+                .and_then(Value::as_str)
+                .map(str::to_string),
         };
     }
     WorkerOutcome::Done {
@@ -1190,6 +2799,13 @@ async fn apply_outcome_inner(
                     started_at: None,
                     finished_at: None,
                     duration_ms: None,
+                    thread_root_id: None,
+                    inbox: vec![],
+                    acceptance_policy: "auto".into(),
+                    acceptance_state: "not_required".into(),
+                    rejection_reason: None,
+                    rework_count: 0,
+                    permission: None,
                 };
                 new_children.push((child.id.clone(), child));
             }
@@ -1228,19 +2844,40 @@ async fn apply_outcome_inner(
             artifacts,
             checks,
         } => {
-            finish_task(state, id, "done", summary, artifacts, checks, None, started).await;
-            notify_parent(state, id).await;
+            handle_done(state, id, summary, artifacts, checks, started).await;
         }
         WorkerOutcome::Report {
             status,
             summary,
             artifacts,
             checks,
+            permission_action,
         } => {
             match status.as_str() {
                 "done" => {
-                    finish_task(state, id, "done", summary, artifacts, checks, None, started).await;
-                    notify_parent(state, id).await;
+                    handle_done(state, id, summary, artifacts, checks, started).await;
+                }
+                "needs_permission" => {
+                    let perm = PermRequest {
+                        id: new_id("perm"),
+                        action: permission_action.unwrap_or_else(|| "worker action".into()),
+                        detail: if summary.is_empty() { "Worker 请求执行需要权限的操作".into() } else { summary.clone() },
+                        status: "pending".into(),
+                        created_at: now_iso(),
+                        decided_at: None,
+                    };
+                    let _ = state
+                        .update_task(id, |t| {
+                            t.state = "waiting_permission".into();
+                            t.permission = Some(perm.clone());
+                            t.result = Some(TaskResult {
+                                status: "waiting_permission".into(),
+                                summary: perm.detail.clone(),
+                                artifacts,
+                                checks,
+                            });
+                        })
+                        .await;
                 }
                 "waiting_children" => {
                     let _ = state
@@ -1301,6 +2938,92 @@ async fn apply_outcome_inner(
     }
 }
 
+async fn handle_done(
+    state: &AppState,
+    id: &str,
+    summary: String,
+    artifacts: Vec<String>,
+    checks: Vec<WorkerCheck>,
+    started: Option<Instant>,
+) {
+    let Some(task) = state.get_task(id).await else {
+        return;
+    };
+    if task.state == "cancelled" {
+        return;
+    }
+    let now = now_iso();
+    // Messages that arrived while this run was executing: consume delivered ones, run again for queued.
+    let has_queued = task.inbox.iter().any(|i| i.status == "queued");
+    if has_queued {
+        let _ = state
+            .update_task(id, |t| {
+                for item in &mut t.inbox {
+                    if item.status == "delivered" {
+                        item.status = "consumed".into();
+                        item.consumed_at = Some(now.clone());
+                    }
+                }
+                t.result = Some(TaskResult {
+                    status: "running".into(),
+                    summary: summary.clone(),
+                    artifacts: artifacts.clone(),
+                    checks: checks.clone(),
+                });
+                t.state = "queued".into();
+            })
+            .await;
+        return;
+    }
+    if task.acceptance_policy == "rule" && checks.iter().any(|c| !c.passed) {
+        handle_failure(state, id, "checks failed (rule acceptance)".into(), true, started).await;
+        return;
+    }
+    if task.acceptance_policy == "human" {
+        let _ = state
+            .update_task(id, |t| {
+                for item in &mut t.inbox {
+                    if item.status == "delivered" {
+                        item.status = "consumed".into();
+                        item.consumed_at = Some(now.clone());
+                    }
+                }
+                t.state = "waiting_acceptance".into();
+                t.acceptance_state = "pending".into();
+                t.result = Some(TaskResult {
+                    status: "waiting_acceptance".into(),
+                    summary: summary.clone(),
+                    artifacts: artifacts.clone(),
+                    checks: checks.clone(),
+                });
+                t.error = None;
+                if let Some(st) = started {
+                    t.duration_ms = Some(st.elapsed().as_millis() as u64);
+                }
+            })
+            .await;
+        state.bump(|m| {
+            if let Some(st) = started {
+                m.total_latency_ms += st.elapsed().as_millis() as u64;
+            }
+        });
+        return;
+    }
+    let _ = state
+        .update_task(id, |t| {
+            for item in &mut t.inbox {
+                if item.status == "delivered" {
+                    item.status = "consumed".into();
+                    item.consumed_at = Some(now.clone());
+                }
+            }
+            t.acceptance_state = "accepted".into();
+        })
+        .await;
+    finish_task(state, id, "done", summary, artifacts, checks, None, started).await;
+    notify_parent(state, id).await;
+}
+
 async fn finish_task(
     state: &AppState,
     id: &str,
@@ -1322,6 +3045,9 @@ async fn finish_task(
             });
             t.error = error;
             t.finished_at = Some(now_iso());
+            if state_name == "done" {
+                t.acceptance_state = "accepted".into();
+            }
             if let Some(st) = started {
                 t.duration_ms = Some(st.elapsed().as_millis() as u64);
             }
@@ -1344,6 +3070,9 @@ async fn handle_failure(
     let Some(task) = state.get_task(id).await else {
         return;
     };
+    if task.state == "cancelled" {
+        return;
+    }
     if retry_on_fail && task.attempt < task.max_attempts {
         state.bump(|m| m.worker_failures += 1);
         let _ = state
@@ -1548,6 +3277,467 @@ mod tests {
         assert_eq!(simple["children"].as_array().unwrap().len(), 0);
     }
 
+
+
+    #[tokio::test]
+    async fn followup_during_running_worker_is_queued_then_consumed_in_continue_run() {
+        let ctx = mock_context().await;
+        let mut cfg = Config::for_tests(&ctx, temp_dir("inflight-followup"));
+        cfg.mock_delay_ms = 150;
+        let state = AppState::load(cfg).await;
+        let router = app(state.clone());
+
+        let (_, r) = call(
+            &router,
+            "POST",
+            "/api/v3/triggers",
+            Some(json!({"text": "写一份项目周报", "conversation_id": "c9", "requester_id": "u1"})),
+        )
+        .await;
+        let id = r["task_id"].as_str().unwrap().to_string();
+        // wait until the worker run is actually in flight
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        loop {
+            let (_, v) = call(&router, "GET", &format!("/api/v3/tasks/{id}"), None).await;
+            if v["task"]["state"] == "running" { break; }
+            assert!(Instant::now() < deadline, "task never entered running");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // follow-up arrives while running: queued in inbox, state stays running (no interrupt)
+        let (_, fu) = call(
+            &router,
+            "POST",
+            "/api/v3/triggers",
+            Some(json!({"text": "再加一个风险章节", "conversation_id": "c9", "requester_id": "u1", "message_id": "m-run"})),
+        )
+        .await;
+        assert_eq!(fu["decision"], "followup", "body={fu}");
+        assert_eq!(fu["effective"], "next_run");
+        assert_eq!(fu["task_state"], "running");
+        let (_, mid) = call(&router, "GET", &format!("/api/v3/tasks/{id}"), None).await;
+        assert_eq!(mid["task"]["state"], "running");
+        assert_eq!(mid["task"]["inbox"][0]["status"], "queued");
+
+        // after the first run completes, the engine continues with worker.continue and consumes the inbox
+        let t = wait_task(&router, &id, &["done", "waiting_acceptance"], 4000).await;
+        assert_eq!(t["state"], "done");
+        assert_eq!(t["attempt"], 2, "one continue run after the in-flight run");
+        assert!(t["result"]["summary"].as_str().unwrap().contains("风险章节"), "result={}", t["result"]);
+        assert_eq!(t["inbox"][0]["status"], "consumed");
+        let (_, metrics) = call(&router, "GET", "/api/v3/metrics", None).await;
+        assert_eq!(metrics["metrics"]["worker_runs"], 2);
+        assert_eq!(metrics["metrics"]["followups"], 1);
+    }
+
+    #[tokio::test]
+    async fn followup_status_thread_sticky_idempotency_and_inbox() {
+        let ctx = mock_context().await;
+        let state = AppState::load(Config::for_tests(&ctx, temp_dir("followup"))).await;
+        let router = app(state.clone());
+
+        // dispatch with thread root + message id
+        let (_, r) = call(
+            &router,
+            "POST",
+            "/api/v3/triggers",
+            Some(json!({"text": "写一份项目周报", "conversation_id": "c1", "requester_id": "u1", "message_id": "m1", "thread_root_id": "th1"})),
+        )
+        .await;
+        assert_eq!(r["decision"], "dispatch");
+        let task_a = r["task_id"].as_str().unwrap().to_string();
+
+        // idempotent replay of the same IM message
+        let (_, dup) = call(
+            &router,
+            "POST",
+            "/api/v3/triggers",
+            Some(json!({"text": "写一份项目周报", "conversation_id": "c1", "requester_id": "u1", "message_id": "m1", "thread_root_id": "th1"})),
+        )
+        .await;
+        assert_eq!(dup["deduplicated"], true);
+        assert_eq!(dup["task_id"], task_a.as_str());
+
+        let done = wait_task(&router, &task_a, &["done"], 2500).await;
+        assert_eq!(done["state"], "done");
+
+        // status query is answered by Status Responder (no new task, no Worker run)
+        let (_, runs_before) = call(&router, "GET", "/api/v3/metrics", None).await;
+        let worker_runs_before = runs_before["metrics"]["worker_runs"].as_u64().unwrap();
+        let (_, st) = call(
+            &router,
+            "POST",
+            "/api/v3/triggers",
+            Some(json!({"text": "周报进度如何", "conversation_id": "c1", "requester_id": "u1"})),
+        )
+        .await;
+        assert_eq!(st["decision"], "status_query", "body={st}");
+        assert_eq!(st["task_id"], task_a.as_str());
+        assert!(st["reply"].as_str().unwrap().contains("已完成"));
+        assert_eq!(st["status"]["progress_pct"], 100);
+        let (_, runs_after) = call(&router, "GET", "/api/v3/metrics", None).await;
+        assert_eq!(runs_after["metrics"]["worker_runs"].as_u64().unwrap(), worker_runs_before);
+        let (_, list) = call(&router, "GET", "/api/v3/tasks?conversation_id=c1", None).await;
+        assert_eq!(list["tasks"].as_array().unwrap().len(), 1, "status query must not create a task");
+
+        // follow-up by thread root (even for another sender) adds to inbox, reopens same task
+        let (_, fu) = call(
+            &router,
+            "POST",
+            "/api/v3/triggers",
+            Some(json!({"text": "在周报里加一个风险章节", "conversation_id": "c1", "requester_id": "u2", "thread_root_id": "th1", "message_id": "m2"})),
+        )
+        .await;
+        assert_eq!(fu["decision"], "followup", "body={fu}");
+        assert_eq!(fu["task_id"], task_a.as_str());
+        assert_eq!(fu["effective"], "reopen");
+        let done2 = wait_task(&router, &task_a, &["done", "waiting_acceptance"], 2500).await;
+        assert_eq!(done2["state"], "done");
+        assert!(done2["result"]["summary"].as_str().unwrap().contains("风险章节"), "result={}", done2["result"]);
+        let inbox = done2["inbox"].as_array().unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0]["status"], "consumed");
+        let (_, list2) = call(&router, "GET", "/api/v3/tasks?conversation_id=c1", None).await;
+        assert_eq!(list2["tasks"].as_array().unwrap().len(), 1, "follow-up must reuse the same task");
+
+        // sticky binding: sender u1 without thread gets bound to the same task
+        let (_, st2) = call(
+            &router,
+            "POST",
+            "/api/v3/triggers",
+            Some(json!({"text": "现在进展到哪了", "conversation_id": "c1", "requester_id": "u1"})),
+        )
+        .await;
+        assert_eq!(st2["decision"], "status_query");
+        assert_eq!(st2["task_id"], task_a.as_str());
+    }
+
+    #[tokio::test]
+    async fn clarification_answer_and_pending_requirement_flow() {
+        let ctx = mock_context().await;
+        let state = AppState::load(Config::for_tests(&ctx, temp_dir("clarify"))).await;
+        let router = app(state.clone());
+
+        let (_, clar) = call(
+            &router,
+            "POST",
+            "/api/v3/triggers",
+            Some(json!({"text": "帮我处理一下", "conversation_id": "c2", "requester_id": "u1"})),
+        )
+        .await;
+        assert_eq!(clar["decision"], "clarify");
+        assert_eq!(clar["kind"], "requirement");
+        assert!(!clar["clarify_id"].as_str().unwrap().is_empty());
+
+        // unrelated new-task marker drops the pending clarification and dispatches directly
+        // answer instead: next message in same conversation fills the clarification
+        let (_, ans) = call(
+            &router,
+            "POST",
+            "/api/v3/triggers",
+            Some(json!({"text": "整理一份项目周报并汇总本周进展", "conversation_id": "c2", "requester_id": "u1"})),
+        )
+        .await;
+        assert_eq!(ans["decision"], "dispatch", "body={ans}");
+        assert_eq!(ans["clarified"]["from_pending"].as_str().is_some(), true);
+        assert!(ans["task"]["request_text"].as_str().unwrap().contains("帮我处理一下"));
+        let id = ans["task_id"].as_str().unwrap().to_string();
+        let t = wait_task(&router, &id, &["done"], 2500).await;
+        assert_eq!(t["state"], "done");
+
+        // "算了" cancels a pending clarification
+        let (_, _c) = call(
+            &router,
+            "POST",
+            "/api/v3/triggers",
+            Some(json!({"text": "帮我看看", "conversation_id": "c3", "requester_id": "u1"})),
+        )
+        .await;
+        let (_, cancel) = call(
+            &router,
+            "POST",
+            "/api/v3/triggers",
+            Some(json!({"text": "算了", "conversation_id": "c3", "requester_id": "u1"})),
+        )
+        .await;
+        assert_eq!(cancel["decision"], "reply");
+        assert!(cancel["reply"].as_str().unwrap().contains("取消"));
+    }
+
+    #[tokio::test]
+    async fn needs_input_flow_resumes_after_answer() {
+        let ctx = mock_context().await;
+        let state = AppState::load(Config::for_tests(&ctx, temp_dir("waitinginput"))).await;
+        let router = app(state.clone());
+
+        let (_, r) = call(
+            &router,
+            "POST",
+            "/api/v3/triggers",
+            Some(json!({"text": "先确认格式再写周报", "conversation_id": "c4", "requester_id": "u1"})),
+        )
+        .await;
+        let id = r["task_id"].as_str().unwrap().to_string();
+        let t = wait_task(&router, &id, &["waiting_input"], 2500).await;
+        assert_eq!(t["state"], "waiting_input");
+        assert!(t["result"]["summary"].as_str().unwrap().contains("Markdown"));
+
+        // status shows blocking needs_input with next_actions answer
+        let (_, st) = call(&router, "GET", &format!("/api/v3/tasks/{id}/status"), None).await;
+        assert_eq!(st["status"]["blocking"]["kind"], "needs_input");
+        assert_eq!(st["status"]["next_actions"][0], "answer");
+
+        // answering via trigger binds by sticky -> immediate resume, no new task
+        let (_, ans) = call(
+            &router,
+            "POST",
+            "/api/v3/triggers",
+            Some(json!({"text": "用 Markdown，本周进展和下周计划两节", "conversation_id": "c4", "requester_id": "u1", "message_id": "m-ans"})),
+        )
+        .await;
+        assert_eq!(ans["decision"], "followup", "body={ans}");
+        assert_eq!(ans["effective"], "immediate");
+        let t2 = wait_task(&router, &id, &["done"], 2500).await;
+        assert_eq!(t2["state"], "done");
+        assert!(t2["result"]["summary"].as_str().unwrap().contains("Markdown"));
+        assert_eq!(t2["inbox"][0]["kind"], "answer");
+        assert_eq!(t2["inbox"][0]["status"], "consumed");
+    }
+
+    #[tokio::test]
+    async fn human_acceptance_reject_rework_accept() {
+        let ctx = mock_context().await;
+        let state = AppState::load(Config::for_tests(&ctx, temp_dir("acceptance"))).await;
+        let router = app(state.clone());
+
+        let (_, r) = call(
+            &router,
+            "POST",
+            "/api/v3/triggers",
+            Some(json!({"text": "整理一份项目周报模板", "conversation_id": "c5", "requester_id": "u1", "acceptance_policy": "human"})),
+        )
+        .await;
+        let id = r["task_id"].as_str().unwrap().to_string();
+        let t = wait_task(&router, &id, &["waiting_acceptance"], 2500).await;
+        assert_eq!(t["state"], "waiting_acceptance");
+        assert_eq!(t["acceptance_state"], "pending");
+
+        let (_, st) = call(&router, "GET", &format!("/api/v3/tasks/{id}/status"), None).await;
+        assert_eq!(st["status"]["blocking"]["kind"], "acceptance");
+        assert_eq!(st["status"]["next_actions"], json!(["accept", "reject"]));
+
+        // reject requires reason
+        let (status, _err) = call(&router, "POST", &format!("/api/v3/tasks/{id}/acceptance"), Some(json!({"action": "reject"}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, rej) = call(
+            &router,
+            "POST",
+            &format!("/api/v3/tasks/{id}/acceptance"),
+            Some(json!({"action": "reject", "reason": "缺少风险章节", "actor": "u_lead"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(rej["task_state"], "queued");
+        assert_eq!(rej["rework_count"], 1);
+
+        let t2 = wait_task(&router, &id, &["waiting_acceptance"], 2500).await;
+        assert_eq!(t2["rework_count"], 1);
+        assert!(t2["result"]["summary"].as_str().unwrap().contains("缺少风险章节"));
+
+        let (_, acc) = call(
+            &router,
+            "POST",
+            &format!("/api/v3/tasks/{id}/acceptance"),
+            Some(json!({"action": "accept", "actor": "u_lead"})),
+        )
+        .await;
+        assert_eq!(acc["task_state"], "done");
+        let t3 = wait_task(&router, &id, &["done"], 1000).await;
+        assert_eq!(t3["acceptance_state"], "accepted");
+        assert!(t3["finished_at"].is_string());
+        let (_, metrics) = call(&router, "GET", "/api/v3/metrics", None).await;
+        assert_eq!(metrics["metrics"]["rejected"], 1);
+        assert_eq!(metrics["metrics"]["accepted"], 1);
+    }
+
+    #[tokio::test]
+    async fn multi_task_disambiguation_buttons_and_fanout() {
+        let ctx = mock_context().await;
+        let state = AppState::load(Config::for_tests(&ctx, temp_dir("multitask"))).await;
+        let router = app(state.clone());
+
+        // two tasks in the same conversation: first via normal dispatch, second via explicit new-task marker
+        let (_, a) = call(&router, "POST", "/api/v3/triggers", Some(json!({"text": "写一份项目周报", "conversation_id": "c6", "requester_id": "u1"}))).await;
+        let id_a = a["task_id"].as_str().unwrap().to_string();
+        let (_, b) = call(&router, "POST", "/api/v3/triggers", Some(json!({"text": "再写一份产品发布 PPT 大纲", "conversation_id": "c6", "requester_id": "u1"}))).await;
+        assert_eq!(b["decision"], "dispatch", "body={b}");
+        let id_b = b["task_id"].as_str().unwrap().to_string();
+        assert_ne!(id_a, id_b);
+        let _ = wait_task(&router, &id_a, &["done"], 2500).await;
+        let _ = wait_task(&router, &id_b, &["done"], 2500).await;
+        let (_, list) = call(&router, "GET", "/api/v3/tasks?conversation_id=c6", None).await;
+        assert_eq!(list["tasks"].as_array().unwrap().len(), 2);
+
+        // third sender with no sticky: ambiguous follow-up -> clarify with target choices, no guessing
+        let (_, clar) = call(
+            &router,
+            "POST",
+            "/api/v3/triggers",
+            Some(json!({"text": "加一个风险章节", "conversation_id": "c6", "requester_id": "u3"})),
+        )
+        .await;
+        assert_eq!(clar["decision"], "clarify", "body={clar}");
+        assert_eq!(clar["kind"], "target");
+        let options = clar["options"].as_array().unwrap();
+        let task_opts: Vec<&Value> = options.iter().filter(|o| o.get("task_id").is_some()).collect();
+        assert_eq!(task_opts.len(), 2, "options={options:?}");
+        assert!(options.iter().any(|o| o["choice"] == "both"));
+        assert!(options.iter().any(|o| o["choice"] == "none"));
+        let target = task_opts[0]["task_id"].as_str().unwrap().to_string();
+
+        // button click: choice_task_id resolves deterministically
+        let (_, picked) = call(
+            &router,
+            "POST",
+            "/api/v3/triggers",
+            Some(json!({"text": "加一个风险章节", "conversation_id": "c6", "requester_id": "u3", "choice_task_id": target})),
+        )
+        .await;
+        assert_eq!(picked["decision"], "followup", "body={picked}");
+        assert_eq!(picked["task_id"], target.as_str());
+        let other = if target == id_a { id_b.clone() } else { id_a.clone() };
+        let _ = wait_task(&router, &target, &["done"], 2500).await;
+        let (_, other_task) = call(&router, "GET", &format!("/api/v3/tasks/{other}"), None).await;
+        assert!(other_task["task"]["inbox"].as_array().unwrap().is_empty(), "only the chosen task receives the follow-up");
+
+        // new ambiguous follow-up then "两个都加" fans out to both tasks
+        let (_, clar2) = call(
+            &router,
+            "POST",
+            "/api/v3/triggers",
+            Some(json!({"text": "加一个总结", "conversation_id": "c6", "requester_id": "u4"})),
+        )
+        .await;
+        assert_eq!(clar2["decision"], "clarify");
+        let (_, fan) = call(
+            &router,
+            "POST",
+            "/api/v3/triggers",
+            Some(json!({"text": "", "conversation_id": "c6", "requester_id": "u4", "choice": "both"})),
+        )
+        .await;
+        assert_eq!(fan["decision"], "followup", "body={fan}");
+        assert_eq!(fan["fanout"], true);
+        let ids: Vec<&str> = fan["task_ids"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(ids.contains(&id_a.as_str()) && ids.contains(&id_b.as_str()), "ids={ids:?}");
+        let ta = wait_task(&router, &id_a, &["done"], 2500).await;
+        let tb = wait_task(&router, &id_b, &["done"], 2500).await;
+        assert!(ta["inbox"].as_array().unwrap().iter().any(|i| i["text"].as_str().unwrap().contains("总结")));
+        assert!(tb["inbox"].as_array().unwrap().iter().any(|i| i["text"].as_str().unwrap().contains("总结")));
+
+        // "none" cancels instead of guessing
+        let (_, clar3) = call(&router, "POST", "/api/v3/triggers", Some(json!({"text": "加一个附录", "conversation_id": "c6", "requester_id": "u5"}))).await;
+        assert_eq!(clar3["decision"], "clarify");
+        let (_, none) = call(&router, "POST", "/api/v3/triggers", Some(json!({"text": "", "conversation_id": "c6", "requester_id": "u5", "choice": "none"}))).await;
+        assert_eq!(none["decision"], "reply");
+        assert!(none["reply"].as_str().unwrap().contains("取消"));
+    }
+
+    #[tokio::test]
+    async fn cancel_inflight_ignores_outcome_and_followup_requires_reopen_confirmation() {
+        let ctx = mock_context().await;
+        let mut cfg = Config::for_tests(&ctx, temp_dir("control"));
+        cfg.mock_delay_ms = 120;
+        cfg.retry_delay_ms = 10;
+        let state = AppState::load(cfg).await;
+        let router = app(state.clone());
+
+        let (_, r) = call(
+            &router,
+            "POST",
+            "/api/v3/triggers",
+            Some(json!({"text": "帮我调研 Rust Web 框架并输出对比报告", "conversation_id": "c7", "requester_id": "u1"})),
+        )
+        .await;
+        let id = r["task_id"].as_str().unwrap().to_string();
+        // cancel while running via task control endpoint
+        let (_, cancel) = call(&router, "POST", &format!("/api/v3/tasks/{id}/control"), Some(json!({"action": "cancel"}))).await;
+        assert_eq!(cancel["action"], "cancel");
+        assert_eq!(cancel["changed"], true);
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        let (_, after) = call(&router, "GET", &format!("/api/v3/tasks/{id}"), None).await;
+        assert_eq!(after["task"]["state"], "cancelled", "late worker outcome must be ignored: {}", after["task"]);
+
+        // follow-up on cancelled task asks for confirmation first
+        let (_, fu) = call(
+            &router,
+            "POST",
+            "/api/v3/triggers",
+            Some(json!({"text": "把结论改成表格", "conversation_id": "c7", "requester_id": "u1"})),
+        )
+        .await;
+        assert_eq!(fu["decision"], "clarify", "body={fu}");
+        assert_eq!(fu["kind"], "confirm_reopen");
+        assert!(fu["options"].as_array().unwrap().iter().any(|o| o["task_id"] == id.as_str()));
+
+        // confirm -> reopened as same task and finishes
+        let (_, conf) = call(
+            &router,
+            "POST",
+            "/api/v3/triggers",
+            Some(json!({"text": "把结论改成表格", "conversation_id": "c7", "requester_id": "u1", "confirm_reopen": true})),
+        )
+        .await;
+        assert_eq!(conf["decision"], "followup", "body={conf}");
+        assert_eq!(conf["effective"], "reopen");
+        let t = wait_task(&router, &id, &["done", "waiting_children"], 4000).await;
+        assert!(matches!(t["state"].as_str(), Some("done") | Some("waiting_children")), "state={}", t["state"]);
+
+        // /messages endpoint accepts a follow-up and /status works
+        let (status, msg) = call(&router, "POST", &format!("/api/v3/tasks/{id}/messages"), Some(json!({"text": "再补一个结论", "message_id": "api-msg-1"}))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(msg["decision"], "followup");
+        let (_, st) = call(&router, "GET", &format!("/api/v3/tasks/{id}/status"), None).await;
+        assert_eq!(st["task_id"], id.as_str());
+        assert!(st["status"]["progress_pct"].as_u64().is_some());
+
+        // retry on a non-failed task is a no-op
+        let (_, retry) = call(&router, "POST", &format!("/api/v3/tasks/{id}/control"), Some(json!({"action": "retry"}))).await;
+        assert_eq!(retry["action"], "retry");
+    }
+
+    #[tokio::test]
+    async fn permission_request_flow_via_report_endpoint() {
+        let ctx = mock_context().await;
+        let state = AppState::load(Config::for_tests(&ctx, temp_dir("permission"))).await;
+        let router = app(state.clone());
+        // a normal task paused artificially by a worker report (tool API), then approved
+        let (_, r) = call(&router, "POST", "/api/v3/triggers", Some(json!({"text": "整理一份项目周报模板", "conversation_id": "c8", "requester_id": "u1"}))).await;
+        let id = r["task_id"].as_str().unwrap().to_string();
+        let done = wait_task(&router, &id, &["done"], 2500).await;
+        assert_eq!(done["state"], "done");
+        // report needs_permission moves it to waiting_permission
+        let (status, _) = call(
+            &router,
+            "POST",
+            &format!("/api/v3/tasks/{id}/report"),
+            Some(json!({"status": "needs_permission", "summary": "需要访问生产数据库", "permission_action": "db.write"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, st) = call(&router, "GET", &format!("/api/v3/tasks/{id}/status"), None).await;
+        assert_eq!(st["task"]["state"], "waiting_permission");
+        assert_eq!(st["status"]["blocking"]["kind"], "needs_permission");
+        assert_eq!(st["task"]["permission"]["action"], "db.write");
+
+        let (_, denied) = call(&router, "POST", &format!("/api/v3/tasks/{id}/permission"), Some(json!({"decision": "deny", "detail": "不允许写生产库"}))).await;
+        assert_eq!(denied["changed"], true);
+        let after = wait_task(&router, &id, &["done"], 2500).await;
+        assert_eq!(after["state"], "done");
+        assert_eq!(after["permission"]["status"], "denied");
+        assert!(after["inbox"].as_array().unwrap().iter().any(|i| i["text"].as_str().unwrap().contains("权限被拒绝")));
+    }
+
     #[tokio::test]
     async fn spawn_and_report_tool_endpoints_and_persistence() {
         let ctx = mock_context().await;
@@ -1567,7 +3757,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
 
         // spawn endpoint validates parent & goal
-        let (status, err) = call(&router, "POST", "/api/v3/tasks/not_exist/spawn", Some(json!({"goal": "x"}))).await;
+        let (status, _err) = call(&router, "POST", "/api/v3/tasks/not_exist/spawn", Some(json!({"goal": "x"}))).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (status, err) = call(&router, "POST", &format!("/api/v3/tasks/{root_id}/spawn"), Some(json!({"goal": ""}))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);

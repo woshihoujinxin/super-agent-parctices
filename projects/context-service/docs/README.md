@@ -18,8 +18,8 @@
 
 - `ctx://org/{org_id}` → profile / departments / teams / members / members/{id}
 - `ctx://project/{id}` → overview|repo|channels
-- `ctx://thread/{conversation_id}` → summary|recent
-- `ctx://task/{id}` → contract / progress(可写) / decisions(可写) / notes(可写) / evidence(可写) / subtasks
+- `ctx://thread/{conversation_id}` → summary|recent / active-tasks（调 agent-v3 `/api/v3/tasks?conversation_id=` 投影的活跃+最近任务列表；`router.route` Pack 自动注入）
+- `ctx://task/{id}` → contract / progress(可写) / decisions(可写) / notes(可写) / evidence(可写) / subtasks / inbox（`worker.*` Pack 自动注入 `queued|delivered` 的追加/回答，不注入已 `consumed` 项；`read` 可读全部条目）
 - `ctx://agent/registry`、`ctx://agent/{id}`
 - `ctx://knowledge/experience/{id}`
 - `ctx://system/{policy|tools}`
@@ -33,7 +33,7 @@
 
 ## 测试
 
-`cargo test -p context-service`（3 tests）：router/worker pack 最短路径与字段、read（task/contract/project/thread/experience）、memory write append+etag 冲突+只读拒绝、worker.continue 带 progress、search、metrics、重启持久化、未知 URI suggestions。
+`cargo test -p context-service`（3 tests）：router/worker pack 最短路径与字段（含 `active_tasks` 与 inbox 注入）、read（task/contract/project/thread/experience/inbox）、memory write append+etag 冲突+只读拒绝、worker.continue 带 progress、search、metrics、重启持久化、未知 URI suggestions。
 
 ## 边界（当前 v3 原型）
 

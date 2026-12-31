@@ -58,6 +58,12 @@ button:disabled{opacity:.55;cursor:default}
 
   <div class="note">这是 <b>v3 独立原型</b>（agent-v3 :8092 + context-service :8091，可与 v2 生产栈共存）。Worker 每次运行都从 Context Pack 开始、把进度写回工作记忆；需要并行时自己拆子任务，子任务完成后自动用 <b>worker.continue</b> 唤醒父 Worker。当前 executor：<span id="executor" class="mono">—</span></div>
 
+  <div class="card" style="margin-top:14px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+    <input id="msg-input" placeholder="输入任意消息：写一份项目周报 / 周报进度如何 / 在周报里加一个风险章节 / 取消 …" style="flex:1;min-width:260px;padding:8px 10px;border:1px solid #cfd7e5;border-radius:8px;font:inherit"/>
+    <button class="primary" id="btn-send">发送</button>
+    <span class="sub">同一会话 <span class="mono">c_agent</span> · <span class="mono">u_me</span>；支持澄清回答、追问、进度查询、追加要求、验收与取消</span>
+  </div>
+
   <div class="grid" style="margin-top:14px">
     <div class="stat"><div class="k">触发 / 路由</div><div class="v" id="st-triggers">—</div><div class="h" id="st-router">—</div></div>
     <div class="stat"><div class="k">Worker 运行</div><div class="v" id="st-worker">—</div><div class="h" id="st-failures">—</div></div>
@@ -80,6 +86,10 @@ button:disabled{opacity:.55;cursor:default}
         <div style="font-weight:750;margin-bottom:6px">Context Pack 预览 <span class="sub" id="pack-title"></span></div>
         <div id="pack-body"><div class="empty">点任务上的“查看 Worker Context Pack”</div></div>
       </div>
+      <div class="card" id="last-options" style="display:none">
+        <div style="font-weight:750;margin-bottom:6px">需要你选择 / 处理</div>
+        <div id="last-options-body" class="actions"></div>
+      </div>
       <div class="card">
         <div style="font-weight:750;margin-bottom:6px">最近触发结果</div>
         <pre class="context-pre" id="last-event" style="max-height:150px;margin-top:0">—</pre>
@@ -100,9 +110,11 @@ button:disabled{opacity:.55;cursor:default}
   const $ = (id) => document.getElementById(id);
   let tasks = [];
   let busy = false;
+  let lastResp = null;
+  let msgSeq = 0;
   function esc(v){ return String(v==null?"":v).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;"); }
   function toast(msg){ const el=$("toast"); el.textContent=msg; el.style.display="block"; clearTimeout(toast._t); toast._t=setTimeout(()=>el.style.display="none",3200); }
-  const STATE = { done:["green","完成"], running:["blue","运行中"], queued:["amber","排队"], waiting_children:["amber","等子任务"], waiting_input:["amber","等人回答"], failed:["red","失败"], cancelled:["gray","已取消"] };
+  const STATE = { done:["green","完成"], running:["blue","运行中"], queued:["amber","排队"], waiting_children:["amber","等子任务"], waiting_input:["amber","等人回答"], waiting_permission:["amber","等权限"], waiting_acceptance:["violet","等验收"], failed:["red","失败"], cancelled:["gray","已取消"] };
   function pill(s){ const it=STATE[s]||["gray",s||"?"]; return `<span class="badge ${it[0]}">${esc(it[1])}</span>`; }
   async function getJSON(url, opts){ const r=await fetch(url, opts); if(!r.ok) throw new Error("HTTP "+r.status); return r.json(); }
   async function postJSON(url, body){ return getJSON(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}); }
@@ -144,8 +156,14 @@ button:disabled{opacity:.55;cursor:default}
             <div class="task-title">${esc(t.title||t.request_text||t.id)}</div>
             <div class="task-id">${esc(t.id)} · attempt ${t.attempt??0}${t.duration_ms!=null?` · ${t.duration_ms} ms`:""}</div>
           </div>
-          <div class="task-meta">${pill(t.state)} <button data-pack="${esc(t.id)}" style="padding:3px 8px;font-size:11.5px">查看 Worker Context Pack</button></div>
+          <div class="task-meta">${pill(t.state)}
+            ${t.acceptance_policy!=="auto"?`<span class="badge gray">验收 ${esc(t.acceptance_state||"—")}${t.rework_count?` · 返工 ${t.rework_count}`:""}</span>`:""}
+            <button data-pack="${esc(t.id)}" style="padding:3px 8px;font-size:11.5px">查看 Worker Context Pack</button>
+            ${taskActions(t)}
+          </div>
         </div>
+        ${t.permission&&t.permission.status==="pending"?`<div class="task-sum">🔐 权限请求：<b>${esc(t.permission.action)}</b> — ${esc(t.permission.detail||"")}</div>`:""}
+        ${(t.inbox||[]).length?`<div class="task-sum">收件箱：${(t.inbox||[]).map(i=>`<span class="badge ${i.status==="consumed"?"green":"amber"}">${esc(i.kind)} · ${esc(i.status)}</span> ${esc(i.text)}`).join(" ｜ ")}</div>`:""}
         <div class="task-sum">${esc(res.summary||"")}</div>
         ${checks.length?`<ul class="checks">${checks.map(c=>`<li>${c.passed?"✅":"❌"} ${esc(c.name)} <span class="mono">${esc(c.detail||"")}</span></li>`).join("")}</ul>`:""}
         ${kids.length?`<div class="children">${kids.map(c=>`<div class="child"><span>${pill(c.state)}</span><div><div class="child-title">${esc(c.title||c.id)} <span class="mono">${esc(c.id)} · attempt ${c.attempt??0}</span></div><div class="child-sum">${esc((c.result||{}).summary||"")}</div></div></div>`).join("")}</div>`:""}
@@ -153,6 +171,71 @@ button:disabled{opacity:.55;cursor:default}
     }).join("");
     box.querySelectorAll("[data-pack]").forEach(btn=>{
       btn.onclick=()=>showPack(btn.getAttribute("data-pack"));
+    });
+    box.querySelectorAll("[data-act]").forEach(btn=>{
+      btn.onclick=()=>taskAction(btn.getAttribute("data-act"), btn.getAttribute("data-id"));
+    });
+  }
+
+  function taskActions(t){
+    const out=[];
+    const b=(act,label)=>`<button data-act="${act}" data-id="${esc(t.id)}" style="padding:3px 8px;font-size:11.5px">${label}</button>`;
+    if(t.state==="waiting_acceptance"){
+      out.push(b("accept","✓ 接受"));
+      out.push(b("reject","✗ 驳回"));
+    }
+    if(t.state==="waiting_permission"){
+      out.push(b("approve","✓ 批准权限"));
+      out.push(b("deny","✗ 拒绝权限"));
+    }
+    if(["running","queued","waiting_children","waiting_input","waiting_acceptance","waiting_permission"].includes(t.state)){
+      out.push(b("cancel","取消任务"));
+    }
+    if(["failed","cancelled"].includes(t.state)){
+      out.push(b("retry","重试"));
+    }
+    return out.join(" ");
+  }
+
+  async function taskAction(act, id){
+    try{
+      let r;
+      if(act==="accept"||act==="reject"){
+        const body={action:act, actor:"u_me"};
+        if(act==="reject"){
+          const reason=prompt("驳回原因（必填）：","缺少风险章节");
+          if(!reason) return;
+          body.reason=reason;
+        }
+        r=await postJSON(`${V3}/api/v3/tasks/${id}/acceptance`, body);
+      }else if(act==="approve"||act==="deny"){
+        r=await postJSON(`${V3}/api/v3/tasks/${id}/permission`, {decision:act, detail: act==="deny" ? (prompt("拒绝说明（可选）：","")||"") : undefined});
+      }else{
+        r=await postJSON(`${V3}/api/v3/tasks/${id}/control`, {action:act});
+      }
+      lastResp=r;
+      $("last-event").textContent = JSON.stringify(r, null, 2);
+      renderOptions();
+      toast(r.reply||("已执行 "+act));
+      await refresh();
+    }catch(e){ toast("失败: "+e.message); }
+  }
+
+  function renderOptions(){
+    const box=$("last-options"), body=$("last-options-body");
+    const r=lastResp;
+    if(!r || r.decision!=="clarify" || !(r.options||[]).length){ box.style.display="none"; return; }
+    box.style.display="block";
+    body.innerHTML = `<div style="flex-basis:100%;color:var(--soft);font-size:12px">${esc(r.question||"")}</div>` +
+      (r.options||[]).map((o,i)=>`<button data-opt="${i}">${esc(o.title||o.task_id||o.choice)}</button>`).join("");
+    body.querySelectorAll("[data-opt]").forEach(btn=>{
+      btn.onclick=()=>{
+        const o=r.options[Number(btn.getAttribute("data-opt"))];
+        const extra={};
+        if(o.choice) extra.choice=o.choice;
+        if(o.task_id) extra.choice_task_id=o.task_id;
+        trigger(r.kind==="confirm_reopen" ? "确认重跑" : "", "选择", extra);
+      };
     });
   }
 
@@ -169,13 +252,20 @@ button:disabled{opacity:.55;cursor:default}
     }catch(e){ $("pack-body").innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`; }
   }
 
-  async function trigger(text, label){
+  async function trigger(text, label, extra){
     if(busy) return; busy=true;
-    const buttons=["btn-reply","btn-clarify","btn-research"]; buttons.forEach(id=>$(id).disabled=true);
+    const buttons=["btn-reply","btn-clarify","btn-research","btn-send"]; buttons.forEach(id=>$(id).disabled=true);
     try{
-      const r = await postJSON(V3+"/api/v3/triggers",{text, conversation_id:"c_agent", requester_id:"u_me", requester_name:"你", member_id:"u_me"});
+      msgSeq += 1;
+      const body = Object.assign({
+        text, conversation_id:"c_agent", requester_id:"u_me", requester_name:"你", member_id:"u_me",
+        message_id: "web_"+Date.now()+"_"+msgSeq
+      }, extra||{});
+      const r = await postJSON(V3+"/api/v3/triggers", body);
+      lastResp = r;
       $("last-event").textContent = JSON.stringify(r, null, 2);
-      toast(label+": "+(r.decision||"?"));
+      renderOptions();
+      toast(label+": "+(r.dedupicated?"重复消息":(r.decision||"?")));
       await refresh();
     }catch(e){ toast("失败: "+e.message); }
     finally{ busy=false; buttons.forEach(id=>$(id).disabled=false); }
@@ -185,6 +275,11 @@ button:disabled{opacity:.55;cursor:default}
   $("btn-clarify").onclick = ()=>trigger("帮我处理一下","clarify");
   $("btn-research").onclick = ()=>trigger("帮我调研 Rust Web 框架并输出对比报告","dispatch");
   $("btn-refresh").onclick = ()=>{ refresh(); toast("已刷新"); };
+  $("btn-send").onclick = ()=>{
+    const el=$("msg-input"); const text=el.value.trim(); if(!text){ toast("请输入消息"); return; }
+    el.value=""; trigger(text, "发送");
+  };
+  $("msg-input").addEventListener("keydown", (e)=>{ if(e.key==="Enter") $("btn-send").click(); });
   refresh();
   setInterval(refresh, 1500);
 })();
