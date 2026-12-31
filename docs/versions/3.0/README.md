@@ -97,7 +97,7 @@ python scripts/compare_v3.py
 ## 当前边界（诚实说明）
 
 - 对比默认使用确定性 mock 执行器（v2 的 `-Deterministic` mock agent 与 v3 的 mock router/worker），**证明的是架构行为差异与可运行性**，不代表真实 LLM 下的成功率/耗时。
-- `V3_EXECUTOR=acp` 已通过真实 acp-bridge + `scripts/mock-acp-agent.mjs` 协议链路验证（Worker 产出文件、上传 artifact、经验采集、直连持久会话 resume）；**尚未用真实 LLM agent（需要本机 opencode/codex/doubao 等）做质量/时延评测**。
+- `V3_EXECUTOR=acp` 已用真实 `opencode` / `codex` / `doubao` 验证：单 Worker 建文件任务、Inbox 追加返工（同任务 attempt=2）、artifact 上传、直连持久会话 resume 全部通过（opencode/codex/doubao 各自实测，详见 `USER-GUIDE.md` §8.1 与 `IMPLEMENTATION-STATUS.md` §3.4）；**真实 LLM 自动拆子任务树尚未专项验证**。`codex` 依赖本机 CCR 桌面应用运行（:3456）。
 - 已接入：im-service 触发与卡片动作转发（WebUI 私聊/群 @）、Admin Console v3 页面、artifact 上传、experience draft 采集、SSE 事件流、审计日志。**未接** Mattermost/飞书宿主插件；Mattermost 需要宿主侧转发到 im-service/agent-v3。
 - 权限：任务级 `needs_permission` + 人工 approve/deny 重跑已实现；ACP 进程内挂起式交互审批未改 bridge（直连 ACP lane 默认不自动批准权限）。
 - 未做：多数字员工互触发防循环、预算/并发队列限流、细粒度权限 token/作用域；v3 默认只绑定 `127.0.0.1`。

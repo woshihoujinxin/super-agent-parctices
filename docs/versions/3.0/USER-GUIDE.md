@@ -20,7 +20,7 @@ v3 是 Super Agent 的第二套执行架构：
 **选 v2**：需要现有 Planner + 工单/Artifact/经验采集的成熟链路。  
 **选 v3**：希望 Router 不拆任务、Worker 自拆任务树、后续消息/进度查询/消歧/验收形成闭环，且可逐步迁移。
 
-> 真实模型执行走 `V3_EXECUTOR=acp`（通过 acp-bridge 调 ACP agent）；`mock` executor 是确定性回归/演示用，不代表真实模型质量。
+> 真实模型执行走 `V3_EXECUTOR=acp`（通过 acp-bridge 调 ACP agent）；`mock` executor 是确定性回归/演示用。已用真实 `opencode` / `codex` / `doubao` 完成端到端实测（见 §8.1）；`codex` 依赖本地 CCR 桌面应用在运行（:3456）。
 
 ---
 
@@ -41,7 +41,8 @@ pwsh scripts/start-all.ps1 -Engine v3
 #    v3 演示台：     http://127.0.0.1:8092/demo
 ```
 
-**没有真实 ACP agent（opencode/codex/doubao 等）也能完整试 v3**：
+本机已装好 `opencode`、`codex`、`doubao`（在 `C:\develop\nvm\prefix`，已登录）；`codex` 需先启动本机 **Claude Code Router 桌面应用**（CCR :3456，`Claude Code Router.exe`）。  
+**想不调真实模型快速回归/演示**：
 
 ```powershell
 # A. 确定性 mock executor（最快，不依赖 bridge）
@@ -240,7 +241,7 @@ python scripts/sa_v3.py report --status done --summary "完成" --artifact repor
 | 配置 | 默认 | 说明 |
 |---|---|---|
 | `V3_EXECUTOR` | `mock`（standalone脚本）/ `acp`（start-all 非 Deterministic） | `mock` 确定性模拟；`acp` 经 acp-bridge 执行真实 ACP agent |
-| `V3_AGENT` | `opencode` | ACP adapter id（见 acp-bridge `/api/agents`：opencode/dsh/codex/pi/zcode/workbuddy/claudecode/doubao/mock 等） |
+| `V3_AGENT` | `opencode` | ACP adapter id：已实测 `opencode`、`codex`、`doubao`；其他可选 dsh/pi/zcode/workbuddy/claudecode/mock（见 acp-bridge `/api/agents`） |
 | `BRIDGE_URL` | `http://127.0.0.1:8086` | acp-bridge 地址 |
 | `V3_BIND` | `127.0.0.1:8092` | agent-v3 监听 |
 | `V3_DATA_DIR` | `projects/agent-v3/artifacts/data` | 任务/审计/幂等持久化目录 |
@@ -266,7 +267,7 @@ python scripts/sa_v3.py report --status done --summary "完成" --artifact repor
 
 ### 7.1 ACP Worker 提示与协议约定
 
-- 每次 run 新建 ACP 会话（`auto_resume=false`，无状态），prompt 含 `role=worker`、任务 id/目标/验收标准、Context Pack 摘要与工具说明（`sa_v3.py`、`/spawn`、`/report`）。
+- 每次 run 新建 ACP 会话（`auto_resume=false`，无状态），prompt 含 `role=worker`、任务 id/目标/验收标准、**本轮 Inbox 追加/回答强制段**、Context Pack 摘要与工具说明（`sa_v3.py`、`/spawn`、`/report`）。
 - Worker 输出末尾的 ```json 代码块：`{"status":"done|needs_input|needs_permission|waiting_children|failed","summary":"...","artifacts":[],"checks":[{"name","passed","detail"}],"permission_action":"..."}`。
 - 若 `artifacts` 为空，会枚举任务工作区顶层文件（≤8MB，忽略隐藏文件/`uploads`/`artifacts`）作为产物。
 - 任务结束/失败/取消会自动上传产物（若配置 `ARTIFACT_URL`）、发送 IM 卡片/消息（若配置 `IM_URL`）、采集经验（若配置 `EXPERIENCE_URL`）。
@@ -293,7 +294,23 @@ python scripts/compare_v3.py              # v2 vs v3 确定性对比（需 8081�
 4. 再发 `写一个 PPT 大纲` → 第 2 个任务；换一个用户/无 sticky 发 `加一个风险章节` → 收到 Confirm 选项卡；点“两个都加” → 两个任务都收到追加。
 5. 通过 API 创建 `acceptance_policy=human` 任务 → Delivery 卡“待验收” → 点“驳回并返工”填原因 → 重跑后再次待验收 → 点“接受交付” → 状态完成。
 6. Admin Console「v3 任务与事件」可看到上述任务、指标与审计事件；经验库出现对应 `draft` 条目，发布后可被检索。
-7. 可选：`V3_EXECUTOR=acp V3_AGENT=mock` 走真实 acp-bridge 协议路径，验证产出文件上传与直连会话 resume。
+7. 可选：`V3_EXECUTOR=acp V3_AGENT=mock` 走真实 acp-bridge 协议路径（mock ACP agent），验证产出文件上传与直连会话 resume。
+8. 真实模型验证：直接 `pwsh scripts/start-all.ps1 -Engine v3`（默认 `V3_EXECUTOR=acp`、`V3_AGENT=opencode`；改 `$env:V3_AGENT="codex"` 或 `"doubao"` 即可切适配器）。
+
+### 8.1 真实 LLM 实测结果（2026-12-31，当前分支代码）
+
+同一套端到端动作：派发建文件任务 → 追加消息（Inbox 指令、同任务 reopen）修改文件 → 直连会话两次：
+
+| 适配器 | 首次执行 | 追加修改（同任务 attempt=2） | 产物上传 | 直连会话 |
+|---|---|---|---|---|
+| `opencode` | 20.0s 成功 | 17.2s 成功 | 成功 | 两次同 session `resumed=true`，回复 OK |
+| `codex`（经本机 CCR） | 33.2s 成功 | 237.3s 成功（模型较慢） | 成功 | 两次同 session `resumed=true` |
+| `doubao` | 21.0s 成功 | 49.7s 成功 | 成功 | 两次同 session `resumed=true`，回复 OK |
+
+注意：
+- `codex` 如果报 `405 ... /v1/responses` 或卡住，先确认 **Claude Code Router 桌面应用** 在运行（`http://127.0.0.1:3456/health` 应返回 `core: http://127.0.0.1:3457`）；不要用 `ccr-cli.js start` 代替桌面应用（缺 renderer/API 路由会 405）。
+- 取消 ACP 任务已传 `run_id`（`v3_{task}_{attempt}`），可命中 bridge 在途 run。
+- 真实 LLM 当前验证覆盖单 Worker 执行、Inbox 追加返工、产物上传、直连会话；**自动拆子任务树（`waiting_children` + 父汇总）目前由 mock 覆盖，尚未做真实模型专项测试**。
 
 ---
 

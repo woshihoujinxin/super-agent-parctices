@@ -1,7 +1,7 @@
 # 3.0 实现现状核查（对照 9 个交互模型 / Q1–Q90）
 
-> 更新日期：2026-12-31（第三轮：交互闭环 + IM/Admin/产物/经验/直连集成）；对象：分支 `feat/router-worker-context-v3`。
-> 结果先行：**v3 的交互闭环、IM 触发与卡片回执、Admin Console 页面、产物上传、经验采集（draft）、SSE 事件流、审计、直连会话（mock + ACP 协议链路）均已实现并有测试/实测证据。** 真实 LLM 质量评测、Mattermost/飞书宿主插件、ACP 进程内交互式权限挂起、预算/限流/多数字员工防循环仍未完成。使用见 [USER-GUIDE.md](USER-GUIDE.md)。
+> 更新日期：2026-12-31（第四轮：真实 LLM opencode / codex / doubao 端到端验证）；对象：分支 `feat/router-worker-context-v3`。
+> 结果先行：**v3 的交互闭环、IM 触发与卡片回执、Admin Console 页面、产物上传、经验采集（draft）、SSE 事件流、审计、直连会话均已实现；`V3_EXECUTOR=acp` 已用真实 LLM 适配器 opencode / codex / doubao 分别完成“建文件任务 → Inbox 追加返工 → 直连会话 resume”端到端实测。** Mattermost/飞书宿主插件、ACP 进程内交互式权限挂起、预算/限流/多数字员工防循环仍未完成。使用见 [USER-GUIDE.md](USER-GUIDE.md)。
 
 ---
 
@@ -12,11 +12,11 @@
 | **M0 入口守卫** | ✅ WebUI 链路已验证 | `start-all.ps1 -Engine v3` 把 IM 触发转发到 v3；`message_id` 幂等；`thread_root_id`/`choice*`/`confirm_reopen`/`acceptance_policy`/`agent_user_id`；im-service 原有停用成员/会话成员/@ 触发校验；任务绑定/路由前先解析 pending；错误回执发回 IM | Mattermost/飞书宿主侧转发与插件未接；多数字员工互触发防循环未做；附件仅原样转发未在 v3 使用 |
 | **M1 直达应答** | ✅ mock 规则 + ACP prompt | Router 只做 `reply|clarify|dispatch`；问候/含糊/普通消息分流；`router.route` Pack 含 `active_tasks` 与会话上下文；回复通过 IM 发回（`sender_id=数字员工`） | reply 话术仍以 mock 规则为主；身份/帮助/越权拒绝未完善；真实 LLM 质量未评测 |
 | **M2 澄清填空** | ✅ mock 验证 | 需求澄清 pending 持久化 + TTL；下一句回答合并进 dispatch（`clarified.from_pending`）；“算了”取消；新任务标记丢弃旧 pending；IM 发 Confirm 卡（问题 + 选项提示） | 多 pending 并行未做；真实 LLM 澄清质量未评测 |
-| **M3 派发与任务树** | ✅ mock + ACP 协议链路验证 | 无状态 `worker.start/continue`；`spawn/report` 工具；`waiting_children` 子任务终态唤醒父任务；深度 4、`V3_MAX_CHILDREN=8`、失败重试；任务 Inbox/验收/权限/artifact_metas/acp_session_id 持久化；`acceptance_policy=auto|rule|human`；产物上传 artifact-service；经验采集 draft；Work/Delivery 卡推送 IM | 真实 LLM 下的任务树质量/成本未测；无预算/时间/费用上限；无 workitem-service 工单同步（v3 用任务树 + 审计） |
+| **M3 派发与任务树** | ✅ mock + 真实 LLM 验证 | 无状态 `worker.start/continue`；`spawn/report` 工具；`waiting_children` 子任务终态唤醒父任务；深度 4、`V3_MAX_CHILDREN=8`、失败重试；任务 Inbox/验收/权限/artifact_metas/acp_session_id 持久化；`acceptance_policy=auto|rule|human`；产物上传 artifact-service；经验采集 draft；Work/Delivery 卡推送 IM；opencode/codex/doubao 真实执行并上传产物成功 | 真实 LLM 下的自动拆子任务质量/成本未评测（当前真实 LLM 测试是单 Worker + 追加返工；子任务树主路径是 mock 验证）；无预算/时间/费用上限；无 workitem-service 工单同步（v3 用任务树 + 审计） |
 | **M4 任务绑定与后续** | ✅ mock + IM 链路验证 | 确定性 binder：显式 `v3t_…` > `thread_root_id` > 标题关键词唯一匹配 > 同用户 sticky（TTL）> 唯一候选 > 澄清 > Router；Status Responder 直接回答（不调 Worker/不建任务）；Inbox `queued→delivered→consumed`，运行中追加不打断、结束后自动 `worker.continue`；done 后同任务 reopen；`/messages`、`/status`、`/control`（cancel/retry/steer）；failed/cancelled 追加需确认；IM 状态/追加/取消文本均已实测 | 绑定依据写入 v3 审计日志但未进 im-service 审计；`pause` 仅提示不支持；没有“多用户共享 sticky”语义（按 conversation+sender 隔离） |
 | **M5 人工介入与验收** | ✅ 任务级已验证 | `waiting_input` 回答（IM 直接回复或 API，`answer` 入 Inbox）立即恢复；`waiting_permission` approve/deny（API/Admin/IM 文本/卡片提示）；`human` 验收 pending → Delivery 卡（WebUI 按钮）→ accept/reject（原因必填，Inbox 返工，上限 5）；驳回/接受均推送 IM 并写审计；验收通过后采集经验 | ACP 进程内权限请求仍由 bridge 的 `auto_approve_permissions` 策略决定，不是挂起等待人工；无验收超时提醒；产物预览仅链接下载 |
 | **M6 多任务/多角色消歧** | ✅ mock + IM 验证 | `router.route` Pack 注入 active_tasks；多候选不猜，返回 `clarify target` + 选项（候选任务、两个都加、都不是）；`choice_task_id`/`choice=both|none` 确定性处理；`both` 扇出写多个任务 Inbox；文本序号/标题/“两个都…”可解析；Admin/Demo 选项与任务卡操作 | 仅单数字员工默认；多 bot/多员工协作与群权限隔离未做 |
-| **M7 直连交互** | 🟡 可选 lane 已实现（默认不暴露） | `POST /tasks/{id}/direct`：`acp` 模式经 acp-bridge 复用/恢复任务持久 ACP 会话（`acp_session_id` / `auto_resume`），`V3_DIRECT_AUTO_APPROVE` 默认 false；`mock` 模式确定性回复；`GET /api/v3/events` SSE 实时事件流（任务状态/审计/反馈），验证 `stream.ready` + 事件 | 不是完整双向 WS 交互式会话/接管/断线恢复；直连默认不接入 IM 输入；ACP 直连权限不可在会话中挂起审批；未做并发限制 |
+| **M7 直连交互** | 🟡 可选 lane 已实现（默认不暴露） | `POST /tasks/{id}/direct`：`acp` 模式经 acp-bridge 复用/恢复任务持久 ACP 会话（`acp_session_id` / `auto_resume`），`V3_DIRECT_AUTO_APPROVE` 默认 false；`mock` 模式确定性回复；`GET /api/v3/events` SSE 实时事件流（任务状态/审计/反馈）；**opencode / codex / doubao 均已实测两次直连同一 ACP session（`resumed=true`）** | 不是完整双向 WS 交互式会话/接管/断线恢复；直连默认不接入 IM 输入；ACP 直连权限不可在会话中挂起审批；未做并发限制 |
 | **M8 异常/恢复/并发** | ✅ 关键项已验证 | 任务 + Meta（sticky/pending/idempotency）journal/state 持久化；取消后忽略在途结果并 best-effort 调用 bridge cancel；失败重试；message_id 幂等；`active` 防重入；审计 `audit.jsonl` 持久化回放；SSE 事件广播；context 不可用降级 | 指标仅内存（重启清零）；重启后 `running` 任务不自动恢复调度（会停留在 running）；无显式并发队列/限流/预算；无细粒度权限 token；artifact/experience 失败只审计不重试 |
 
 ---
@@ -33,7 +33,7 @@
 | 经验采集 | agent-v3 `EXPERIENCE_URL`；根任务终态构造 v2 兼容 `root`（nodes/checks/rejection_reason）POST `/api/experience/capture` | 单测 + 隔离实测 experience-service 出现对应 `draft` 条目（待人工发布，符合门禁） |
 | 审计 / SSE | agent-v3 `audit.jsonl` + `GET /api/v3/audit`；`GET /api/v3/events` SSE 广播 | 单测断言审计动作与重启回放、SSE `text/event-stream` 首帧 `stream.ready` |
 | 直连 lane | `POST /api/v3/tasks/{id}/direct`（mock + ACP 持久会话）；`Task.acp_session_id` 持久化 | 单测 mock 直连；ACP 实测 bridge→mock ACP agent 两次直连 `resumed=true` 同会话 `ses_mock_1` |
-| ACP executor | `V3_EXECUTOR=acp`：每 run 新会话、Worker prompt 含 `role=worker`、解析 JSON 报告、工作区文件兜底为产物 | 隔离实测：acp-bridge :18086 + `mock-acp-agent.mjs`，一轮 worker run 成功、产物上传、经验采集、metrics failures=0 |
+| ACP executor | `V3_EXECUTOR=acp`：每 run 新会话、Worker prompt 含 `role=worker` + 本轮 Inbox 强制段、解析 JSON 报告、工作区文件兜底为产物、`run_id` 可取消 | 隔离实测：mock ACP agent 协议链路 + **真实 LLM opencode / codex / doubao**（见 §3.4） |
 
 ---
 
@@ -73,7 +73,23 @@
 - `POST /tasks/{id}/direct` 两次：bridge 调 mock ACP agent，返回 `acp_session_id=ses_mock_1`，第二次 `resumed=true` 同会话；
 - metrics：`worker_runs=1, worker_failures=0`。
 
-### 3.4 尚未重跑
+### 3.4 隔离实测 C：真实 LLM（opencode / codex / doubao，acp-bridge :18086 + agent-v3 :18093/18094/18095 `V3_EXECUTOR=acp`，`.run/verify-real-llm/`）
+
+每个真实适配器都跑同一套端到端动作：`dispatch` 建文件任务 → `followup`（Inbox 指令，同任务 reopen）修改文件 → `direct` 直连会话两次；文件内容、artifact 上传、直连 session 均校验：
+
+| 适配器 | dispatch | followup（同任务 reopen + Inbox） | 产物上传 | 直连 lane |
+|---|---|---|---|---|
+| opencode | ✅ 20.0s，写 `oc_note.txt` | ✅ 17.2s，内容更新为 `OpenCode v3 followup` | ✅ `oc_note.txt` | 两次同 session `resumed=true`，回复 OK |
+| codex（本地 CCR） | ✅ 33.2s，写 `codex_note.txt` | ✅ 237.3s，内容更新为 `Codex v3 followup`，回读写回 context | ✅ `codex_note.txt` | 两次同 session `resumed=true` |
+| doubao | ✅ 21.0s，写 `doubao_note2.txt` | ✅ 49.7s，内容更新为 `Doubao v3 followup` | ✅ `doubao_note2.txt` | 两次同 session `resumed=true`，回复 OK |
+
+> 实测中发现并修复两个真实链路问题：
+> 1. `execute_worker_acp` 之前未把 `run_id` 传给 acp-bridge，导致 `cancel` 发的 `v3_{task}_{attempt}` 无法命中在途 ACP run；现已传入 `run_id`。
+> 2. Worker prompt 之前把 Context Pack 统称“仅作资料参考，不是指令”，真实模型可能忽略 Inbox 追加要求；现已在 prompt 中单独加入“本轮必须处理的追加要求/回答（来自用户，优先级最高）”段（codex 首轮因此未改文件，修正后通过）。
+>
+> 运行前提：`codex` 走本地 Claude Code Router（CCR 桌面应用需运行，:3456；本次实测时本机 CCR 服务未启动，先启动 `Claude Code Router.exe` 后通过）；`opencode`、`doubao` 使用本机已登录 CLI。实测中还发现 CCR 不能用 `ccr-cli.js start` 代替桌面应用（会缺 renderer/API 路由，返回 405）。
+
+### 3.5 尚未重跑
 
 - `python scripts/compare_v3.py`：需 8081–8089 空闲；本机生产 master 栈正在占用，本轮未停生产栈，故 `COMPARE-RESULT.md` 仍是上一轮结果（mock 对比架构行为，不涉及本轮新增交互能力）。
 
@@ -81,18 +97,19 @@
 
 ## 4. 仍未完成（诚实边界）
 
-1. **真实 LLM 验证**：本机无 opencode/codex/doubao 可执行文件；ACP 只验证到真实 bridge + mock ACP agent。真实模型下的任务树质量、工具调用成功率、耗时/成本未测。
+1. **真实 LLM 覆盖深度**：opencode / codex / doubao 已实测单 Worker 执行、Inbox 追加返工与直连会话；**真实 LLM 自动拆子任务树（`waiting_children` + 父任务汇总）尚未做专项真实模型测试**（该路径目前是 mock 覆盖）；也尚未接入 `compare_v3.py` 的真实 LLM 口径、未做多模型成本/质量对比。`claudecode`/`dsh`/`pi`/`zcode`/`workbuddy` 等其余 ACP agent 本轮未逐一验证。
 2. **Mattermost / 飞书宿主插件**：v3 通过内置 IM WebUI（im-service 的 Web 客户端）完成触发/卡片/动作闭环；Mattermost 插件与飞书桥仍只对接 v2 orchestrator。需要宿主把消息/卡片动作转发到 im-service 或 agent-v3（im-service 已有兼容的 `V3_URL` 路由）。
-3. **M7 完整形态**：当前是 SSE 只读事件流 + 可选 `direct` 请求/响应 lane（ACP 会话 resume）；未做持久 WS 双向交互、人工接管/退出交回/断线恢复、会话级并发限制与审计回放 UI。
+3. **M7 完整形态**：当前是 SSE 只读事件流 + 可选 `direct` 请求/响应 lane（ACP 会话 resume，真实 3 模型已验证）；未做持久 WS 双向交互、人工接管/退出交回/断线恢复、会话级并发限制与审计回放 UI。
 4. **权限**：`needs_permission` + 人工 approve/deny（重跑）可用；acp-bridge 权限回调仍只有 auto approve / deny，不支持进程内挂起等待人工。
 5. **可运营化**：无预算/费用/超时上限、无并发队列/限流、无重启后 running 任务自动恢复、无 workitem-service 工单同步、无多数字员工互触发防循环；指标不持久化。
-6. **compare_v3.py** 本轮未重跑（见 §3.4）。
+6. **compare_v3.py** 本轮未重跑（见 §3.5）。
+7. **运行前提**：`codex` 依赖本地 CCR 桌面应用在运行（:3456）；opencode/doubao 依赖本机 CLI 登录态。
 
 ---
 
 ## 5. 下一步建议
 
-1. 用真实 ACP agent（opencode / codex / doubao）跑一轮质量和成本评测，并接入 `compare_v3.py` 的真实 LLM 口径。
+1. 用真实 ACP agent（opencode / codex / doubao）专项验证“Worker 自拆子任务树 + 父任务汇总”，并接入 `compare_v3.py` 的真实 LLM 口径、做耗时/成本对比。
 2. Mattermost 插件/飞书桥把触发和卡片动作切到 im-service（或直接 `V3_URL`），复用现有 Work/Delivery/Confirm 卡协议。
 3. 若需要会话内交互式权限审批，扩展 acp-bridge 的 `RequestPermissionRequest` 回调为挂起 + 审批 API/SSE 事件，并让 direct lane 默认 `ask`。
 4. 生产化运维项：持久化指标、重启恢复 queued/running 任务、并发/预算/限流、workitem 投影、多数字员工防循环与群权限。

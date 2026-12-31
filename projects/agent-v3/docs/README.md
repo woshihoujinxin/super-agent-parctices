@@ -32,7 +32,7 @@
 ## Executor
 
 - `V3_EXECUTOR=mock`（默认）：确定性无状态 Worker 模拟器（用于测试与 v2/v3 对比）：research 任务由父 Worker 拆 3 个并行子任务，子任务完成并 `worker.continue` 唤醒后汇总；简单任务 1 次 Worker run 完成；带“先确认格式/需要确认”的任务返回 `NeedsInput` 模拟人工回答；每次 run 会处理 Inbox 中待处理的追加要求/回答/驳回意见并写回 progress/evidence。
-- `V3_EXECUTOR=acp`：每次 run 调 `acp-bridge /api/acp/runs`（新建会话，不 resume）执行真实 ACP 适配器（`V3_AGENT` 默认 `opencode`），Worker 可通过 `scripts/sa_v3.py` 使用上下文/任务工具；提示词末尾要求 JSON 报告。真实模式尚未做完整实机验证（留待后续）。
+- `V3_EXECUTOR=acp`：每次 run 调 `acp-bridge /api/acp/runs`（新建会话，不 resume）执行真实 ACP 适配器（`V3_AGENT` 默认 `opencode`），Worker 可通过 `scripts/sa_v3.py` 使用上下文/任务工具；提示词末尾要求 JSON 报告。已用真实 LLM 适配器验证：opencode / codex / doubao 均完成“建文件任务 → Inbox 追加返工 → 直连会话 resume”，产物上传成功（详见 `docs/versions/3.0/USER-GUIDE.md` §8.1）。
 
 ## 配置
 
