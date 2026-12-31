@@ -93,3 +93,5 @@ python scripts/compare_v3.py
 - v3 尚未接入 im-service 触发/卡片、Mattermost 插件、Admin Console 页面、经验自动采集；`agent-v3`/`context-service` 独立运行。
 - 权限 token、作用域细粒度校验、artifact provider、跨项目子任务扩权限制尚未实现；当前服务只绑定 `127.0.0.1`。
 - v2 代码路径保留在分支内未删（用于对比与回退）。
+
+**交互设计全集（合并版，单文件自包含）**：见 [INTERACTION-FULL.md](INTERACTION-FULL.md)（9 个模型 + 决策变量/建议默认 + 任务绑定与直连 + 场景全景表 + Q1–Q90 问题库）。
