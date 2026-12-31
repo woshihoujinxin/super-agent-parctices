@@ -84,7 +84,7 @@ python scripts/compare_v3.py
 
 任务后续消息（follow-up）与“周报进度如何”如何绑定回同一任务：见 [TASK-BINDING.md](TASK-BINDING.md)。
 
-交互全景、问题清单与交互模型：见 [INTERACTION-MODEL.md](INTERACTION-MODEL.md)、[INTERACTION-QUESTIONS.md](INTERACTION-QUESTIONS.md)（Q1–Q90）、[INTERACTION-MODELS.md](INTERACTION-MODELS.md)（9 个模型 M0–M8 与 12 个必须拍板的决策）。
+交互全景、问题清单与交互模型：见 [INTERACTION-REVIEW.md](INTERACTION-REVIEW.md)（一页式评审文档：9 个模型+关键问题+12 个决策）、[INTERACTION-MODEL.md](INTERACTION-MODEL.md)、[INTERACTION-QUESTIONS.md](INTERACTION-QUESTIONS.md)（Q1–Q90）、[INTERACTION-MODELS.md](INTERACTION-MODELS.md)（模型决策变量与建议默认）。
 
 ## 当前边界（诚实说明）
 
